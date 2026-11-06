@@ -74,6 +74,13 @@ async fn api_end_to_end() {
     assert_eq!(net["category"], "health");
     assert_eq!(net["playbook"], "network.yml");
     assert!(net["params"].as_array().unwrap().iter().any(|p| p["key"] == "target_host"));
+    let (s, pb) = call(&app, "GET", "/api/task-kinds/network/playbook", None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(pb["playbook"], "network.yml");
+    assert!(pb["path"].as_str().unwrap().ends_with("ansible/playbooks/network.yml"));
+    assert!(pb["content"].as_str().unwrap().contains("Check network connectivity"));
+    assert_eq!(call(&app, "GET", "/api/task-kinds/bogus/playbook", None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(call(&app, "GET", "/api/task-kinds/..%2F..%2Fetc%2Fpasswd/playbook", None).await.0, StatusCode::NOT_FOUND);
 
     // ---- seeded tasks ----
     let (_, tasks) = call(&app, "GET", "/api/tasks", None).await;

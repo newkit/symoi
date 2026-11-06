@@ -58,6 +58,7 @@ pub fn api_router() -> Router<AppState> {
         .route("/logs/{id}", get(data::log_file))
         // tasks
         .route("/task-kinds", get(tasks::kinds))
+        .route("/task-kinds/{kind}/playbook", get(tasks::playbook))
         .route("/tasks", get(tasks::list).post(tasks::create))
         .route("/tasks/{id}", get(tasks::get).put(tasks::update).delete(tasks::delete))
         .route("/tasks/{id}/run", post(tasks::run))

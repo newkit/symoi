@@ -10,6 +10,7 @@ import { ConfirmDialog, Modal } from "../components/Modal";
 import { useToast } from "../components/Toast";
 import { EmptyState, ErrorBox, PageHeader, RunStatusBadge, Spinner, Toggle } from "../components/ui";
 import { RunsTable } from "../components/RunsTable";
+import { PlaybookViewer } from "../components/PlaybookViewer";
 
 function ParamInput({ spec, value, error, onChange }: { spec: TaskParamSpec; value: string | boolean; error?: string; onChange: (v: string | boolean) => void }) {
   const id = `p-${spec.key}`;
@@ -214,6 +215,7 @@ function TaskFormModal({
             <div className="mt-1 text-xs text-zinc-500">
               Playbook: <code className="font-mono">{info.playbook}</code> · category {info.category}
             </div>
+            <PlaybookViewer kind={info.kind} playbook={info.playbook} />
           </div>
         )}
         <div>

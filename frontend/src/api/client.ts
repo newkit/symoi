@@ -1,6 +1,7 @@
 import type {
   LogFile,
   LogFileDetail,
+  PlaybookSource,
   PackagesData,
   ResultPoint,
   Server,
@@ -93,6 +94,7 @@ export const api = {
 
   // Task kinds / tasks
   listTaskKinds: () => get<TaskKindInfo[]>("/task-kinds"),
+  getPlaybook: (kind: TaskKind) => get<PlaybookSource>(`/task-kinds/${kind}/playbook`),
   listTasks: () => get<Task[]>("/tasks"),
   getTask: (id: number) => get<Task>(`/tasks/${id}`),
   createTask: (b: TaskInput) => post<Task>("/tasks", b),

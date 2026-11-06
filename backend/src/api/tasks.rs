@@ -13,12 +13,32 @@ use axum::{
     Json,
 };
 use chrono::{DateTime, Utc};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
 pub async fn kinds() -> Json<Vec<TaskKindInfo>> {
     Json(kinds::kind_infos())
+}
+
+#[derive(Serialize)]
+pub struct PlaybookSource {
+    kind: TaskKind,
+    playbook: String,
+    path: String,
+    content: String,
+}
+
+/// Read-only view of the playbook that implements a task kind. The kind is
+/// parsed into the enum first, so only the known playbook files can be read.
+pub async fn playbook(State(st): State<AppState>, Path(kind): Path<String>) -> AppResult<Json<PlaybookSource>> {
+    let kind: TaskKind = kind.parse().map_err(AppError::NotFound)?;
+    let file = st.config.playbook_dir.join(kind.playbook());
+    let content = tokio::fs::read_to_string(&file)
+        .await
+        .map_err(|e| anyhow::anyhow!("cannot read playbook {}: {e}", file.display()))?;
+    let path = file.canonicalize().unwrap_or(file).to_string_lossy().into_owned();
+    Ok(Json(PlaybookSource { kind, playbook: kind.playbook(), path, content }))
 }
 
 async fn to_api(st: &AppState, rows: Vec<TaskRow>) -> AppResult<Vec<Task>> {

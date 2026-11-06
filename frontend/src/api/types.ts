@@ -78,6 +78,8 @@ export interface TaskKindInfo {
   params: TaskParamSpec[];  // may be empty
 }
 // GET /api/task-kinds -> TaskKindInfo[]
+export interface PlaybookSource { kind: TaskKind; playbook: string; path: string; content: string }
+// GET /api/task-kinds/:kind/playbook -> PlaybookSource   (read-only playbook source; 404 for unknown kinds)
 
 export interface Task {
   id: number;

@@ -7,21 +7,7 @@ import { formatDateTime, formatDuration } from "../lib/format";
 import { ConfirmDialog, Modal } from "../components/Modal";
 import { useToast } from "../components/Toast";
 import { EmptyState, ErrorBox, PageHeader, Section, Spinner } from "../components/ui";
-
-async function copyText(text: string): Promise<void> {
-  if (navigator.clipboard && window.isSecureContext) {
-    await navigator.clipboard.writeText(text);
-    return;
-  }
-  const ta = document.createElement("textarea");
-  ta.value = text;
-  ta.style.position = "fixed";
-  ta.style.opacity = "0";
-  document.body.appendChild(ta);
-  ta.select();
-  document.execCommand("copy");
-  document.body.removeChild(ta);
-}
+import { copyText } from "../lib/clipboard";
 
 function CopyButton({ text, label = "Copy public key" }: { text: string; label?: string }) {
   const [done, setDone] = useState(false);

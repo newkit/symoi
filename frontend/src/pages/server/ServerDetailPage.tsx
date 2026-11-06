@@ -2,7 +2,9 @@ import { useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import { ArrowLeft, Pencil, Play, RefreshCw } from "lucide-react";
 import { api, errorMessage } from "../../api/client";
-import type { CpuData, DiskData, IoPressureData, MemoryData, NetworkData, OsInfoData, ServerStatusDetail, Settings, StatusColor, UpdatesData } from "../../api/types";
+import type { CpuData, DiskData, IoPressureData, MemoryData, Mute, MuteCategory, NetworkData, OsInfoData, ServerStatusDetail, Settings, StatusColor, UpdatesData } from "../../api/types";
+import { ActiveMutes, MuteMenu, UnmuteButton } from "../../components/Mute";
+import { MUTE_ALL, findMute, muteCategoryLabel, muteDurationLabel } from "../../lib/mute";
 import { useAsync } from "../../lib/useAsync";
 import { useThresholds } from "../../lib/settings";
 import { formatDuration, formatKb, formatMs, formatNumber, formatPercent, relativeTime, formatDateTime } from "../../lib/format";
@@ -140,6 +142,32 @@ export function ServerDetailPage() {
     }
   };
 
+  const [muting, setMuting] = useState(false);
+  const mute = async (category: MuteCategory, seconds: number) => {
+    setMuting(true);
+    try {
+      await api.createMute({ server_id: serverId, category, duration_seconds: seconds });
+      toast.success(`Muted ${muteCategoryLabel(category)}${seconds === 0 ? " indefinitely" : ` for ${muteDurationLabel(seconds)}`}`);
+      await res.reload();
+    } catch (e) {
+      toast.error(errorMessage(e));
+    } finally {
+      setMuting(false);
+    }
+  };
+  const unmute = async (m: Mute) => {
+    setMuting(true);
+    try {
+      await api.deleteMute(m.id);
+      toast.success(`Unmuted ${muteCategoryLabel(m.category)}`);
+      await res.reload();
+    } catch (e) {
+      toast.error(errorMessage(e));
+    } finally {
+      setMuting(false);
+    }
+  };
+
   if (!Number.isFinite(serverId)) return <ErrorBox error="Invalid server id" />;
   if (res.loading) return <Spinner />;
   if (!res.data) return <ErrorBox error={res.error ?? "Not found"} onRetry={() => void res.reload()} />;
@@ -176,14 +204,26 @@ export function ServerDetailPage() {
             <Link className="btn-secondary" to={`/servers?edit=${serverId}`}>
               <Pencil className="size-4" /> Edit
             </Link>
+            {!d.mutes.some((m) => m.category === MUTE_ALL) && (
+              <MuteMenu label="Mute all alarms" durations={t.mute_durations_seconds} onMute={(s) => void mute(MUTE_ALL, s)} disabled={muting} />
+            )}
             <button className="btn-primary" onClick={runAll} disabled={running}>
               <Play className="size-4" /> {running ? "Queuing…" : "Run all tasks now"}
             </button>
           </div>
         </div>
-        {d.issues.length > 0 && (
-          <div className="mt-4 border-t border-zinc-100 pt-3 dark:border-zinc-800">
-            <IssueList issues={d.issues} />
+        {(d.issues.length > 0 || d.mutes.length > 0) && (
+          <div className="mt-4 space-y-2 border-t border-zinc-100 pt-3 dark:border-zinc-800">
+            <IssueList
+              issues={d.issues}
+              actions={(i) => {
+                const m = findMute(d.mutes, i.category);
+                if (!m) return <MuteMenu compact durations={t.mute_durations_seconds} onMute={(s) => void mute(i.category, s)} disabled={muting} />;
+                // muted through "all alarms": unmuting happens via the chip below
+                return m.category === MUTE_ALL ? null : <UnmuteButton onClick={() => void unmute(m)} disabled={muting} />;
+              }}
+            />
+            <ActiveMutes mutes={d.mutes} onUnmute={(m) => void unmute(m)} busy={muting} />
           </div>
         )}
         {res.error && (

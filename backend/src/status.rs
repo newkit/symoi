@@ -7,7 +7,10 @@ use crate::{
 use chrono::{DateTime, Utc};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
+/// Mute category meaning "all alarms of the server".
+pub const MUTE_ALL: &str = "*";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -30,6 +33,8 @@ pub struct Issue {
     pub severity: IssueSeverity,
     pub category: String,
     pub message: String,
+    /// Muted issues are reported but do not influence the status color.
+    pub muted: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -58,6 +63,8 @@ pub struct StatusInput<'a> {
     pub failed_runs: Vec<(TaskKind, String)>,
     /// Latest result data per kind.
     pub latest: &'a HashMap<TaskKind, Value>,
+    /// Actively muted issue categories (`MUTE_ALL` mutes everything).
+    pub muted: &'a HashSet<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -87,7 +94,7 @@ fn human_duration(secs: i64) -> String {
 pub fn evaluate(s: &Settings, input: &StatusInput) -> Evaluation {
     let mut issues: Vec<Issue> = Vec::new();
     let mut push = |sev: IssueSeverity, cat: &str, msg: String| {
-        issues.push(Issue { severity: sev, category: cat.into(), message: msg })
+        issues.push(Issue { severity: sev, category: cat.into(), message: msg, muted: false })
     };
     let mut summary = Summary::default();
     let latest = input.latest;
@@ -193,20 +200,27 @@ pub fn evaluate(s: &Settings, input: &StatusInput) -> Evaluation {
         push(IssueSeverity::Warning, kind.as_str(), format!("Last {} run failed: {err}", kind.label()));
     }
 
+    // ---- mutes ----
+    let mute_all = input.muted.contains(MUTE_ALL);
+    for i in &mut issues {
+        i.muted = mute_all || input.muted.contains(&i.category);
+    }
+    let active = || issues.iter().filter(|i| !i.muted);
+
     // ---- color ----
     let status = if !input.enabled {
         StatusColor::Unknown
-    } else if issues.iter().any(|i| i.severity == IssueSeverity::Critical) {
+    } else if active().any(|i| i.severity == IssueSeverity::Critical) {
         StatusColor::Red
     } else if input.last_contact.is_none() {
         StatusColor::Unknown
-    } else if !issues.is_empty() {
+    } else if active().next().is_some() {
         StatusColor::Yellow
     } else {
         StatusColor::Green
     };
-    // Criticals first
-    issues.sort_by_key(|i| if i.severity == IssueSeverity::Critical { 0 } else { 1 });
+    // Active before muted, criticals first
+    issues.sort_by_key(|i| (i.muted, i.severity != IssueSeverity::Critical));
     Evaluation { status, issues, summary }
 }
 
@@ -225,6 +239,11 @@ mod tests {
     }
 
     fn eval_with(latest: HashMap<TaskKind, Value>, f: impl FnOnce(&mut StatusInput)) -> Evaluation {
+        eval_muted(latest, &[], f)
+    }
+
+    fn eval_muted(latest: HashMap<TaskKind, Value>, muted: &[&str], f: impl FnOnce(&mut StatusInput)) -> Evaluation {
+        let muted: HashSet<String> = muted.iter().map(|s| s.to_string()).collect();
         let now = Utc::now();
         let mut input = StatusInput {
             enabled: true,
@@ -233,6 +252,7 @@ mod tests {
             unreachable: None,
             failed_runs: vec![],
             latest: &latest,
+            muted: &muted,
         };
         f(&mut input);
         evaluate(&Settings::default(), &input)
@@ -380,5 +400,36 @@ mod tests {
         assert_eq!(e.status, StatusColor::Red);
         assert_eq!(e.issues[0].severity, IssueSeverity::Critical);
         assert_eq!(e.issues[1].message, "Last Installed packages run failed: boom");
+    }
+
+    #[test]
+    fn muted_issues_do_not_affect_color() {
+        let latest = HashMap::from([
+            (TaskKind::Disk, disk(95.0)),
+            (TaskKind::Updates, json!({"pkg_mgr": "apt", "upgradable": [{"name": "a", "version": "1", "repo": "r"}], "removable": []})),
+        ]);
+        let e = eval_muted(latest.clone(), &["disk"], |_| {});
+        assert_eq!(e.status, StatusColor::Yellow, "disk muted, updates still warn");
+        assert_eq!(e.issues.len(), 2, "muted issues are still reported");
+        assert!(!e.issues[0].muted && e.issues[0].category == "updates", "active issues sort first");
+        assert!(e.issues[1].muted && e.issues[1].category == "disk");
+
+        let e = eval_muted(latest.clone(), &["disk", "updates"], |_| {});
+        assert_eq!(e.status, StatusColor::Green);
+
+        let e = eval_muted(latest, &[MUTE_ALL], |_| {});
+        assert_eq!(e.status, StatusColor::Green);
+        assert!(e.issues.iter().all(|i| i.muted));
+    }
+
+    #[test]
+    fn muting_contact_hides_unreachable_but_never_contacted_stays_unknown() {
+        let e = eval_muted(HashMap::new(), &["contact"], |i| i.unreachable = Some("refused".into()));
+        assert_eq!(e.status, StatusColor::Green);
+        let e = eval_muted(HashMap::new(), &[MUTE_ALL], |i| {
+            i.last_contact = None;
+            i.unreachable = Some("refused".into());
+        });
+        assert_eq!(e.status, StatusColor::Unknown);
     }
 }

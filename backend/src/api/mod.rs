@@ -2,6 +2,7 @@
 
 mod data;
 mod keys;
+mod mutes;
 mod servers;
 mod settings;
 mod tasks;
@@ -32,7 +33,11 @@ impl From<JsonRejection> for AppError {
 }
 
 async fn health() -> Json<serde_json::Value> {
-    Json(json!({ "status": "ok" }))
+    Json(json!({ "status": "ok", "version": env!("CARGO_PKG_VERSION") }))
+}
+
+async fn version() -> Json<serde_json::Value> {
+    Json(json!({ "name": env!("CARGO_PKG_NAME"), "version": env!("CARGO_PKG_VERSION") }))
 }
 
 async fn api_not_found() -> impl IntoResponse {
@@ -42,6 +47,10 @@ async fn api_not_found() -> impl IntoResponse {
 pub fn api_router() -> Router<AppState> {
     Router::new()
         .route("/health", get(health))
+        .route("/version", get(version))
+        // muted alarms
+        .route("/mutes", get(mutes::list).post(mutes::create))
+        .route("/mutes/{id}", delete(mutes::delete))
         // ssh keys
         .route("/ssh-keys", get(keys::list).post(keys::import))
         .route("/ssh-keys/generate", post(keys::generate))

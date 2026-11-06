@@ -103,7 +103,11 @@ pub async fn cleanup(pool: &PgPool) -> anyhow::Result<()> {
     .bind(days)
     .execute(pool)
     .await?;
-    let total = r1.rows_affected() + r2.rows_affected() + r3.rows_affected() + r4.rows_affected();
+    let r5 = sqlx::query("DELETE FROM mutes WHERE muted_until IS NOT NULL AND muted_until <= now()")
+        .execute(pool)
+        .await?;
+    let total =
+        r1.rows_affected() + r2.rows_affected() + r3.rows_affected() + r4.rows_affected() + r5.rows_affected();
     if total > 0 {
         tracing::info!("retention cleanup removed {total} rows");
     }

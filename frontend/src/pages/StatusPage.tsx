@@ -1,12 +1,13 @@
 import { useMemo, useState } from "react";
 import { Link } from "react-router-dom";
-import { Clock, RefreshCw, Server as ServerIcon } from "lucide-react";
+import { BellOff, Clock, RefreshCw, Server as ServerIcon } from "lucide-react";
 import { api } from "../api/client";
 import type { ServerStatus, StatusColor } from "../api/types";
 import { useAsync } from "../lib/useAsync";
 import { useThresholds } from "../lib/settings";
 import { formatNumber, formatPercent, relativeTime } from "../lib/format";
 import { levelToStatus, metricLevel, statusRank, statusStyle } from "../lib/status";
+import { MUTE_ALL, muteCategoryLabel, mutedUntilLabel } from "../lib/mute";
 import { EmptyState, ErrorBox, IssueList, PageHeader, Spinner, StatusIcon, StatusLight } from "../components/ui";
 import type { Settings } from "../api/types";
 
@@ -45,6 +46,14 @@ function ServerCard({ s, t }: { s: ServerStatus; t: Settings }) {
           <div className="flex items-center gap-2">
             <h2 className="truncate text-base font-semibold group-hover:text-blue-700 dark:group-hover:text-blue-300">{s.server.name}</h2>
             {!s.server.enabled && <span className="rounded bg-zinc-200 px-1.5 py-0.5 text-[10px] font-medium uppercase text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400">disabled</span>}
+            {s.mutes.length > 0 && (
+              <span
+                className="inline-flex items-center gap-0.5 rounded bg-zinc-200 px-1.5 py-0.5 text-[10px] font-medium uppercase text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400"
+                title={s.mutes.map((m) => `${muteCategoryLabel(m.category)} muted ${mutedUntilLabel(m)}`).join("\n")}
+              >
+                <BellOff className="size-3" /> {s.mutes.some((m) => m.category === MUTE_ALL) ? "muted" : `${s.mutes.length} muted`}
+              </span>
+            )}
           </div>
           <div className="truncate text-xs text-zinc-500 dark:text-zinc-400">
             {s.server.hostname}

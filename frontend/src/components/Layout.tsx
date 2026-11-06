@@ -1,6 +1,8 @@
 import { useState } from "react";
 import { NavLink, Outlet } from "react-router-dom";
 import { Activity, ListChecks, Menu, Server, Settings, X } from "lucide-react";
+import { api } from "../api/client";
+import { useAsync } from "../lib/useAsync";
 
 const NAV = [
   { to: "/", label: "Status", icon: Activity, end: true },
@@ -45,6 +47,18 @@ function Brand() {
   );
 }
 
+/** UI version (build time) and backend version (from /api/version). */
+function VersionInfo() {
+  const backend = useAsync(() => api.version(), []);
+  const api_v = backend.data?.version;
+  const text = api_v === undefined ? `UI v${__APP_VERSION__}` : api_v === __APP_VERSION__ ? `v${__APP_VERSION__}` : `UI v${__APP_VERSION__} · API v${api_v}`;
+  return (
+    <span title={`Frontend ${__APP_VERSION__}${api_v ? `, backend ${api_v}` : ""}`} className="font-mono">
+      {text}
+    </span>
+  );
+}
+
 export function Layout() {
   const [open, setOpen] = useState(false);
   return (
@@ -53,7 +67,10 @@ export function Layout() {
       <aside className="sticky top-0 hidden h-screen w-56 shrink-0 flex-col gap-6 border-r border-zinc-200 bg-zinc-100/60 p-4 md:flex dark:border-zinc-800 dark:bg-zinc-900/60">
         <Brand />
         <NavItems />
-        <div className="mt-auto px-3 text-xs text-zinc-400">Linux server monitoring</div>
+        <div className="mt-auto space-y-0.5 px-3 text-xs text-zinc-400">
+          <div>Linux server monitoring</div>
+          <VersionInfo />
+        </div>
       </aside>
       {/* mobile top bar */}
       <header className="sticky top-0 z-40 flex items-center justify-between border-b border-zinc-200 bg-white/90 px-3 py-2 backdrop-blur md:hidden dark:border-zinc-800 dark:bg-zinc-900/90">
@@ -65,6 +82,9 @@ export function Layout() {
       {open && (
         <div className="border-b border-zinc-200 bg-white p-3 md:hidden dark:border-zinc-800 dark:bg-zinc-900">
           <NavItems onNavigate={() => setOpen(false)} />
+          <div className="mt-3 px-3 text-xs text-zinc-400">
+            <VersionInfo />
+          </div>
         </div>
       )}
       <main className="min-w-0 flex-1 px-4 py-6 sm:px-6 lg:px-8">

@@ -17,7 +17,12 @@ pub struct Settings {
     pub disk_crit: f64,
     pub io_pressure_warn: f64,
     pub io_pressure_crit: f64,
+    /// Durations offered when muting an alarm; 0 = indefinitely.
+    pub mute_durations_seconds: Vec<i64>,
 }
+
+/// Longest finite mute duration (10 years).
+pub const MAX_MUTE_SECONDS: i64 = 10 * 365 * 86_400;
 
 impl Default for Settings {
     fn default() -> Self {
@@ -33,6 +38,7 @@ impl Default for Settings {
             disk_crit: 90.0,
             io_pressure_warn: 10.0,
             io_pressure_crit: 25.0,
+            mute_durations_seconds: vec![300, 86_400, 604_800, 0],
         }
     }
 }
@@ -58,6 +64,19 @@ impl Settings {
             if warn < 0.0 || crit < 0.0 || warn > crit {
                 return Err(format!("{name}: warn threshold must be >= 0 and <= crit threshold"));
             }
+        }
+        let d = &self.mute_durations_seconds;
+        if d.is_empty() || d.len() > 10 {
+            return Err("mute_durations_seconds must contain between 1 and 10 entries".into());
+        }
+        if d.iter().any(|&s| s != 0 && !(60..=MAX_MUTE_SECONDS).contains(&s)) {
+            return Err("mute durations must be 0 (indefinitely) or between 60 seconds and 10 years".into());
+        }
+        let mut sorted = d.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        if sorted.len() != d.len() {
+            return Err("mute durations must be unique".into());
         }
         Ok(())
     }
@@ -101,5 +120,17 @@ mod tests {
         assert!(s.validate().is_err());
         let s = Settings { default_interval_seconds: 5, ..Default::default() };
         assert!(s.validate().is_err());
+        for bad in [vec![], vec![300, 300], vec![10], vec![-5], vec![MAX_MUTE_SECONDS + 1]] {
+            let s = Settings { mute_durations_seconds: bad.clone(), ..Default::default() };
+            assert!(s.validate().is_err(), "{bad:?}");
+        }
+        let s = Settings { mute_durations_seconds: vec![0, 3600], ..Default::default() };
+        assert!(s.validate().is_ok());
+    }
+
+    #[test]
+    fn old_settings_without_mute_durations_get_defaults() {
+        let s: Settings = serde_json::from_value(serde_json::json!({"disk_warn": 70.0})).unwrap();
+        assert_eq!(s.mute_durations_seconds, vec![300, 86_400, 604_800, 0]);
     }
 }

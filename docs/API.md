@@ -176,7 +176,12 @@ export interface LogFileDetail extends LogFile { findings: LogFinding[]; content
 // GET /api/logs/:id -> LogFileDetail
 
 // ---------- Status ----------
-export interface Issue { severity: "warning" | "critical"; category: TaskKind | "contact"; message: string }
+export interface Issue {
+  severity: "warning" | "critical";
+  category: TaskKind | "contact";
+  message: string;
+  muted: boolean;                       // muted issues do not influence the status color
+}
 export interface StatusSummary {
   os: string | null;                    // "Fedora Linux 42"
   cpu_load_per_core: number | null;     // load5 / cpu_count
@@ -195,12 +200,37 @@ export interface ServerStatus {
   issues: Issue[];
   last_contact: string | null;          // last successful run of any task
   summary: StatusSummary;
+  mutes: Mute[];                        // active mutes of this server
 }
 export interface ServerStatusDetail extends ServerStatus {
   latest: Partial<Record<TaskKind, ResultPoint>>;   // newest result per kind; packages data is reduced to { count }
 }
 // GET /api/status            -> ServerStatus[]
 // GET /api/servers/:id/status -> ServerStatusDetail
+
+// ---------- Muted alarms ----------
+export type MuteCategory = TaskKind | "contact" | "*";   // "*" = all alarms of the server
+export interface Mute {
+  id: number;
+  server_id: number;
+  category: MuteCategory;
+  muted_until: string | null;           // null = indefinitely
+  reason: string;
+  created_at: string;
+}
+export interface MuteInput {
+  server_id: number;
+  category: MuteCategory;
+  duration_seconds?: number | null;     // null / 0 = indefinitely; muting again replaces the mute
+  reason?: string;
+}
+// GET    /api/mutes?server_id=  -> Mute[]   (active mutes only; expired mutes are ignored and cleaned up hourly)
+// POST   /api/mutes   body MuteInput -> Mute (201)
+// DELETE /api/mutes/:id -> 204
+
+// ---------- Version ----------
+export interface VersionInfo { name: string; version: string }
+// GET /api/version -> VersionInfo      (also included in GET /api/health)
 
 // ---------- Settings ----------
 export interface Settings {
@@ -215,6 +245,7 @@ export interface Settings {
   disk_crit: number;                  // (90)
   io_pressure_warn: number;           // "some" avg60 percent (10)
   io_pressure_crit: number;           // (25)
+  mute_durations_seconds: number[];   // durations offered when muting; 0 = indefinitely ([300, 86400, 604800, 0])
 }
 // GET /api/settings -> Settings
 // PUT /api/settings body Settings -> Settings
@@ -229,3 +260,6 @@ export interface Settings {
 * `yellow` – any warning: thresholds above warn level, packet loss, upgradable
   or removable packages, errors found in log files.
 * `green` – otherwise.
+
+Muted issues (category muted on the server, or `*` = all alarms muted) are still
+returned with `muted: true` but are ignored when computing the color.

@@ -8,6 +8,7 @@ import { ConfirmDialog, Modal } from "../components/Modal";
 import { useToast } from "../components/Toast";
 import { EmptyState, ErrorBox, PageHeader, Section, Spinner } from "../components/ui";
 import { copyText } from "../lib/clipboard";
+import { UNIT_SECONDS, splitDuration, type DurationUnit } from "../lib/mute";
 
 function CopyButton({ text, label = "Copy public key" }: { text: string; label?: string }) {
   const [done, setDone] = useState(false);
@@ -287,15 +288,16 @@ function SshKeysSection() {
 
 // ---------------- General settings ----------------
 
-type SettingsForm = Record<keyof Settings, string>;
+type NumericKey = Exclude<keyof Settings, "mute_durations_seconds">;
+type SettingsForm = Record<NumericKey, string>;
 
-const SCHEDULE_FIELDS: { key: keyof Settings; label: string; unit: string; help: string; integer: true; min: number; duration?: boolean }[] = [
+const SCHEDULE_FIELDS: { key: NumericKey; label: string; unit: string; help: string; integer: true; min: number; duration?: boolean }[] = [
   { key: "default_interval_seconds", label: "Default job run rate", unit: "s", help: "Used by periodic tasks without their own interval.", integer: true, min: 30, duration: true },
   { key: "stale_after_seconds", label: "Stale threshold", unit: "s", help: "No successful contact for this long marks a server red.", integer: true, min: 60, duration: true },
   { key: "retention_days", label: "Retention", unit: "days", help: "Results and logs older than this are deleted.", integer: true, min: 1 },
 ];
 
-const THRESHOLD_ROWS: { label: string; warn: keyof Settings; crit: keyof Settings; unit: string; help: string }[] = [
+const THRESHOLD_ROWS: { label: string; warn: NumericKey; crit: NumericKey; unit: string; help: string }[] = [
   { label: "CPU load per core", warn: "cpu_load_warn", crit: "cpu_load_crit", unit: "", help: "5-minute load average divided by CPU count" },
   { label: "Memory used", warn: "memory_warn", crit: "memory_crit", unit: "%", help: "" },
   { label: "Disk used", warn: "disk_warn", crit: "disk_crit", unit: "%", help: "Per filesystem" },
@@ -303,27 +305,137 @@ const THRESHOLD_ROWS: { label: string; warn: keyof Settings; crit: keyof Setting
 ];
 
 function toForm(s: Settings): SettingsForm {
-  return Object.fromEntries(Object.entries(s).map(([k, v]) => [k, String(v)])) as SettingsForm;
+  return Object.fromEntries(
+    Object.entries(s)
+      .filter(([k]) => k !== "mute_durations_seconds")
+      .map(([k, v]) => [k, String(v)]),
+  ) as SettingsForm;
+}
+
+// ---- mute durations editor ----
+interface DurationRow {
+  key: number;
+  indefinite: boolean;
+  value: string;
+  unit: DurationUnit;
+}
+const MAX_MUTE_DURATIONS = 10;
+const MAX_MUTE_SECONDS = 10 * 365 * 86400;
+let rowKey = 0;
+
+function toRows(durations: number[]): DurationRow[] {
+  return durations.map((d) => {
+    const { value, unit } = splitDuration(d);
+    return { key: rowKey++, indefinite: d === 0, value: d === 0 ? "1" : String(value), unit };
+  });
+}
+
+/** Rows → seconds, or an error message. */
+function rowsToSeconds(rows: DurationRow[]): number[] | string {
+  if (rows.length === 0) return "Add at least one mute duration";
+  const out: number[] = [];
+  for (const r of rows) {
+    if (r.indefinite) {
+      out.push(0);
+      continue;
+    }
+    const n = Number(r.value);
+    if (r.value.trim() === "" || !Number.isInteger(n) || n < 1) return "Mute durations must be whole numbers ≥ 1";
+    const secs = n * UNIT_SECONDS[r.unit];
+    if (secs > MAX_MUTE_SECONDS) return "Mute durations must not exceed 10 years";
+    out.push(secs);
+  }
+  if (new Set(out).size !== out.length) return "Mute durations must be unique";
+  return out;
+}
+
+function MuteDurationsEditor({ rows, onChange }: { rows: DurationRow[]; onChange: (rows: DurationRow[]) => void }) {
+  const update = (key: number, patch: Partial<DurationRow>) => onChange(rows.map((r) => (r.key === key ? { ...r, ...patch } : r)));
+  return (
+    <div>
+      <h3 className="mb-1 text-sm font-semibold">Alarm mute durations</h3>
+      <p className="help mb-2 mt-0">Options offered when muting an alarm on a server, in this order.</p>
+      <ul className="space-y-2">
+        {rows.map((r, idx) => (
+          <li key={r.key} className="flex flex-wrap items-center gap-2">
+            <select
+              className="input w-40"
+              value={r.indefinite ? "indefinite" : "duration"}
+              onChange={(e) => update(r.key, { indefinite: e.target.value === "indefinite" })}
+              aria-label={`Mute option ${idx + 1} type`}
+            >
+              <option value="duration">For a duration</option>
+              <option value="indefinite">Indefinitely</option>
+            </select>
+            {!r.indefinite && (
+              <>
+                <input
+                  className="input w-24"
+                  type="number"
+                  min={1}
+                  step={1}
+                  value={r.value}
+                  onChange={(e) => update(r.key, { value: e.target.value })}
+                  aria-label={`Mute option ${idx + 1} amount`}
+                />
+                <select className="input w-32" value={r.unit} onChange={(e) => update(r.key, { unit: e.target.value as DurationUnit })} aria-label={`Mute option ${idx + 1} unit`}>
+                  {(Object.keys(UNIT_SECONDS) as DurationUnit[]).map((u) => (
+                    <option key={u} value={u}>
+                      {u}
+                    </option>
+                  ))}
+                </select>
+              </>
+            )}
+            <button
+              type="button"
+              className="btn-ghost p-1.5"
+              onClick={() => onChange(rows.filter((x) => x.key !== r.key))}
+              disabled={rows.length <= 1}
+              aria-label={`Remove mute option ${idx + 1}`}
+              title={rows.length <= 1 ? "At least one option is required" : "Remove"}
+            >
+              <Trash2 className="size-4" />
+            </button>
+          </li>
+        ))}
+      </ul>
+      <button
+        type="button"
+        className="btn-ghost mt-2"
+        onClick={() => onChange([...rows, { key: rowKey++, indefinite: false, value: "1", unit: "hours" }])}
+        disabled={rows.length >= MAX_MUTE_DURATIONS}
+      >
+        <Plus className="size-4" /> Add option
+      </button>
+    </div>
+  );
 }
 
 function GeneralSettingsSection() {
   const res = useAsync(() => api.getSettings(), []);
   const toast = useToast();
   const [form, setForm] = useState<SettingsForm | null>(null);
+  const [muteRows, setMuteRows] = useState<DurationRow[]>([]);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (res.data) setForm(toForm(res.data));
+    if (res.data) {
+      setForm(toForm(res.data));
+      setMuteRows(toRows(res.data.mute_durations_seconds));
+    }
   }, [res.data]);
 
-  const set = (k: keyof Settings, v: string) => setForm((f) => (f ? { ...f, [k]: v } : f));
+  const set = (k: NumericKey, v: string) => setForm((f) => (f ? { ...f, [k]: v } : f));
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     if (!form || !res.data) return;
-    const out = {} as Settings;
-    for (const k of Object.keys(res.data) as (keyof Settings)[]) {
+    const durations = rowsToSeconds(muteRows);
+    if (typeof durations === "string") return setError(durations);
+    const out = { mute_durations_seconds: durations } as Settings;
+    for (const k of Object.keys(form) as NumericKey[]) {
       const n = Number(form[k]);
       if (form[k].trim() === "" || !Number.isFinite(n) || n < 0) return setError(`Invalid value for ${k}`);
       out[k] = n;
@@ -347,7 +459,12 @@ function GeneralSettingsSection() {
     }
   };
 
-  const dirty = !!form && !!res.data && JSON.stringify(form) !== JSON.stringify(toForm(res.data));
+  const currentDurations = rowsToSeconds(muteRows);
+  const dirty =
+    !!form &&
+    !!res.data &&
+    (JSON.stringify(form) !== JSON.stringify(toForm(res.data)) ||
+      JSON.stringify(currentDurations) !== JSON.stringify(res.data.mute_durations_seconds));
 
   return (
     <Section title="General settings">
@@ -416,12 +533,21 @@ function GeneralSettingsSection() {
               </table>
             </div>
           </div>
+          <MuteDurationsEditor rows={muteRows} onChange={setMuteRows} />
           <div className="flex items-center gap-2">
             <button type="submit" className="btn-primary" disabled={saving || !dirty}>
               <Save className="size-4" /> {saving ? "Saving…" : "Save settings"}
             </button>
             {dirty && (
-              <button type="button" className="btn-ghost" onClick={() => res.data && setForm(toForm(res.data))}>
+              <button
+                type="button"
+                className="btn-ghost"
+                onClick={() => {
+                  if (!res.data) return;
+                  setForm(toForm(res.data));
+                  setMuteRows(toRows(res.data.mute_durations_seconds));
+                }}
+              >
                 Reset
               </button>
             )}

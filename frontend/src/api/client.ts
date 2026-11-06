@@ -1,6 +1,9 @@
 import type {
   LogFile,
   LogFileDetail,
+  Mute,
+  MuteInput,
+  VersionInfo,
   PlaybookSource,
   PackagesData,
   ResultPoint,
@@ -123,6 +126,10 @@ export const api = {
 
   // Settings
   getSettings: () => get<Settings>("/settings"),
+  version: () => get<VersionInfo>("/version"),
+  listMutes: (serverId?: number) => get<Mute[]>(`/mutes${buildQuery({ server_id: serverId })}`),
+  createMute: (b: MuteInput) => post<Mute>("/mutes", b),
+  deleteMute: (id: number) => del(`/mutes/${id}`),
   putSettings: (b: Settings) => put<Settings>("/settings", b),
 };
 

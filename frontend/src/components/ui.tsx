@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { AlertCircle, AlertTriangle, CheckCircle2, HelpCircle, Inbox, Loader2, XCircle } from "lucide-react";
+import { AlertCircle, AlertTriangle, BellOff, CheckCircle2, HelpCircle, Inbox, Loader2, XCircle } from "lucide-react";
 import type { Issue, RunStatus, StatusColor } from "../api/types";
 import { levelFill, metricLevel, runStatusStyle, statusStyle } from "../lib/status";
 import { formatPercent } from "../lib/format";
@@ -104,13 +104,15 @@ export function UsageBar({ percent, warn, crit, showLabel = true }: { percent: n
   );
 }
 
-export function IssueList({ issues, compact }: { issues: Issue[]; compact?: boolean }) {
+export function IssueList({ issues, compact, actions }: { issues: Issue[]; compact?: boolean; actions?: (issue: Issue) => ReactNode }) {
   if (issues.length === 0) return compact ? null : <div className="text-sm text-zinc-500">No issues.</div>;
-  const sorted = [...issues].sort((a, b) => (a.severity === b.severity ? 0 : a.severity === "critical" ? -1 : 1));
+  // active before muted, criticals first
+  const rank = (i: Issue) => (i.muted ? 2 : 0) + (i.severity === "critical" ? 0 : 1);
+  const sorted = [...issues].sort((a, b) => rank(a) - rank(b));
   return (
     <ul className="space-y-1">
       {sorted.map((i, idx) => (
-        <li key={idx} className="flex items-start gap-1.5 text-sm">
+        <li key={idx} className={`flex items-start gap-1.5 text-sm ${i.muted ? "opacity-55" : ""}`}>
           {i.severity === "critical" ? (
             <XCircle className="mt-0.5 size-4 shrink-0 text-status-critical" aria-label="critical" />
           ) : (
@@ -119,7 +121,13 @@ export function IssueList({ issues, compact }: { issues: Issue[]; compact?: bool
           <span className="min-w-0 break-words">
             <span className="mr-1 text-xs font-medium uppercase text-zinc-400">{i.category.replace("_", " ")}</span>
             {i.message}
+            {i.muted && (
+              <span className="ml-1.5 inline-flex items-center gap-0.5 rounded bg-zinc-200 px-1 text-[10px] font-medium uppercase text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400">
+                <BellOff className="size-2.5" /> muted
+              </span>
+            )}
           </span>
+          {actions && <span className="ml-auto shrink-0">{actions(i)}</span>}
         </li>
       ))}
     </ul>

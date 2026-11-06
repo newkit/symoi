@@ -15,6 +15,7 @@ export const DEFAULT_SETTINGS: Settings = {
   disk_crit: 90,
   io_pressure_warn: 10,
   io_pressure_crit: 25,
+  mute_durations_seconds: [300, 86400, 604800, 0],
 };
 
 /** Settings for threshold display; falls back to defaults on error. */

@@ -71,9 +71,11 @@ export function issueStatus(i: Issue): StatusColor {
 }
 
 /** Worst status from a list of issues (green if none). */
+/** Worst status implied by the issues; muted issues are ignored. */
 export function worstIssueStatus(issues: Issue[]): StatusColor {
-  if (issues.some((i) => i.severity === "critical")) return "red";
-  if (issues.length > 0) return "yellow";
+  const active = issues.filter((i) => !i.muted);
+  if (active.some((i) => i.severity === "critical")) return "red";
+  if (active.length > 0) return "yellow";
   return "green";
 }
 

@@ -65,6 +65,8 @@ async fn api_end_to_end() {
     // ---- meta ----
     let (s, v) = call(&app, "GET", "/api/health", None).await;
     assert_eq!((s, v["status"].as_str()), (StatusCode::OK, Some("ok")));
+    let (_, v) = call(&app, "GET", "/api/version", None).await;
+    assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
     let (s, v) = call(&app, "GET", "/api/nope", None).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
     assert!(v["error"].is_string());
@@ -95,6 +97,10 @@ async fn api_end_to_end() {
     // ---- settings ----
     let (_, st) = call(&app, "GET", "/api/settings", None).await;
     assert_eq!(st["default_interval_seconds"], 600);
+    assert_eq!(st["mute_durations_seconds"], json!([300, 86400, 604800, 0]));
+    let mut bad = st.clone();
+    bad["mute_durations_seconds"] = json!([]);
+    assert_eq!(call(&app, "PUT", "/api/settings", Some(bad)).await.0, StatusCode::BAD_REQUEST);
     let mut bad = st.clone();
     bad["disk_warn"] = json!(99);
     bad["disk_crit"] = json!(90);
@@ -299,6 +305,65 @@ async fn api_end_to_end() {
     // ---- run endpoints validation ----
     let (s, _) = call(&app, "POST", "/api/tasks/999999/run", None).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
+
+    // ---- mutes ----
+    // web1 is yellow now: upgradable packages + failed cpu run
+    let status_of = |id: i64| {
+        let app = app.clone();
+        async move { call(&app, "GET", &format!("/api/servers/{id}/status"), None).await.1 }
+    };
+    assert_eq!(status_of(web1_id).await["status"], "yellow");
+    for bad in [
+        json!({"server_id": web1_id, "category": "bogus", "duration_seconds": 300}),
+        json!({"server_id": web1_id, "category": "updates", "duration_seconds": -1}),
+    ] {
+        assert_eq!(call(&app, "POST", "/api/mutes", Some(bad)).await.0, StatusCode::BAD_REQUEST);
+    }
+    let (s, _) = call(&app, "POST", "/api/mutes", Some(json!({"server_id": 999999, "category": "*"}))).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    let (s, m1) = call(&app, "POST", "/api/mutes",
+        Some(json!({"server_id": web1_id, "category": "updates", "duration_seconds": 300, "reason": "patch window"}))).await;
+    assert_eq!(s, StatusCode::CREATED, "{m1}");
+    assert!(m1["muted_until"].is_string());
+    assert_eq!(m1["reason"], "patch window");
+    let st = status_of(web1_id).await;
+    assert_eq!(st["status"], "yellow", "cpu run failure still active: {st}");
+    assert_eq!(st["mutes"].as_array().unwrap().len(), 1);
+    let upd = st["issues"].as_array().unwrap().iter().find(|i| i["category"] == "updates").unwrap().clone();
+    assert_eq!(upd["muted"], true);
+
+    // mute everything indefinitely => green
+    let (_, m2) = call(&app, "POST", "/api/mutes", Some(json!({"server_id": web1_id, "category": "*", "duration_seconds": 0}))).await;
+    assert_eq!(m2["muted_until"], Value::Null, "0 = indefinitely");
+    assert_eq!(status_of(web1_id).await["status"], "green");
+    let (_, all) = call(&app, "GET", "/api/status", None).await;
+    let w = all.as_array().unwrap().iter().find(|s| s["server"]["id"] == web1_id).unwrap();
+    assert_eq!(w["status"], "green");
+
+    // re-muting replaces (extends) the existing mute
+    let (_, m3) = call(&app, "POST", "/api/mutes", Some(json!({"server_id": web1_id, "category": "*", "duration_seconds": 86400}))).await;
+    assert_eq!(m3["id"], m2["id"]);
+    assert!(m3["muted_until"].is_string());
+    let (_, list) = call(&app, "GET", &format!("/api/mutes?server_id={web1_id}"), None).await;
+    assert_eq!(list.as_array().unwrap().len(), 2);
+
+    // expired mutes are ignored
+    sqlx::query("UPDATE mutes SET muted_until = now() - interval '1 minute' WHERE id = $1")
+        .bind(m3["id"].as_i64().unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(status_of(web1_id).await["status"], "yellow");
+    let (_, list) = call(&app, "GET", "/api/mutes", None).await;
+    assert_eq!(list.as_array().unwrap().len(), 1);
+
+    // unmute
+    assert_eq!(call(&app, "DELETE", &format!("/api/mutes/{}", m1["id"]), None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(call(&app, "DELETE", &format!("/api/mutes/{}", m1["id"]), None).await.0, StatusCode::NOT_FOUND);
+    let st = status_of(web1_id).await;
+    assert!(st["issues"].as_array().unwrap().iter().all(|i| i["muted"] == false));
+    assert!(st["mutes"].as_array().unwrap().is_empty());
 
     // ---- delete server cascades ----
     assert_eq!(call(&app, "DELETE", &format!("/api/servers/{web1_id}"), None).await.0, StatusCode::NO_CONTENT);

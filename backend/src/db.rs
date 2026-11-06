@@ -3,14 +3,14 @@
 use crate::{
     ansible::Target,
     kinds::TaskKind,
-    models::{ResultPoint, ServerRow, TaskRow},
+    models::{Mute, ResultPoint, ServerRow, TaskRow},
     settings::Settings,
     status::{self, Evaluation, StatusInput},
 };
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sqlx::PgPool;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub const SERVER_COLS: &str = "id, name, hostname, port, username, auth_method, password, ssh_key_id, \
                                use_become, enabled, description, created_at, updated_at";
@@ -111,6 +111,21 @@ pub struct ServerStatusData {
     pub evaluation: Evaluation,
     pub last_contact: Option<DateTime<Utc>>,
     pub latest: HashMap<TaskKind, ResultPoint>,
+    pub mutes: Vec<Mute>,
+}
+
+pub const MUTE_COLS: &str = "id, server_id, category, muted_until, reason, created_at";
+
+/// Mutes that have not expired yet.
+pub async fn active_mutes(pool: &PgPool, server_id: Option<i64>) -> sqlx::Result<Vec<Mute>> {
+    sqlx::query_as(&format!(
+        "SELECT {MUTE_COLS} FROM mutes
+         WHERE (muted_until IS NULL OR muted_until > now()) AND ($1::bigint IS NULL OR server_id = $1)
+         ORDER BY server_id, category"
+    ))
+    .bind(server_id)
+    .fetch_all(pool)
+    .await
 }
 
 /// Latest result per kind (packages reduced to `{count}`), latest run per
@@ -161,6 +176,9 @@ pub async fn server_status(pool: &PgPool, settings: &Settings, s: &ServerRow) ->
     // Data of a kind whose most recent run failed is outdated: it is still
     // returned for display, but must not drive the status (the failure itself
     // is reported as an issue).
+    let mutes = active_mutes(pool, Some(s.id)).await?;
+    let muted: HashSet<String> = mutes.iter().map(|m| m.category.clone()).collect();
+
     let data: HashMap<TaskKind, Value> = latest
         .iter()
         .filter(|(k, _)| !failed_runs.iter().any(|(f, _)| f == *k))
@@ -168,7 +186,15 @@ pub async fn server_status(pool: &PgPool, settings: &Settings, s: &ServerRow) ->
         .collect();
     let evaluation = status::evaluate(
         settings,
-        &StatusInput { enabled: s.enabled, now: Utc::now(), last_contact, unreachable, failed_runs, latest: &data },
+        &StatusInput {
+            enabled: s.enabled,
+            now: Utc::now(),
+            last_contact,
+            unreachable,
+            failed_runs,
+            latest: &data,
+            muted: &muted,
+        },
     );
-    Ok(ServerStatusData { evaluation, last_contact, latest })
+    Ok(ServerStatusData { evaluation, last_contact, latest, mutes })
 }

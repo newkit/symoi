@@ -4,7 +4,7 @@ use crate::{
     db,
     error::{AppError, AppResult},
     kinds::TaskKind,
-    models::{LogFile, LogFileDetail, ResultPoint, Server, ServerRow, TaskRun, TaskRunDetail},
+    models::{LogFile, LogFileDetail, Mute, ResultPoint, Server, ServerRow, TaskRun, TaskRunDetail},
     settings,
     status::{Issue, StatusColor, Summary},
     AppState,
@@ -24,6 +24,7 @@ pub struct ServerStatus {
     issues: Vec<Issue>,
     last_contact: Option<DateTime<Utc>>,
     summary: Summary,
+    mutes: Vec<Mute>,
 }
 
 #[derive(Serialize)]
@@ -48,6 +49,7 @@ pub async fn status_all(State(st): State<AppState>) -> AppResult<Json<Vec<Server
             issues: d.evaluation.issues,
             last_contact: d.last_contact,
             summary: d.evaluation.summary,
+            mutes: d.mutes,
         });
     }
     Ok(Json(out))
@@ -64,6 +66,7 @@ pub async fn server_status(State(st): State<AppState>, Path(id): Path<i64>) -> A
             issues: d.evaluation.issues,
             last_contact: d.last_contact,
             summary: d.evaluation.summary,
+            mutes: d.mutes,
         },
         latest: d.latest.into_iter().collect(),
     }))

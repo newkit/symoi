@@ -250,3 +250,28 @@ pub struct LogFileDetail {
     pub findings: Value,
     pub content: String,
 }
+
+// ---------------------------------------------------------------------------
+// Mutes
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct Mute {
+    pub id: i64,
+    pub server_id: i64,
+    /// Issue category (`cpu`, `disk`, `contact`, …) or `*` for all alarms.
+    pub category: String,
+    /// `None` = muted indefinitely.
+    pub muted_until: Option<DateTime<Utc>>,
+    pub reason: String,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MuteInput {
+    pub server_id: i64,
+    pub category: String,
+    /// `None` or 0 = indefinitely.
+    pub duration_seconds: Option<i64>,
+    pub reason: Option<String>,
+}

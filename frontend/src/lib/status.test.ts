@@ -37,14 +37,21 @@ describe("metricLevel", () => {
 describe("issues and runs", () => {
   it("derives worst status from issues", () => {
     expect(worstIssueStatus([])).toBe("green");
-    expect(worstIssueStatus([{ severity: "warning", category: "updates", message: "x" }])).toBe("yellow");
+    expect(worstIssueStatus([{ severity: "warning", category: "updates", message: "x", muted: false }])).toBe("yellow");
     expect(
       worstIssueStatus([
-        { severity: "warning", category: "updates", message: "x" },
-        { severity: "critical", category: "contact", message: "y" },
+        { severity: "warning", category: "updates", message: "x", muted: false },
+        { severity: "critical", category: "contact", message: "y", muted: false },
       ]),
     ).toBe("red");
-    expect(issueStatus({ severity: "critical", category: "disk", message: "" })).toBe("red");
+    expect(issueStatus({ severity: "critical", category: "disk", message: "", muted: false })).toBe("red");
+    expect(
+      worstIssueStatus([
+        { severity: "critical", category: "disk", message: "", muted: true },
+        { severity: "warning", category: "updates", message: "", muted: false },
+      ]),
+    ).toBe("yellow");
+    expect(worstIssueStatus([{ severity: "critical", category: "disk", message: "", muted: true }])).toBe("green");
   });
   it("labels run statuses", () => {
     expect(runStatusStyle("success").label).toBe("Success");

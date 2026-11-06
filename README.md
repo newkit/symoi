@@ -62,7 +62,8 @@ task per kind is created (all servers, periodic; packages / updates / OS info / 
 
 ```bash
 make db                       # PostgreSQL on 127.0.0.1:55433 (docker-compose.yml)
-cd frontend && npm ci && npm run build && cd ..
+./build.sh                    # frontend/dist + backend/target/release/symoai
+                              #   --test: also run all tests, --debug: debug build
 make backend                  # http://localhost:8080  (API + built UI)
 # during UI development additionally:
 make frontend-dev             # http://localhost:5173 with hot reload

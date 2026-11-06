@@ -12,9 +12,8 @@ backend:           ## run the API server on :8080 (serves frontend/dist too)
 frontend-dev:      ## Vite dev server on :5173, proxies /api to :8080
 	cd frontend && npm run dev
 
-build:             ## release build of backend + frontend
-	cd frontend && npm ci && npm run build
-	cd backend && cargo build --release
+build:             ## release build of backend + frontend (see build.sh --help)
+	./build.sh
 
 test: test-backend test-frontend lint-playbooks
 

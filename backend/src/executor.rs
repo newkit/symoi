@@ -1,0 +1,249 @@
+//! Executes a task on a server: run the playbook, store results and logs.
+
+use crate::{
+    ansible::{Outcome, Runner, Target},
+    db,
+    kinds::{LogsData, LogsDataFile, LogsPlaybookOutput, TaskKind},
+    logs,
+    models::{ServerRow, TaskRow},
+};
+use serde_json::{json, Value};
+use sqlx::PgPool;
+use std::{
+    collections::HashSet,
+    sync::{Arc, Mutex},
+    time::Instant,
+};
+use tokio::sync::Semaphore;
+
+const MAX_OUTPUT: usize = 64 * 1024;
+
+#[derive(Clone)]
+pub struct Executor {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    pool: PgPool,
+    runner: Runner,
+    sem: Semaphore,
+    inflight: Mutex<HashSet<(i64, i64)>>,
+}
+
+/// Removes the (task, server) pair from the in-flight set when dropped.
+struct InflightGuard {
+    inner: Arc<Inner>,
+    key: (i64, i64),
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        self.inner.inflight.lock().unwrap().remove(&self.key);
+    }
+}
+
+impl Executor {
+    pub fn new(pool: PgPool, runner: Runner, max_concurrent: usize) -> Self {
+        Executor {
+            inner: Arc::new(Inner {
+                pool,
+                runner,
+                sem: Semaphore::new(max_concurrent.max(1)),
+                inflight: Mutex::new(HashSet::new()),
+            }),
+        }
+    }
+
+    pub fn runner(&self) -> &Runner {
+        &self.inner.runner
+    }
+
+    pub fn is_running(&self, task_id: i64, server_id: i64) -> bool {
+        self.inner.inflight.lock().unwrap().contains(&(task_id, server_id))
+    }
+
+    /// Queue a run in the background. Returns false if this task is already
+    /// running (or queued) for this server.
+    pub fn spawn(&self, task: TaskRow, server: ServerRow) -> bool {
+        let key = (task.id, server.id);
+        if !self.inner.inflight.lock().unwrap().insert(key) {
+            return false;
+        }
+        let guard = InflightGuard { inner: self.inner.clone(), key };
+        let this = self.clone();
+        tokio::spawn(async move {
+            let _guard = guard;
+            let Ok(_permit) = this.inner.sem.acquire().await else { return };
+            if let Err(e) = this.execute(&task, &server).await {
+                tracing::error!(task = task.id, server = server.id, "run failed to record: {e:#}");
+            }
+        });
+        true
+    }
+
+    /// Run synchronously (used by tests and `spawn`). Returns the run id.
+    pub async fn execute(&self, task: &TaskRow, server: &ServerRow) -> anyhow::Result<i64> {
+        let pool = &self.inner.pool;
+        let (run_id,): (i64,) = sqlx::query_as(
+            "INSERT INTO task_runs (task_id, server_id, kind, status) VALUES ($1, $2, $3, 'running') RETURNING id",
+        )
+        .bind(task.id)
+        .bind(server.id)
+        .bind(&task.kind)
+        .fetch_one(pool)
+        .await?;
+        let started = Instant::now();
+        tracing::info!(run = run_id, task = %task.name, server = %server.name, "starting run");
+
+        let result = self.run_inner(task, server, run_id).await;
+        let duration_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
+        let (status, unreachable, error, output) = match result {
+            Ok((output, Ok(()))) => ("success", false, None, output),
+            Ok((output, Err((unreachable, e)))) => ("failed", unreachable, Some(e), output),
+            Err(e) => ("failed", false, Some(format!("{e:#}")), String::new()),
+        };
+        if let Some(e) = &error {
+            tracing::warn!(run = run_id, task = %task.name, server = %server.name, "run failed: {e}");
+        }
+        sqlx::query(
+            "UPDATE task_runs SET status = $2, unreachable = $3, error = $4, output = $5,
+                    finished_at = now(), duration_ms = $6 WHERE id = $1",
+        )
+        .bind(run_id)
+        .bind(status)
+        .bind(unreachable)
+        .bind(error)
+        .bind(truncate_output(&output))
+        .bind(duration_ms)
+        .execute(pool)
+        .await?;
+        Ok(run_id)
+    }
+
+    /// Returns (ansible output, Ok | Err((unreachable, message))).
+    async fn run_inner(
+        &self,
+        task: &TaskRow,
+        server: &ServerRow,
+        run_id: i64,
+    ) -> anyhow::Result<(String, Result<(), (bool, String)>)> {
+        let pool = &self.inner.pool;
+        let kind: TaskKind = task.kind.parse().map_err(anyhow::Error::msg)?;
+        let params = kind.sanitize_params(&task.parameters).map_err(anyhow::Error::msg)?;
+        let target = db::target_for(pool, server).await?;
+        let outcome = self.inner.runner.run(&kind.playbook(), &target, &params).await?;
+        if !outcome.success {
+            let err = outcome.error.clone().unwrap_or_else(|| "unknown error".into());
+            return Ok((outcome.output, Err((outcome.unreachable, err))));
+        }
+        let raw = outcome.result.clone().unwrap_or(Value::Null);
+        let data = match kind.normalize_output(raw) {
+            Ok(d) => d,
+            Err(e) => return Ok((outcome.output, Err((false, e)))),
+        };
+        let data = if kind == TaskKind::Logs { self.store_logs(server.id, run_id, data, &outcome).await? } else { data };
+
+        sqlx::query("INSERT INTO results (server_id, task_id, run_id, kind, data) VALUES ($1, $2, $3, $4, $5)")
+            .bind(server.id)
+            .bind(task.id)
+            .bind(run_id)
+            .bind(kind.as_str())
+            .bind(&data)
+            .execute(pool)
+            .await?;
+        Ok((outcome.output, Ok(())))
+    }
+
+    /// Read the fetched log files, analyze and store them.
+    async fn store_logs(&self, server_id: i64, run_id: i64, data: Value, outcome: &Outcome) -> anyhow::Result<Value> {
+        let out: LogsPlaybookOutput = serde_json::from_value(data)?;
+        let out_dir = outcome.output_dir();
+        let mut files = Vec::new();
+        for f in out.files {
+            let mut entry = LogsDataFile {
+                path: f.path.clone(),
+                exists: f.exists,
+                size: f.size,
+                truncated: f.truncated,
+                log_file_id: None,
+                error: f.error.clone(),
+                error_count: 0,
+                warning_count: 0,
+            };
+            // only plain file names produced by the playbook are accepted
+            let local = f.local_file.filter(|n| !n.is_empty() && !n.contains('/') && !n.starts_with('.'));
+            if let Some(name) = local {
+                match tokio::fs::read(out_dir.join(&name)).await {
+                    Ok(bytes) => {
+                        let content = String::from_utf8_lossy(&bytes).replace('\0', "");
+                        let analysis = logs::analyze(&content);
+                        let size = if f.size > 0 { f.size } else { bytes.len() as u64 };
+                        entry.size = size;
+                        entry.error_count = i32::try_from(analysis.error_count).unwrap_or(i32::MAX);
+                        entry.warning_count = i32::try_from(analysis.warning_count).unwrap_or(i32::MAX);
+                        let (id,): (i64,) = sqlx::query_as(
+                            "INSERT INTO log_files (server_id, run_id, path, size_bytes, truncated,
+                                                    error_count, warning_count, findings, content)
+                             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id",
+                        )
+                        .bind(server_id)
+                        .bind(run_id)
+                        .bind(&f.path)
+                        .bind(i64::try_from(size).unwrap_or(i64::MAX))
+                        .bind(f.truncated)
+                        .bind(entry.error_count)
+                        .bind(entry.warning_count)
+                        .bind(json!(analysis.findings))
+                        .bind(content)
+                        .fetch_one(&self.inner.pool)
+                        .await?;
+                        entry.log_file_id = Some(id);
+                    }
+                    Err(e) => entry.error = Some(format!("transferred file missing: {e}")),
+                }
+            }
+            files.push(entry);
+        }
+        Ok(serde_json::to_value(LogsData { files })?)
+    }
+
+    /// Check connectivity with the ping playbook.
+    pub async fn test_connection(&self, target: &Target) -> (bool, String) {
+        match self.inner.runner.run("ping.yml", target, &json!({})).await {
+            Ok(o) if o.success => (true, "Connection successful".into()),
+            Ok(o) => (false, o.error.unwrap_or_else(|| "connection failed".into())),
+            Err(e) => (false, format!("{e:#}")),
+        }
+    }
+}
+
+fn truncate_output(s: &str) -> String {
+    if s.len() <= MAX_OUTPUT {
+        return s.to_string();
+    }
+    let half = MAX_OUTPUT / 2;
+    let mut head = half;
+    while !s.is_char_boundary(head) {
+        head -= 1;
+    }
+    let mut tail = s.len() - half;
+    while !s.is_char_boundary(tail) {
+        tail += 1;
+    }
+    format!("{}\n\n… [{} bytes truncated] …\n\n{}", &s[..head], tail - head, &s[tail..])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::truncate_output;
+
+    #[test]
+    fn output_truncation_keeps_head_and_tail() {
+        let s = format!("HEAD{}TAIL", "x".repeat(200_000));
+        let t = truncate_output(&s);
+        assert!(t.len() < 70_000);
+        assert!(t.starts_with("HEAD"));
+        assert!(t.ends_with("TAIL"));
+        assert_eq!(truncate_output("short"), "short");
+    }
+}

@@ -1,0 +1,229 @@
+# SymoAI REST API
+
+Base path: `/api`. All bodies are JSON. Timestamps are RFC 3339 strings (UTC).
+Errors: non-2xx status with body `{ "error": "human readable message" }`.
+In development the Vite dev server proxies `/api` to `http://localhost:8080`.
+
+The TypeScript types below are the contract between backend (Rust/serde) and frontend.
+
+```ts
+// ---------- common ----------
+export type TaskKind =
+  | "cpu" | "memory" | "io_pressure" | "disk" | "network"   // health
+  | "os_info" | "packages" | "updates" | "logs";             // status
+
+export type StatusColor = "green" | "yellow" | "red" | "unknown";
+
+// ---------- SSH keys ----------
+export interface SshKey {
+  id: number;
+  name: string;
+  key_type: string;        // e.g. "ssh-ed25519", "ssh-rsa"
+  public_key: string;
+  fingerprint: string;     // "SHA256:..."
+  used_by: number;         // number of servers referencing it
+  created_at: string;
+}
+// POST /api/ssh-keys          body: SshKeyImport   -> SshKey (201)
+export interface SshKeyImport { name: string; private_key: string; public_key?: string | null } // public key derived if omitted
+// POST /api/ssh-keys/generate body: SshKeyGenerate -> SshKey (201)
+export interface SshKeyGenerate { name: string; key_type: "ed25519" | "rsa"; comment?: string | null }
+// GET /api/ssh-keys -> SshKey[]
+// DELETE /api/ssh-keys/:id -> 204   (409 if used by a server)
+// The private key is NEVER returned by the API.
+
+// ---------- Servers ----------
+export type AuthMethod = "password" | "key";
+export interface Server {
+  id: number;
+  name: string;            // display name, unique
+  hostname: string;        // DNS name or IP
+  port: number;            // default 22
+  username: string;
+  auth_method: AuthMethod;
+  has_password: boolean;   // password itself is never returned
+  ssh_key_id: number | null;
+  use_become: boolean;     // run privileged steps with sudo (become password = login password if set)
+  enabled: boolean;        // disabled servers are not polled
+  description: string;
+  created_at: string;
+  updated_at: string;
+}
+export interface ServerInput {
+  name: string;
+  hostname: string;
+  port?: number;               // default 22
+  username: string;
+  auth_method: AuthMethod;
+  password?: string | null;    // on PUT: omitted/null/"" keeps the existing password
+  ssh_key_id?: number | null;  // required when auth_method == "key"
+  use_become?: boolean;
+  enabled?: boolean;
+  description?: string;
+}
+// GET    /api/servers           -> Server[]
+// POST   /api/servers           body ServerInput -> Server (201)
+// GET    /api/servers/:id       -> Server
+// PUT    /api/servers/:id       body ServerInput -> Server
+// DELETE /api/servers/:id       -> 204 (cascades results/runs/logs)
+// POST   /api/servers/:id/test  -> { success: boolean; message: string }  (ansible ping, synchronous)
+// POST   /api/servers/:id/run   -> { queued: number }  (run every task applicable to this server now)
+
+// ---------- Tasks ----------
+export interface TaskParamSpec {
+  key: string;
+  label: string;
+  type: "string" | "number" | "boolean" | "string_list";
+  default: unknown;
+  help: string;
+}
+export interface TaskKindInfo {
+  kind: TaskKind;
+  label: string;            // "CPU load"
+  category: "health" | "status";
+  description: string;
+  playbook: string;         // "cpu.yml"
+  params: TaskParamSpec[];  // may be empty
+}
+// GET /api/task-kinds -> TaskKindInfo[]
+
+export interface Task {
+  id: number;
+  name: string;
+  kind: TaskKind;
+  description: string;
+  parameters: Record<string, unknown>;
+  server_ids: number[];              // empty array = all servers
+  periodic: boolean;                 // default true
+  interval_seconds: number | null;   // null = use default from settings
+  effective_interval_seconds: number;
+  enabled: boolean;
+  last_run: { started_at: string; status: RunStatus } | null;  // most recent run on any server
+  created_at: string;
+  updated_at: string;
+}
+export interface TaskInput {
+  name: string;
+  kind: TaskKind;
+  description?: string;
+  parameters?: Record<string, unknown>;
+  server_ids?: number[];
+  periodic?: boolean;                // default true
+  interval_seconds?: number | null;  // >= 30 or null
+  enabled?: boolean;                 // default true
+}
+// GET    /api/tasks          -> Task[]
+// POST   /api/tasks          body TaskInput -> Task (201)
+// GET    /api/tasks/:id      -> Task
+// PUT    /api/tasks/:id      body TaskInput -> Task
+// DELETE /api/tasks/:id      -> 204
+// POST   /api/tasks/:id/run  body { server_id?: number | null } -> { queued: number }
+
+// ---------- Runs ----------
+export type RunStatus = "running" | "success" | "failed";
+export interface TaskRun {
+  id: number;
+  task_id: number;
+  task_name: string;
+  server_id: number;
+  server_name: string;
+  kind: TaskKind;
+  status: RunStatus;
+  error: string | null;
+  started_at: string;
+  finished_at: string | null;
+  duration_ms: number | null;
+}
+export interface TaskRunDetail extends TaskRun { output: string } // ansible stdout/stderr (truncated)
+// GET /api/runs?server_id=&task_id=&limit=50 -> TaskRun[]   (newest first)
+// GET /api/runs/:id -> TaskRunDetail
+
+// ---------- Collected data (the `data` payload per kind) ----------
+export interface CpuData { load1: number; load5: number; load15: number; cpu_count: number; running_procs: number; total_procs: number }
+export interface MemoryData { mem_total_kb: number; mem_available_kb: number; mem_used_percent: number; swap_total_kb: number; swap_free_kb: number; swap_used_percent: number }
+export interface PressureLine { avg10: number; avg60: number; avg300: number; total: number }
+export interface IoPressureData { available: boolean; some: PressureLine | null; full: PressureLine | null }
+export interface Filesystem { device: string; fstype: string; size_kb: number; used_kb: number; available_kb: number; used_percent: number; mount: string }
+export interface DiskData { filesystems: Filesystem[] }
+export interface NetworkData { target: string; transmitted: number; received: number; packet_loss_percent: number; rtt_avg_ms: number | null; reachable: boolean; port: number | null; port_open: boolean | null }
+export interface OsInfoData { distribution: string; version: string; major_version: string; release: string; os_family: string; kernel: string; architecture: string; hostname: string; uptime_seconds: number; pkg_mgr: string }
+export interface Package { name: string; version: string; arch: string }
+export interface PackagesData { count: number; packages: Package[] }
+export interface UpdateEntry { name: string; version: string; repo: string }
+export interface UpdatesData { pkg_mgr: string; upgradable: UpdateEntry[]; removable: string[] }
+export interface LogsData { files: { path: string; exists: boolean; size: number; truncated: boolean; log_file_id: number | null; error: string | null; error_count: number; warning_count: number }[] }
+
+export interface ResultPoint<T = unknown> { id: number; collected_at: string; data: T }
+// GET /api/servers/:id/results?kind=cpu&limit=200&since=<rfc3339> -> ResultPoint[]  (oldest first, for charts; limit <= 20000)
+// GET /api/servers/:id/packages -> ResultPoint<PackagesData> | null   (latest)
+
+// ---------- Logs ----------
+export interface LogFinding { line_no: number; severity: "error" | "warning"; line: string }
+export interface LogFile {
+  id: number;
+  server_id: number;
+  path: string;           // remote path, or "journalctl" for the systemd journal
+  collected_at: string;
+  size_bytes: number;
+  truncated: boolean;     // only the tail of the file was transferred
+  error_count: number;
+  warning_count: number;
+}
+export interface LogFileDetail extends LogFile { findings: LogFinding[]; content: string }
+// GET /api/servers/:id/logs?latest=true -> LogFile[]  (latest=true: only newest per path; default true)
+// GET /api/logs/:id -> LogFileDetail
+
+// ---------- Status ----------
+export interface Issue { severity: "warning" | "critical"; category: TaskKind | "contact"; message: string }
+export interface StatusSummary {
+  os: string | null;                    // "Fedora Linux 42"
+  cpu_load_per_core: number | null;     // load5 / cpu_count
+  mem_used_percent: number | null;
+  disk_max_used_percent: number | null;
+  io_some_avg60: number | null;
+  network_reachable: boolean | null;
+  upgradable_count: number | null;
+  removable_count: number | null;
+  log_errors: number | null;
+  log_warnings: number | null;
+}
+export interface ServerStatus {
+  server: Server;
+  status: StatusColor;
+  issues: Issue[];
+  last_contact: string | null;          // last successful run of any task
+  summary: StatusSummary;
+}
+export interface ServerStatusDetail extends ServerStatus {
+  latest: Partial<Record<TaskKind, ResultPoint>>;   // newest result per kind; packages data is reduced to { count }
+}
+// GET /api/status            -> ServerStatus[]
+// GET /api/servers/:id/status -> ServerStatusDetail
+
+// ---------- Settings ----------
+export interface Settings {
+  default_interval_seconds: number;   // default 600
+  stale_after_seconds: number;        // no successful contact for this long => red (default 1800)
+  retention_days: number;             // results/logs older than this are deleted (default 30)
+  cpu_load_warn: number;              // load5 per core (default 1.0)
+  cpu_load_crit: number;              // (default 2.0)
+  memory_warn: number;                // percent (85)
+  memory_crit: number;                // (95)
+  disk_warn: number;                  // percent (80)
+  disk_crit: number;                  // (90)
+  io_pressure_warn: number;           // "some" avg60 percent (10)
+  io_pressure_crit: number;           // (25)
+}
+// GET /api/settings -> Settings
+// PUT /api/settings body Settings -> Settings
+```
+
+## Status rules
+
+* `unknown` – server never contacted successfully (or disabled).
+* `red` – any critical issue: no successful contact within `stale_after_seconds`
+  (or the latest run of a health task failed), CPU/memory/disk/IO above the
+  critical threshold, network target unreachable or port closed.
+* `yellow` – any warning: thresholds above warn level, packet loss, upgradable
+  or removable packages, errors found in log files.
+* `green` – otherwise.

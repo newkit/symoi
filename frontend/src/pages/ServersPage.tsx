@@ -1,0 +1,450 @@
+import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { Link, useSearchParams } from "react-router-dom";
+import { CheckCircle2, KeyRound, Loader2, Lock, Pencil, Plug, Plus, Trash2, XCircle } from "lucide-react";
+import { api, errorMessage } from "../api/client";
+import type { AuthMethod, Server, ServerInput, SshKey } from "../api/types";
+import { useAsync } from "../lib/useAsync";
+import { ConfirmDialog, Modal } from "../components/Modal";
+import { useToast } from "../components/Toast";
+import { EmptyState, ErrorBox, PageHeader, Spinner, Toggle } from "../components/ui";
+
+type TestResult = { success: boolean; message: string } | "pending";
+
+function TestResultView({ r }: { r: TestResult | undefined }) {
+  if (!r) return null;
+  if (r === "pending")
+    return (
+      <div className="flex items-center gap-2 text-sm text-zinc-500">
+        <Loader2 className="size-4 animate-spin" /> Testing connection…
+      </div>
+    );
+  return (
+    <div
+      className={`flex items-start gap-2 rounded-md border p-2 text-sm ${
+        r.success
+          ? "border-green-200 bg-green-50 text-green-800 dark:border-green-900/60 dark:bg-green-950/40 dark:text-green-200"
+          : "border-red-200 bg-red-50 text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200"
+      }`}
+    >
+      {r.success ? <CheckCircle2 className="mt-0.5 size-4 shrink-0" /> : <XCircle className="mt-0.5 size-4 shrink-0" />}
+      <pre className="min-w-0 flex-1 font-sans whitespace-pre-wrap break-words">{r.message || (r.success ? "Connection OK" : "Connection failed")}</pre>
+    </div>
+  );
+}
+
+interface FormState {
+  name: string;
+  hostname: string;
+  port: string;
+  username: string;
+  auth_method: AuthMethod;
+  password: string;
+  ssh_key_id: string;
+  use_become: boolean;
+  enabled: boolean;
+  description: string;
+}
+
+function toForm(s: Server | null): FormState {
+  return {
+    name: s?.name ?? "",
+    hostname: s?.hostname ?? "",
+    port: String(s?.port ?? 22),
+    username: s?.username ?? "root",
+    auth_method: s?.auth_method ?? "key",
+    password: "",
+    ssh_key_id: s?.ssh_key_id != null ? String(s.ssh_key_id) : "",
+    use_become: s?.use_become ?? false,
+    enabled: s?.enabled ?? true,
+    description: s?.description ?? "",
+  };
+}
+
+function ServerFormModal({ server, open, keys, onClose, onSaved }: { server: Server | null; open: boolean; keys: SshKey[]; onClose: () => void; onSaved: (s: Server) => void }) {
+  const [f, setF] = useState<FormState>(() => toForm(server));
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [test, setTest] = useState<TestResult | undefined>();
+  const toast = useToast();
+
+  useEffect(() => {
+    if (open) {
+      setF(toForm(server));
+      setError(null);
+      setTest(undefined);
+    }
+  }, [open, server]);
+
+  const set = <K extends keyof FormState>(k: K, v: FormState[K]) => setF((x) => ({ ...x, [k]: v }));
+
+  const validate = (): string | null => {
+    if (!f.name.trim()) return "Name is required";
+    if (!f.hostname.trim()) return "Hostname is required";
+    if (!f.username.trim()) return "User is required";
+    const port = Number(f.port);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return "Port must be between 1 and 65535";
+    if (f.auth_method === "key" && !f.ssh_key_id) return "Select an SSH key";
+    if (f.auth_method === "password" && !server && !f.password) return "Password is required";
+    if (f.auth_method === "password" && server && !server.has_password && !f.password) return "Password is required";
+    return null;
+  };
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    const v = validate();
+    if (v) {
+      setError(v);
+      return;
+    }
+    const body: ServerInput = {
+      name: f.name.trim(),
+      hostname: f.hostname.trim(),
+      port: Number(f.port),
+      username: f.username.trim(),
+      auth_method: f.auth_method,
+      // on PUT an empty/null password keeps the existing one
+      password: f.password ? f.password : null,
+      ssh_key_id: f.auth_method === "key" && f.ssh_key_id ? Number(f.ssh_key_id) : null,
+      use_become: f.use_become,
+      enabled: f.enabled,
+      description: f.description,
+    };
+    setSaving(true);
+    setError(null);
+    try {
+      const saved = server ? await api.updateServer(server.id, body) : await api.createServer(body);
+      toast.success(server ? `Server "${saved.name}" updated` : `Server "${saved.name}" added`);
+      onSaved(saved);
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const runTest = async () => {
+    if (!server) return;
+    setTest("pending");
+    try {
+      setTest(await api.testServer(server.id));
+    } catch (err) {
+      setTest({ success: false, message: errorMessage(err) });
+    }
+  };
+
+  return (
+    <Modal
+      open={open}
+      onClose={onClose}
+      title={server ? `Edit server ${server.name}` : "Add server"}
+      size="lg"
+      footer={
+        <>
+          {server && (
+            <button type="button" className="btn-secondary mr-auto" onClick={runTest} disabled={test === "pending"} title="Tests the saved configuration">
+              <Plug className="size-4" /> Test connection
+            </button>
+          )}
+          <button type="button" className="btn-secondary" onClick={onClose} disabled={saving}>
+            Cancel
+          </button>
+          <button type="submit" form="server-form" className="btn-primary" disabled={saving}>
+            {saving ? "Saving…" : server ? "Save" : "Add server"}
+          </button>
+        </>
+      }
+    >
+      <form id="server-form" onSubmit={submit} className="grid gap-4 sm:grid-cols-6">
+        {error && (
+          <div className="sm:col-span-6">
+            <ErrorBox error={error} />
+          </div>
+        )}
+        <div className="sm:col-span-3">
+          <label className="label" htmlFor="s-name">
+            Name
+          </label>
+          <input id="s-name" className="input" value={f.name} onChange={(e) => set("name", e.target.value)} placeholder="web-01" required autoFocus />
+        </div>
+        <div className="sm:col-span-3">
+          <label className="label" htmlFor="s-host">
+            Hostname / IP
+          </label>
+          <input id="s-host" className="input" value={f.hostname} onChange={(e) => set("hostname", e.target.value)} placeholder="web-01.example.com" required />
+        </div>
+        <div className="sm:col-span-2">
+          <label className="label" htmlFor="s-port">
+            SSH port
+          </label>
+          <input id="s-port" className="input" type="number" min={1} max={65535} value={f.port} onChange={(e) => set("port", e.target.value)} />
+        </div>
+        <div className="sm:col-span-4">
+          <label className="label" htmlFor="s-user">
+            User
+          </label>
+          <input id="s-user" className="input" value={f.username} onChange={(e) => set("username", e.target.value)} required autoComplete="off" />
+        </div>
+        <fieldset className="sm:col-span-6">
+          <legend className="label">Authentication</legend>
+          <div className="flex gap-2">
+            {(
+              [
+                ["key", "SSH key", KeyRound],
+                ["password", "Password", Lock],
+              ] as const
+            ).map(([m, label, Icon]) => (
+              <label
+                key={m}
+                className={`flex cursor-pointer items-center gap-2 rounded-md border px-3 py-1.5 text-sm ${
+                  f.auth_method === m ? "border-blue-500 bg-blue-50 text-blue-800 dark:bg-blue-950/40 dark:text-blue-200" : "border-zinc-300 dark:border-zinc-700"
+                }`}
+              >
+                <input type="radio" name="auth" className="sr-only" checked={f.auth_method === m} onChange={() => set("auth_method", m)} />
+                <Icon className="size-4" /> {label}
+              </label>
+            ))}
+          </div>
+        </fieldset>
+        {f.auth_method === "key" && (
+          <div className="sm:col-span-6">
+            <label className="label" htmlFor="s-key">
+              SSH key
+            </label>
+            <select id="s-key" className="input" value={f.ssh_key_id} onChange={(e) => set("ssh_key_id", e.target.value)}>
+              <option value="">– select a key –</option>
+              {keys.map((k) => (
+                <option key={k.id} value={k.id}>
+                  {k.name} ({k.key_type}, {k.fingerprint.slice(0, 20)}…)
+                </option>
+              ))}
+            </select>
+            {keys.length === 0 && (
+              <p className="help">
+                No SSH keys yet.{" "}
+                <Link to="/settings" className="text-blue-600 hover:underline dark:text-blue-400">
+                  Add or generate one in Settings
+                </Link>
+                .
+              </p>
+            )}
+          </div>
+        )}
+        <div className="sm:col-span-6">
+          <label className="label" htmlFor="s-pass">
+            Password {f.auth_method === "key" && <span className="font-normal text-zinc-500">(optional, used as sudo password)</span>}
+          </label>
+          <input
+            id="s-pass"
+            className="input"
+            type="password"
+            autoComplete="new-password"
+            value={f.password}
+            onChange={(e) => set("password", e.target.value)}
+            placeholder={server?.has_password ? "•••••••• (unchanged)" : ""}
+          />
+          {server?.has_password && <p className="help">A password is stored. Leave empty to keep the existing password.</p>}
+        </div>
+        <div className="space-y-3 sm:col-span-6">
+          <Toggle checked={f.use_become} onChange={(v) => set("use_become", v)} label="Use sudo (become) for privileged steps" help="The become password is the login password, if one is set." />
+          <Toggle checked={f.enabled} onChange={(v) => set("enabled", v)} label="Enabled" help="Disabled servers are not polled." />
+        </div>
+        <div className="sm:col-span-6">
+          <label className="label" htmlFor="s-desc">
+            Description
+          </label>
+          <textarea id="s-desc" className="input" rows={2} value={f.description} onChange={(e) => set("description", e.target.value)} />
+        </div>
+        {server && (
+          <div className="sm:col-span-6">
+            <TestResultView r={test} />
+          </div>
+        )}
+        <button type="submit" className="hidden" />
+      </form>
+    </Modal>
+  );
+}
+
+export function ServersPage() {
+  const servers = useAsync(() => api.listServers(), []);
+  const keys = useAsync(() => api.listSshKeys(), []);
+  const toast = useToast();
+  const [params, setParams] = useSearchParams();
+  const [editing, setEditing] = useState<Server | null>(null);
+  const [formOpen, setFormOpen] = useState(false);
+  const [deleting, setDeleting] = useState<Server | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [tests, setTests] = useState<Record<number, TestResult>>({});
+
+  const keyName = useMemo(() => new Map((keys.data ?? []).map((k) => [k.id, k.name])), [keys.data]);
+  const list = useMemo(() => [...(servers.data ?? [])].sort((a, b) => a.name.localeCompare(b.name)), [servers.data]);
+
+  // deep link: /servers?edit=<id>
+  useEffect(() => {
+    const id = Number(params.get("edit"));
+    if (!id || !servers.data) return;
+    const s = servers.data.find((x) => x.id === id);
+    if (s) {
+      setEditing(s);
+      setFormOpen(true);
+    }
+    setParams({}, { replace: true });
+  }, [params, servers.data, setParams]);
+
+  const openNew = () => {
+    setEditing(null);
+    setFormOpen(true);
+  };
+
+  const doDelete = async () => {
+    if (!deleting) return;
+    setBusy(true);
+    try {
+      await api.deleteServer(deleting.id);
+      toast.success(`Server "${deleting.name}" deleted`);
+      setDeleting(null);
+      void servers.reload();
+      void keys.reload();
+    } catch (e) {
+      toast.error(errorMessage(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const test = async (s: Server) => {
+    setTests((t) => ({ ...t, [s.id]: "pending" }));
+    try {
+      const r = await api.testServer(s.id);
+      setTests((t) => ({ ...t, [s.id]: r }));
+      if (r.success) toast.success(`${s.name}: connection OK`);
+      else toast.error(`${s.name}: ${r.message || "connection failed"}`);
+    } catch (e) {
+      setTests((t) => ({ ...t, [s.id]: { success: false, message: errorMessage(e) } }));
+      toast.error(errorMessage(e));
+    }
+  };
+
+  return (
+    <div>
+      <PageHeader
+        title="Servers"
+        subtitle="Machines monitored via SSH / Ansible"
+        actions={
+          <button className="btn-primary" onClick={openNew}>
+            <Plus className="size-4" /> Add server
+          </button>
+        }
+      />
+      {servers.error && <ErrorBox error={servers.error} onRetry={() => void servers.reload()} />}
+      {servers.loading && <Spinner />}
+      {servers.data && list.length === 0 && (
+        <div className="card">
+          <EmptyState title="No servers configured">
+            <button className="btn-primary mt-2" onClick={openNew}>
+              <Plus className="size-4" /> Add your first server
+            </button>
+          </EmptyState>
+        </div>
+      )}
+      {list.length > 0 && (
+        <div className="card overflow-x-auto">
+          <table className="table-base">
+            <thead>
+              <tr>
+                <th>Name</th>
+                <th>Address</th>
+                <th>Auth</th>
+                <th>Sudo</th>
+                <th>Enabled</th>
+                <th className="text-right">Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {list.map((s) => {
+                const tr = tests[s.id];
+                return (
+                  <tr key={s.id}>
+                    <td>
+                      <Link to={`/servers/${s.id}`} className="font-medium text-blue-700 hover:underline dark:text-blue-300">
+                        {s.name}
+                      </Link>
+                      {s.description && <div className="max-w-xs truncate text-xs text-zinc-500">{s.description}</div>}
+                    </td>
+                    <td className="font-mono text-xs">
+                      {s.username}@{s.hostname}
+                      {s.port !== 22 ? `:${s.port}` : ""}
+                    </td>
+                    <td className="text-xs">
+                      {s.auth_method === "key" ? (
+                        <span className="inline-flex items-center gap-1">
+                          <KeyRound className="size-3.5" /> {s.ssh_key_id != null ? keyName.get(s.ssh_key_id) ?? `key #${s.ssh_key_id}` : "–"}
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1">
+                          <Lock className="size-3.5" /> password{!s.has_password && <span className="text-red-600"> (missing)</span>}
+                        </span>
+                      )}
+                    </td>
+                    <td className="text-xs">{s.use_become ? "yes" : "no"}</td>
+                    <td className="text-xs">
+                      {s.enabled ? <span className="text-green-700 dark:text-green-400">enabled</span> : <span className="text-zinc-500">disabled</span>}
+                    </td>
+                    <td>
+                      <div className="flex items-center justify-end gap-1">
+                        {tr && tr !== "pending" && (
+                          <span title={tr.message}>{tr.success ? <CheckCircle2 className="size-4 text-status-good" /> : <XCircle className="size-4 text-status-critical" />}</span>
+                        )}
+                        <button className="btn-ghost px-2" onClick={() => test(s)} disabled={tr === "pending"} title="Test connection">
+                          {tr === "pending" ? <Loader2 className="size-4 animate-spin" /> : <Plug className="size-4" />}
+                          <span className="hidden lg:inline">Test</span>
+                        </button>
+                        <button
+                          className="btn-ghost px-2"
+                          onClick={() => {
+                            setEditing(s);
+                            setFormOpen(true);
+                          }}
+                          title="Edit"
+                        >
+                          <Pencil className="size-4" />
+                          <span className="hidden lg:inline">Edit</span>
+                        </button>
+                        <button className="btn-ghost px-2 text-red-600 dark:text-red-400" onClick={() => setDeleting(s)} title="Delete">
+                          <Trash2 className="size-4" />
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+      <ServerFormModal
+        open={formOpen}
+        server={editing}
+        keys={keys.data ?? []}
+        onClose={() => setFormOpen(false)}
+        onSaved={() => {
+          setFormOpen(false);
+          void servers.reload();
+          void keys.reload();
+        }}
+      />
+      <ConfirmDialog
+        open={deleting !== null}
+        title="Delete server"
+        message={
+          <>
+            Delete <strong>{deleting?.name}</strong>? All collected results, task runs and logs for this server will be removed as well.
+          </>
+        }
+        busy={busy}
+        onConfirm={doDelete}
+        onClose={() => setDeleting(null)}
+      />
+    </div>
+  );
+}

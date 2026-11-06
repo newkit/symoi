@@ -1,0 +1,34 @@
+---
+# Status: OS vendor, version and patch level (kernel).
+# Output: {distribution, version, major_version, release, os_family, kernel, architecture, hostname, uptime_seconds, pkg_mgr}
+- name: Collect OS information
+  hosts: all
+  gather_facts: true
+  gather_subset: [min]
+  tasks:
+    - name: Read uptime
+      ansible.builtin.command: cat /proc/uptime
+      register: uptime
+      changed_when: false
+
+    - name: Build result
+      ansible.builtin.set_fact:
+        symo_result: >-
+          {{ {'distribution': ansible_facts.distribution | default('unknown'),
+              'version': ansible_facts.distribution_version | default(''),
+              'major_version': ansible_facts.distribution_major_version | default(''),
+              'release': ansible_facts.distribution_release | default(''),
+              'os_family': ansible_facts.os_family | default(''),
+              'kernel': ansible_facts.kernel | default(''),
+              'architecture': ansible_facts.architecture | default(''),
+              'hostname': ansible_facts.fqdn | default(ansible_facts.hostname | default('')),
+              'uptime_seconds': uptime.stdout.split() | first | float | int,
+              'pkg_mgr': ansible_facts.pkg_mgr | default('unknown')} }}
+
+    - name: Write result
+      ansible.builtin.copy:
+        content: "{{ symo_result | to_json }}"
+        dest: "{{ output_file }}"
+        mode: "0600"
+      delegate_to: localhost
+      become: false

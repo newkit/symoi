@@ -1,0 +1,111 @@
+---
+# Status: transfer log files (tail of each file, at most max_bytes) and
+# optionally recent warning+ entries of the systemd journal to the monitoring
+# host. The backend stores and analyzes them for errors / warnings.
+# Parameters: paths (list), max_bytes (int), journal (bool), journal_lines (int)
+# Extra vars set by the backend: output_file, output_dir
+# Output: {files: [{path, exists, size, truncated, local_file, error}]}
+- name: Collect log files
+  hosts: all
+  gather_facts: false
+  vars:
+    log_paths: "{{ paths | default(['/var/log/syslog', '/var/log/messages']) }}"
+    limit: "{{ max_bytes | default(524288) | int }}"
+    priv: "{{ use_become | default(false) | bool }}"
+  tasks:
+    - name: Stat log files
+      ansible.builtin.stat:
+        path: "{{ item }}"
+        get_checksum: false
+      loop: "{{ log_paths }}"
+      register: st
+      become: "{{ priv }}"
+
+    - name: Create remote staging directory
+      ansible.builtin.tempfile:
+        state: directory
+        suffix: symo
+      register: stage
+      become: "{{ priv }}"
+
+    - name: Copy tail of each log file to staging
+      ansible.builtin.shell: "tail -c {{ limit }} -- {{ item.stat.path | quote }} > {{ stage.path }}/{{ idx }}.log"
+      loop: "{{ st.results }}"
+      loop_control:
+        index_var: idx
+        label: "{{ item.item }}"
+      when: item.stat.exists and item.stat.isreg and (item.stat.readable or priv)
+      register: tails
+      changed_when: false
+      failed_when: false
+      become: "{{ priv }}"
+
+    - name: Export systemd journal (warning and above)
+      ansible.builtin.shell: >-
+        command -v journalctl >/dev/null &&
+        journalctl --no-pager -q -o short-iso -p warning -n {{ journal_lines | default(2000) | int }}
+        > {{ stage.path }}/journal.log
+      register: jr
+      changed_when: false
+      failed_when: false
+      when: journal | default(true) | bool
+      become: "{{ priv }}"
+
+    - name: Fetch staged log files
+      ansible.builtin.fetch:
+        src: "{{ stage.path }}/{{ idx }}.log"
+        dest: "{{ output_dir }}/{{ idx }}.log"
+        flat: true
+      loop: "{{ tails.results }}"
+      loop_control:
+        index_var: idx
+        label: "{{ item.item.item | default('') }}"
+      when: item.rc is defined and item.rc == 0
+      become: "{{ priv }}"
+
+    - name: Fetch journal export
+      ansible.builtin.fetch:
+        src: "{{ stage.path }}/journal.log"
+        dest: "{{ output_dir }}/journal.log"
+        flat: true
+      when: jr.rc is defined and jr.rc == 0
+      become: "{{ priv }}"
+
+    - name: Remove remote staging directory
+      ansible.builtin.file:
+        path: "{{ stage.path }}"
+        state: absent
+      become: "{{ priv }}"
+
+    - name: Build result
+      ansible.builtin.set_fact:
+        symo_result: >-
+          {%- set files = [] -%}
+          {%- for r in st.results -%}
+          {%-   set t = tails.results[loop.index0] -%}
+          {%-   set ok = t.rc is defined and t.rc == 0 -%}
+          {%-   set size = r.stat.size | default(0) | int -%}
+          {%-   set err = none if ok else ('not found' if not r.stat.exists else
+                 ('not a regular file' if not r.stat.isreg else
+                 ('permission denied (enable sudo/become)' if not (r.stat.readable or priv) else
+                 (t.stderr | default('copy failed'))))) -%}
+          {%-   set _ = files.append({'path': r.item, 'exists': r.stat.exists, 'size': size,
+                                      'truncated': ok and size > (limit | int),
+                                      'local_file': (loop.index0 ~ '.log') if ok else none,
+                                      'error': err}) -%}
+          {%- endfor -%}
+          {%- if journal | default(true) | bool -%}
+          {%-   set jok = jr.rc is defined and jr.rc == 0 -%}
+          {%-   set _ = files.append({'path': 'journalctl', 'exists': jok, 'size': 0, 'truncated': false,
+                                      'local_file': 'journal.log' if jok else none,
+                                      'error': none if jok else 'journalctl not available'}) -%}
+          {%- endif -%}
+          {{ {'files': files} }}
+
+    - name: Write result
+      ansible.builtin.copy:
+        content: "{{ symo_result | to_json }}"
+        dest: "{{ output_file }}"
+        mode: "0600"
+      delegate_to: localhost
+      become: false

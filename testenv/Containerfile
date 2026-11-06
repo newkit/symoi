@@ -1,0 +1,12 @@
+# Disposable SSH target for manual / end-to-end testing of SymoAI.
+# Login: user "symo", password "symo" (sudo allowed with password).
+FROM docker.io/library/debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        openssh-server python3 sudo iputils-ping procps \
+    && mkdir -p /run/sshd \
+    && useradd -m -s /bin/bash symo && echo 'symo:symo' | chpasswd \
+    && echo 'symo ALL=(ALL) ALL' > /etc/sudoers.d/symo \
+    && printf 'Nov  6 10:00:00 target app[1]: started\nNov  6 10:00:01 target app[1]: ERROR: database connection lost\nNov  6 10:00:02 target app[1]: warning: retrying in 5s\n' > /var/log/app.log \
+    && chmod 640 /var/log/app.log
+EXPOSE 22
+CMD ["/usr/sbin/sshd", "-D", "-e"]

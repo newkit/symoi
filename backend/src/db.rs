@@ -1,0 +1,174 @@
+//! Shared database helpers.
+
+use crate::{
+    ansible::Target,
+    kinds::TaskKind,
+    models::{ResultPoint, ServerRow, TaskRow},
+    settings::Settings,
+    status::{self, Evaluation, StatusInput},
+};
+use chrono::{DateTime, Utc};
+use serde_json::Value;
+use sqlx::PgPool;
+use std::collections::HashMap;
+
+pub const SERVER_COLS: &str = "id, name, hostname, port, username, auth_method, password, ssh_key_id, \
+                               use_become, enabled, description, created_at, updated_at";
+pub const TASK_COLS: &str = "id, name, kind, description, parameters, server_ids, periodic, interval_seconds, \
+                             enabled, created_at, updated_at";
+
+pub async fn server_row(pool: &PgPool, id: i64) -> sqlx::Result<Option<ServerRow>> {
+    sqlx::query_as(&format!("SELECT {SERVER_COLS} FROM servers WHERE id = $1"))
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+}
+
+pub async fn server_rows(pool: &PgPool) -> sqlx::Result<Vec<ServerRow>> {
+    sqlx::query_as(&format!("SELECT {SERVER_COLS} FROM servers ORDER BY name")).fetch_all(pool).await
+}
+
+pub async fn task_row(pool: &PgPool, id: i64) -> sqlx::Result<Option<TaskRow>> {
+    sqlx::query_as(&format!("SELECT {TASK_COLS} FROM tasks WHERE id = $1")).bind(id).fetch_optional(pool).await
+}
+
+pub async fn task_rows(pool: &PgPool) -> sqlx::Result<Vec<TaskRow>> {
+    sqlx::query_as(&format!("SELECT {TASK_COLS} FROM tasks ORDER BY name")).fetch_all(pool).await
+}
+
+/// Build the ansible connection target for a server (loads the private key).
+pub async fn target_for(pool: &PgPool, s: &ServerRow) -> anyhow::Result<Target> {
+    let private_key = match (s.auth_method.as_str(), s.ssh_key_id) {
+        ("key", Some(key_id)) => {
+            let row: Option<(String,)> = sqlx::query_as("SELECT private_key FROM ssh_keys WHERE id = $1")
+                .bind(key_id)
+                .fetch_optional(pool)
+                .await?;
+            Some(row.ok_or_else(|| anyhow::anyhow!("SSH key {key_id} not found"))?.0)
+        }
+        ("key", None) => anyhow::bail!("server uses key authentication but has no SSH key"),
+        _ => None,
+    };
+    Ok(Target {
+        host: s.hostname.clone(),
+        port: u16::try_from(s.port).unwrap_or(22),
+        user: s.username.clone(),
+        password: if s.auth_method == "password" { s.password.clone() } else { None },
+        private_key,
+        use_become: s.use_become,
+        become_password: if s.use_become { s.password.clone() } else { None },
+        connection: None,
+    })
+}
+
+/// Create one default task per kind on the very first start.
+pub async fn seed_default_tasks(pool: &PgPool) -> anyhow::Result<()> {
+    let seeded: Option<(Value,)> = sqlx::query_as("SELECT value FROM settings WHERE key = 'seeded'")
+        .fetch_optional(pool)
+        .await?;
+    if seeded.is_some() {
+        return Ok(());
+    }
+    let mut tx = pool.begin().await?;
+    for kind in TaskKind::ALL {
+        let params = kind.sanitize_params(&Value::Null).map_err(anyhow::Error::msg)?;
+        sqlx::query(
+            "INSERT INTO tasks (name, kind, description, parameters, interval_seconds)
+             VALUES ($1, $2, $3, $4, $5) ON CONFLICT (name) DO NOTHING",
+        )
+        .bind(kind.label())
+        .bind(kind.as_str())
+        .bind(kind.description())
+        .bind(params)
+        .bind(kind.seed_interval())
+        .execute(&mut *tx)
+        .await?;
+    }
+    sqlx::query("INSERT INTO settings (key, value) VALUES ('seeded', 'true'::jsonb)").execute(&mut *tx).await?;
+    tx.commit().await?;
+    tracing::info!("seeded default tasks");
+    Ok(())
+}
+
+#[derive(sqlx::FromRow)]
+struct LatestRow {
+    kind: String,
+    id: i64,
+    collected_at: DateTime<Utc>,
+    data: Value,
+}
+
+#[derive(sqlx::FromRow)]
+struct LatestRunRow {
+    kind: String,
+    status: String,
+    unreachable: bool,
+    error: Option<String>,
+    finished_at: Option<DateTime<Utc>>,
+}
+
+pub struct ServerStatusData {
+    pub evaluation: Evaluation,
+    pub last_contact: Option<DateTime<Utc>>,
+    pub latest: HashMap<TaskKind, ResultPoint>,
+}
+
+/// Latest result per kind (packages reduced to `{count}`), latest run per
+/// kind and last successful contact => status evaluation.
+pub async fn server_status(pool: &PgPool, settings: &Settings, s: &ServerRow) -> sqlx::Result<ServerStatusData> {
+    let rows: Vec<LatestRow> = sqlx::query_as(
+        "SELECT DISTINCT ON (kind) kind, id, collected_at,
+                CASE WHEN kind = 'packages' THEN jsonb_build_object('count', data->'count') ELSE data END AS data
+         FROM results WHERE server_id = $1 ORDER BY kind, collected_at DESC",
+    )
+    .bind(s.id)
+    .fetch_all(pool)
+    .await?;
+    let mut latest = HashMap::new();
+    for r in rows {
+        if let Ok(k) = r.kind.parse::<TaskKind>() {
+            latest.insert(k, ResultPoint { id: r.id, collected_at: r.collected_at, data: r.data });
+        }
+    }
+
+    let runs: Vec<LatestRunRow> = sqlx::query_as(
+        "SELECT DISTINCT ON (kind) kind, status, unreachable, error, finished_at
+         FROM task_runs WHERE server_id = $1 AND status <> 'running'
+         ORDER BY kind, started_at DESC",
+    )
+    .bind(s.id)
+    .fetch_all(pool)
+    .await?;
+
+    let last_contact: Option<(Option<DateTime<Utc>>,)> =
+        sqlx::query_as("SELECT max(finished_at) FROM task_runs WHERE server_id = $1 AND status = 'success'")
+            .bind(s.id)
+            .fetch_optional(pool)
+            .await?;
+    let last_contact = last_contact.and_then(|r| r.0);
+
+    // The most recent finished run decides whether the server is unreachable right now.
+    let newest = runs.iter().filter(|r| r.finished_at.is_some()).max_by_key(|r| r.finished_at);
+    let unreachable = newest
+        .filter(|r| r.status == "failed" && r.unreachable)
+        .map(|r| r.error.clone().unwrap_or_else(|| "unreachable".into()));
+    let failed_runs: Vec<(TaskKind, String)> = runs
+        .iter()
+        .filter(|r| r.status == "failed" && !r.unreachable)
+        .filter_map(|r| Some((r.kind.parse::<TaskKind>().ok()?, r.error.clone().unwrap_or_default())))
+        .collect();
+
+    // Data of a kind whose most recent run failed is outdated: it is still
+    // returned for display, but must not drive the status (the failure itself
+    // is reported as an issue).
+    let data: HashMap<TaskKind, Value> = latest
+        .iter()
+        .filter(|(k, _)| !failed_runs.iter().any(|(f, _)| f == *k))
+        .map(|(k, v)| (*k, v.data.clone()))
+        .collect();
+    let evaluation = status::evaluate(
+        settings,
+        &StatusInput { enabled: s.enabled, now: Utc::now(), last_contact, unreachable, failed_runs, latest: &data },
+    );
+    Ok(ServerStatusData { evaluation, last_contact, latest })
+}

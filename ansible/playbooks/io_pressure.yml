@@ -1,0 +1,44 @@
+---
+# Health: IO pressure stall information (PSI, kernel >= 4.20 with CONFIG_PSI).
+# Output: {available, some: {avg10, avg60, avg300, total} | null, full: {...} | null}
+- name: Collect IO pressure
+  hosts: all
+  gather_facts: false
+  tasks:
+    - name: Check for /proc/pressure/io
+      ansible.builtin.stat:
+        path: /proc/pressure/io
+      register: psi
+
+    - name: Read /proc/pressure/io
+      ansible.builtin.command: cat /proc/pressure/io
+      register: pressure
+      changed_when: false
+      failed_when: false
+      when: psi.stat.exists
+
+    - name: Build result
+      ansible.builtin.set_fact:
+        symo_result: >-
+          {%- set r = {'available': false, 'some': none, 'full': none} -%}
+          {%- if psi.stat.exists and (pressure.rc | default(1)) == 0 -%}
+          {%- set _ = r.update({'available': true}) -%}
+          {%- for line in pressure.stdout_lines -%}
+          {%- set f = line.split() -%}
+          {%- set v = {} -%}
+          {%- for kv in f[1:] -%}
+          {%- set pair = kv.split('=') -%}
+          {%- set _ = v.update({pair[0]: (pair[1] | int) if pair[0] == 'total' else (pair[1] | float)}) -%}
+          {%- endfor -%}
+          {%- set _ = r.update({f[0]: v}) -%}
+          {%- endfor -%}
+          {%- endif -%}
+          {{ r }}
+
+    - name: Write result
+      ansible.builtin.copy:
+        content: "{{ symo_result | to_json }}"
+        dest: "{{ output_file }}"
+        mode: "0600"
+      delegate_to: localhost
+      become: false

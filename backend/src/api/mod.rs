@@ -1,0 +1,81 @@
+//! HTTP API (see docs/API.md).
+
+mod data;
+mod keys;
+mod servers;
+mod settings;
+mod tasks;
+
+use crate::{error::AppError, AppState};
+use axum::{
+    extract::{rejection::JsonRejection, FromRequest},
+    http::StatusCode,
+    response::IntoResponse,
+    routing::{delete, get, post},
+    Json, Router,
+};
+use serde_json::json;
+use tower_http::{
+    services::{ServeDir, ServeFile},
+    trace::TraceLayer,
+};
+
+/// JSON extractor that reports malformed bodies as `{ "error": ... }`.
+#[derive(FromRequest)]
+#[from_request(via(axum::Json), rejection(AppError))]
+pub struct ApiJson<T>(pub T);
+
+impl From<JsonRejection> for AppError {
+    fn from(r: JsonRejection) -> Self {
+        AppError::BadRequest(r.body_text())
+    }
+}
+
+async fn health() -> Json<serde_json::Value> {
+    Json(json!({ "status": "ok" }))
+}
+
+async fn api_not_found() -> impl IntoResponse {
+    (StatusCode::NOT_FOUND, Json(json!({ "error": "no such API endpoint" })))
+}
+
+pub fn api_router() -> Router<AppState> {
+    Router::new()
+        .route("/health", get(health))
+        // ssh keys
+        .route("/ssh-keys", get(keys::list).post(keys::import))
+        .route("/ssh-keys/generate", post(keys::generate))
+        .route("/ssh-keys/{id}", delete(keys::delete))
+        // servers
+        .route("/servers", get(servers::list).post(servers::create))
+        .route("/servers/{id}", get(servers::get).put(servers::update).delete(servers::delete))
+        .route("/servers/{id}/test", post(servers::test))
+        .route("/servers/{id}/run", post(servers::run_all))
+        .route("/servers/{id}/status", get(data::server_status))
+        .route("/servers/{id}/results", get(data::results))
+        .route("/servers/{id}/packages", get(data::packages))
+        .route("/servers/{id}/logs", get(data::server_logs))
+        .route("/logs/{id}", get(data::log_file))
+        // tasks
+        .route("/task-kinds", get(tasks::kinds))
+        .route("/tasks", get(tasks::list).post(tasks::create))
+        .route("/tasks/{id}", get(tasks::get).put(tasks::update).delete(tasks::delete))
+        .route("/tasks/{id}/run", post(tasks::run))
+        // runs, status, settings
+        .route("/runs", get(data::runs))
+        .route("/runs/{id}", get(data::run))
+        .route("/status", get(data::status_all))
+        .route("/settings", get(settings::get).put(settings::put))
+        .fallback(api_not_found)
+}
+
+pub fn router(state: AppState) -> Router {
+    let static_dir = state.config.static_dir.clone();
+    let index = static_dir.join("index.html");
+    let spa = ServeDir::new(&static_dir).fallback(ServeFile::new(index));
+    Router::new()
+        .nest("/api", api_router())
+        .fallback_service(spa)
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
+}

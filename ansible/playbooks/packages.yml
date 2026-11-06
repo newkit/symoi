@@ -1,0 +1,60 @@
+---
+# Status: list of installed packages.
+# Output: {count, packages: [{name, version, arch}]}
+- name: Collect installed packages
+  hosts: all
+  gather_facts: false
+  vars:
+    # !unsafe: the rpm query format contains "{%" which must not be templated
+    rpm_qf: !unsafe '%{NAME}\t%|EPOCH?{%{EPOCH}:}:{}|%{VERSION}-%{RELEASE}\t%{ARCH}\n'
+    # tests set this to exercise the CLI fallback on hosts that have the python bindings
+    use_cli: "{{ symo_force_cli | default(false) | bool }}"
+  tasks:
+    # package_facts needs python bindings (python3-apt / rpm) on the target;
+    # fall back to dpkg-query / rpm when they are missing.
+    - name: Gather package facts
+      ansible.builtin.package_facts:
+        manager: auto
+      register: pf
+      ignore_errors: true
+      when: not use_cli
+
+    - name: List packages with dpkg-query / rpm (fallback)
+      ansible.builtin.shell: >-
+        if command -v dpkg-query >/dev/null 2>&1; then
+          dpkg-query -W -f='${db:Status-Abbrev}\t${Package}\t${Version}\t${Architecture}\n' | awk -F'\t' '$1 ~ /^ii/ {print $2"\t"$3"\t"$4}';
+        elif command -v rpm >/dev/null 2>&1; then
+          rpm -qa --qf {{ rpm_qf | quote }};
+        else
+          echo "no supported package database (dpkg/rpm) found" >&2; exit 3;
+        fi
+      register: pkg_cmd
+      changed_when: false
+      when: use_cli or pf is failed
+
+    - name: Build result
+      ansible.builtin.set_fact:
+        symo_result: >-
+          {%- set pkgs = [] -%}
+          {%- if use_cli or pf is failed -%}
+          {%- for line in pkg_cmd.stdout_lines | sort -%}
+          {%- set f = line.split('\t') -%}
+          {%- if f | length >= 3 -%}{%- set _ = pkgs.append({'name': f[0], 'version': f[1], 'arch': f[2]}) -%}{%- endif -%}
+          {%- endfor -%}
+          {%- else -%}
+          {%- for name, versions in ansible_facts.packages | dictsort -%}
+          {%- for v in versions -%}
+          {%- set ver = (v.epoch ~ ':' if v.epoch is defined and v.epoch not in [none, '', 0, '0'] else '') ~ (v.version | default('', true)) ~ ('-' ~ v.release if v.release | default('', true) else '') -%}
+          {%- set _ = pkgs.append({'name': name, 'version': ver, 'arch': v.arch | default('', true)}) -%}
+          {%- endfor -%}
+          {%- endfor -%}
+          {%- endif -%}
+          {{ {'count': pkgs | length, 'packages': pkgs} }}
+
+    - name: Write result
+      ansible.builtin.copy:
+        content: "{{ symo_result | to_json }}"
+        dest: "{{ output_file }}"
+        mode: "0600"
+      delegate_to: localhost
+      become: false

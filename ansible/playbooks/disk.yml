@@ -1,0 +1,41 @@
+---
+# Health: disk usage of local, non-pseudo filesystems.
+# Output: {filesystems: [{device, fstype, size_kb, used_kb, available_kb, used_percent, mount}]}
+- name: Collect disk usage
+  hosts: all
+  gather_facts: false
+  tasks:
+    - name: Run df
+      ansible.builtin.command:
+        argv: [df, -P, -T, -k, -l, -x, tmpfs, -x, devtmpfs, -x, squashfs, -x, efivarfs]
+      register: df
+      changed_when: false
+      # df exits 1 if a single filesystem could not be read; we still parse the rest
+      failed_when: df.rc not in [0, 1] or (df.stdout_lines | length) < 2
+
+    - name: Build result
+      ansible.builtin.set_fact:
+        symo_result: >-
+          {%- set fs = [] -%}
+          {%- for line in df.stdout_lines[1:] -%}
+          {%- set f = line.split() -%}
+          {#- overlay mounts are container layers – only keep an overlay root (inside containers) -#}
+          {%- if f | length >= 7 and (f[1] != 'overlay' or (f[6:] | join(' ')) == '/') -%}
+          {%- set size = f[2] | int -%}
+          {%- set used = f[3] | int -%}
+          {%- set avail = f[4] | int -%}
+          {%- set _ = fs.append({'device': f[0], 'fstype': f[1], 'size_kb': size, 'used_kb': used,
+                                 'available_kb': avail,
+                                 'used_percent': ((used * 100.0 / (used + avail)) if (used + avail) > 0 else 0.0) | round(1),
+                                 'mount': f[6:] | join(' ')}) -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {{ {'filesystems': fs} }}
+
+    - name: Write result
+      ansible.builtin.copy:
+        content: "{{ symo_result | to_json }}"
+        dest: "{{ output_file }}"
+        mode: "0600"
+      delegate_to: localhost
+      become: false

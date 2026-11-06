@@ -1,0 +1,121 @@
+# SymoAI – Linux server monitoring
+
+Monitors a fleet of Linux servers over SSH using **Ansible** and shows the result
+in a web UI with a green / yellow / red status per server.
+
+| Area   | Collected data | Playbook |
+|--------|----------------|----------|
+| Health | CPU load (load avg / CPU count) | `cpu.yml` |
+| Health | RAM + swap usage | `memory.yml` |
+| Health | IO pressure (PSI `/proc/pressure/io`) | `io_pressure.yml` |
+| Health | Disk usage per filesystem | `disk.yml` |
+| Health | Network connectivity to a target host (ping, optional TCP port) | `network.yml` |
+| Status | OS vendor, version, kernel (patch level), uptime | `os_info.yml` |
+| Status | Installed packages | `packages.yml` |
+| Status | Upgradable + auto-removable packages (apt, dnf/dnf5/yum, zypper) | `updates.yml` |
+| Status | Log files + systemd journal, transferred, stored and analyzed for errors/warnings | `logs.yml` |
+
+Every task kind is exactly one playbook in `ansible/playbooks/` that does that one job and
+writes its result as JSON on the controller. `ping.yml` is used by "Test connection".
+
+## Architecture
+
+```
+ React/TS/Tailwind (Vite)  ──/api──▶  Rust (Axum + Tokio)  ──▶  PostgreSQL
+                                        │  scheduler (15 s tick) + executor (bounded concurrency)
+                                        ▼
+                                 ansible-playbook  ──ssh──▶  monitored servers
+```
+
+* `backend/` – Rust. `ansible.rs` builds a private temp dir per run (0600 inventory with
+  password or key file, `vars.json` with task parameters) and runs `ansible-playbook`;
+  `executor.rs` stores results / log files; `scheduler.rs` runs due periodic tasks and
+  retention cleanup; `status.rs` turns the latest data into a color + issues;
+  `logs.rs` classifies log lines. REST contract: [`docs/API.md`](docs/API.md).
+* `frontend/` – React + TypeScript + Tailwind + Vite. Screens: Status dashboard, server
+  drill-down (history charts per datapoint, packages, updates, logs, runs), Servers,
+  Tasks, Settings (SSH keys, default run rate, thresholds).
+* `ansible/` – the playbooks.
+
+### Status colors
+
+* **green** – contacted successfully recently, no issues.
+* **yellow** – needs attention: warn thresholds exceeded, packet loss, upgradable or
+  removable packages, error lines in logs, a task's last run failed.
+* **red** – severe: server unreachable or no successful contact for `stale_after_seconds`,
+  CPU / RAM / disk / IO above critical threshold, network target unreachable or port closed.
+* **grey (unknown)** – never contacted or disabled.
+
+Thresholds and the default job run rate (600 s) are editable in *Settings*. On first start one
+task per kind is created (all servers, periodic; packages / updates / OS info / logs every
+3600 s, the rest use the default rate).
+
+## Requirements
+
+* Rust ≥ 1.80, Node ≥ 20, PostgreSQL ≥ 13
+* `ansible-core` (`ansible-playbook` in `PATH`), `ssh`, `ssh-keygen`, and `sshpass` for
+  password authentication
+* Monitored servers: SSH + Python 3 (standard for Ansible). Optional `sudo` (enable
+  "use sudo" on the server to read root-only logs such as `/var/log/messages`).
+
+## Running
+
+```bash
+make db                       # PostgreSQL on 127.0.0.1:55433 (docker-compose.yml)
+cd frontend && npm ci && npm run build && cd ..
+make backend                  # http://localhost:8080  (API + built UI)
+# during UI development additionally:
+make frontend-dev             # http://localhost:5173 with hot reload
+```
+
+Backend environment variables:
+
+| Variable | Default | |
+|---|---|---|
+| `DATABASE_URL` | – (required) | `postgres://user:pass@host:port/db` |
+| `BIND_ADDR` | `0.0.0.0:8080` | |
+| `PLAYBOOK_DIR` | `../ansible/playbooks` | |
+| `STATIC_DIR` | `../frontend/dist` | built UI, served with SPA fallback |
+| `MAX_CONCURRENT_RUNS` | `8` | parallel ansible-playbook processes |
+| `RUN_TIMEOUT_SECS` | `300` | per playbook run |
+| `SYMO_HOST_KEY_CHECKING` | `false` | `true` = require known host keys in `~/.ssh/known_hosts` |
+| `ANSIBLE_PLAYBOOK` | `ansible-playbook` | binary path |
+| `RUST_LOG` | `info` | |
+
+Migrations run automatically on start.
+
+## Tests
+
+```bash
+make test
+```
+
+* **Playbook tests** (`backend/tests/playbooks.rs`) – one or more test per task: runs every real
+  playbook through the backend runner against localhost (`ansible_connection=local`),
+  validates the output with the same typed structs the backend stores, and checks
+  plausibility (e.g. `/` is in disk usage, kernel matches `uname -r`, ping to 127.0.0.1
+  succeeds and to TEST-NET fails, logs are truncated to `max_bytes`, missing files are reported,
+  the dpkg/rpm package fallback matches `package_facts`, unreachable SSH is detected).
+* **Unit tests** – status rules per kind/threshold, log classifier, parameter validation
+  (incl. rejection of injected `ansible_*` variables), inventory generation, error extraction,
+  SSH key import/generation, scheduler due-logic.
+* **API test** (`backend/tests/api.rs`) – full CRUD / validation / status flow against a real
+  database. Needs `TEST_DATABASE_URL` pointing to a **throw-away** database (schema is wiped);
+  skipped otherwise.
+* **Frontend** – vitest unit tests for formatters, status mapping, params, time ranges, logs.
+
+`make target` starts a disposable Debian SSH server on `127.0.0.1:2222` (user/password
+`symo`/`symo`, sudo allowed) to try the app end-to-end. Note: inside rootless containers
+`ping` is not permitted, so the network task fails there with a clear message; use a TCP
+port check (`check_port`) or a real host.
+
+## Security notes
+
+* Server passwords and private SSH keys are stored **in plain text** in PostgreSQL; protect
+  the database accordingly (encryption at rest with a master key is a sensible next step).
+  The API never returns them.
+* Host key checking is **off by default** for convenience (`SYMO_HOST_KEY_CHECKING=true`
+  to enforce it). Passwords are passed to Ansible via a 0600 inventory file, not the command line.
+* Task parameters are validated against a per-kind whitelist, so no arbitrary Ansible
+  variables can be injected. The UI/API has **no authentication** – run it on a trusted
+  network or behind an authenticating reverse proxy.

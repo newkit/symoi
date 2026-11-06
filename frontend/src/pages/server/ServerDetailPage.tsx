@@ -1,0 +1,218 @@
+import { useState } from "react";
+import { Link, useParams, useSearchParams } from "react-router-dom";
+import { ArrowLeft, Pencil, Play, RefreshCw } from "lucide-react";
+import { api, errorMessage } from "../../api/client";
+import type { CpuData, DiskData, IoPressureData, MemoryData, NetworkData, OsInfoData, ServerStatusDetail, Settings, StatusColor, UpdatesData } from "../../api/types";
+import { useAsync } from "../../lib/useAsync";
+import { useThresholds } from "../../lib/settings";
+import { formatDuration, formatKb, formatMs, formatNumber, formatPercent, relativeTime, formatDateTime } from "../../lib/format";
+import { levelToStatus, metricLevel } from "../../lib/status";
+import { ErrorBox, IssueList, Section, Spinner, StatTile, StatusBadge, StatusLight, Tabs } from "../../components/ui";
+import { useToast } from "../../components/Toast";
+import { CpuTab, DiskTab, IoTab, MemoryTab, NetworkTab } from "./HealthTabs";
+import { OsTab, PackagesTab, UpdatesTab } from "./InfoTabs";
+import { LogsTab } from "./LogsTab";
+import { RunsTab } from "./RunsTab";
+
+export type TabId = "overview" | "cpu" | "memory" | "io" | "disk" | "network" | "os" | "packages" | "updates" | "logs" | "runs";
+
+const TABS: { id: TabId; label: string }[] = [
+  { id: "overview", label: "Overview" },
+  { id: "cpu", label: "CPU" },
+  { id: "memory", label: "Memory" },
+  { id: "io", label: "IO pressure" },
+  { id: "disk", label: "Disk" },
+  { id: "network", label: "Network" },
+  { id: "os", label: "OS" },
+  { id: "packages", label: "Packages" },
+  { id: "updates", label: "Updates" },
+  { id: "logs", label: "Logs" },
+  { id: "runs", label: "Task runs" },
+];
+
+export interface TabProps {
+  serverId: number;
+  detail: ServerStatusDetail;
+  t: Settings;
+}
+
+function latestData<T>(d: ServerStatusDetail, kind: keyof ServerStatusDetail["latest"]): { data: T; at: string } | null {
+  const p = d.latest[kind];
+  return p ? { data: p.data as T, at: p.collected_at } : null;
+}
+
+function Overview({ detail, t, go }: TabProps & { go: (t: TabId) => void }) {
+  const s = detail.summary;
+  const cpu = latestData<CpuData>(detail, "cpu");
+  const mem = latestData<MemoryData>(detail, "memory");
+  const io = latestData<IoPressureData>(detail, "io_pressure");
+  const disk = latestData<DiskData>(detail, "disk");
+  const net = latestData<NetworkData>(detail, "network");
+  const os = latestData<OsInfoData>(detail, "os_info");
+  const upd = latestData<UpdatesData>(detail, "updates");
+  const pkgCount = (detail.latest.packages?.data as { count?: number } | undefined)?.count;
+  const netStatus: StatusColor = s.network_reachable === null ? "unknown" : s.network_reachable ? (net && net.data.packet_loss_percent > 0 ? "yellow" : "green") : "red";
+  const updCount = (s.upgradable_count ?? 0) + (s.removable_count ?? 0);
+  const at = (x: { at: string } | null) => (x ? `updated ${relativeTime(x.at)}` : "no data yet");
+
+  return (
+    <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+      <StatTile
+        label="CPU load per core"
+        value={formatNumber(s.cpu_load_per_core)}
+        sub={cpu ? `load ${cpu.data.load1.toFixed(2)} / ${cpu.data.load5.toFixed(2)} / ${cpu.data.load15.toFixed(2)} · ${cpu.data.cpu_count} CPUs` : at(cpu)}
+        status={levelToStatus(metricLevel(s.cpu_load_per_core, t.cpu_load_warn, t.cpu_load_crit))}
+        onClick={() => go("cpu")}
+      />
+      <StatTile
+        label="Memory used"
+        value={formatPercent(s.mem_used_percent)}
+        sub={mem ? `${formatKb(mem.data.mem_total_kb - mem.data.mem_available_kb)} of ${formatKb(mem.data.mem_total_kb)}` : at(mem)}
+        status={levelToStatus(metricLevel(s.mem_used_percent, t.memory_warn, t.memory_crit))}
+        onClick={() => go("memory")}
+      />
+      <StatTile
+        label="Disk (fullest filesystem)"
+        value={formatPercent(s.disk_max_used_percent)}
+        sub={disk ? `${disk.data.filesystems.length} filesystems` : at(disk)}
+        status={levelToStatus(metricLevel(s.disk_max_used_percent, t.disk_warn, t.disk_crit))}
+        onClick={() => go("disk")}
+      />
+      <StatTile
+        label="IO pressure (some, avg60)"
+        value={io && !io.data.available ? "n/a" : formatPercent(s.io_some_avg60)}
+        sub={io ? (io.data.available ? at(io) : "PSI not available on this kernel") : at(io)}
+        status={levelToStatus(metricLevel(s.io_some_avg60, t.io_pressure_warn, t.io_pressure_crit))}
+        onClick={() => go("io")}
+      />
+      <StatTile
+        label="Network"
+        value={s.network_reachable === null ? "–" : s.network_reachable ? "Reachable" : "Unreachable"}
+        sub={net ? `${net.data.target} · ${formatPercent(net.data.packet_loss_percent, 0)} loss · ${formatMs(net.data.rtt_avg_ms)}` : at(net)}
+        status={netStatus}
+        onClick={() => go("network")}
+      />
+      <StatTile
+        label="Outstanding updates"
+        value={s.upgradable_count === null ? "–" : String(s.upgradable_count)}
+        sub={upd ? `${s.removable_count ?? 0} removable · ${upd.data.pkg_mgr}` : at(upd)}
+        status={s.upgradable_count === null ? undefined : updCount > 0 ? "yellow" : "green"}
+        onClick={() => go("updates")}
+      />
+      <StatTile
+        label="Log findings"
+        value={s.log_errors === null ? "–" : `${s.log_errors} err`}
+        sub={s.log_warnings === null ? "no logs collected" : `${s.log_warnings} warnings`}
+        status={s.log_errors === null ? undefined : s.log_errors > 0 ? "yellow" : "green"}
+        onClick={() => go("logs")}
+      />
+      <StatTile
+        label="Operating system"
+        value={<span className="text-lg">{s.os ?? "–"}</span>}
+        sub={os ? `${os.data.kernel} · up ${formatDuration(os.data.uptime_seconds)}${pkgCount !== undefined ? ` · ${pkgCount} pkgs` : ""}` : at(os)}
+        onClick={() => go("os")}
+      />
+    </div>
+  );
+}
+
+export function ServerDetailPage() {
+  const { id } = useParams();
+  const serverId = Number(id);
+  const [params, setParams] = useSearchParams();
+  const tab = (TABS.some((x) => x.id === params.get("tab")) ? params.get("tab") : "overview") as TabId;
+  const go = (t: TabId) => setParams(t === "overview" ? {} : { tab: t }, { replace: false });
+  const res = useAsync(() => api.serverStatus(serverId), [serverId], { refreshMs: 30_000, enabled: Number.isFinite(serverId) });
+  const t = useThresholds();
+  const toast = useToast();
+  const [running, setRunning] = useState(false);
+
+  const runAll = async () => {
+    setRunning(true);
+    try {
+      const r = await api.runServer(serverId);
+      toast.success(`Queued ${r.queued} task run${r.queued === 1 ? "" : "s"}`);
+      window.setTimeout(() => void res.reload(), 3000);
+    } catch (e) {
+      toast.error(errorMessage(e));
+    } finally {
+      setRunning(false);
+    }
+  };
+
+  if (!Number.isFinite(serverId)) return <ErrorBox error="Invalid server id" />;
+  if (res.loading) return <Spinner />;
+  if (!res.data) return <ErrorBox error={res.error ?? "Not found"} onRetry={() => void res.reload()} />;
+  const d = res.data;
+  const props: TabProps = { serverId, detail: d, t };
+
+  return (
+    <div>
+      <Link to="/" className="mb-3 inline-flex items-center gap-1 text-sm text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200">
+        <ArrowLeft className="size-4" /> Status
+      </Link>
+      <div className="card mb-5 p-4">
+        <div className="flex flex-wrap items-start gap-4">
+          <StatusLight status={d.status} />
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <h1 className="text-xl font-semibold tracking-tight">{d.server.name}</h1>
+              <StatusBadge status={d.status} />
+              {!d.server.enabled && <span className="rounded bg-zinc-200 px-1.5 py-0.5 text-xs text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400">disabled</span>}
+            </div>
+            <div className="text-sm text-zinc-500 dark:text-zinc-400">
+              {d.server.username}@{d.server.hostname}:{d.server.port}
+              {d.summary.os ? ` · ${d.summary.os}` : ""}
+            </div>
+            <div className="text-xs text-zinc-500 dark:text-zinc-400" title={formatDateTime(d.last_contact)}>
+              Last successful contact: {relativeTime(d.last_contact)}
+            </div>
+            {d.server.description && <p className="mt-1 text-sm text-zinc-600 dark:text-zinc-300">{d.server.description}</p>}
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <button className="btn-ghost" onClick={() => void res.reload()} disabled={res.refreshing} title="Refresh">
+              <RefreshCw className={`size-4 ${res.refreshing ? "animate-spin" : ""}`} />
+            </button>
+            <Link className="btn-secondary" to={`/servers?edit=${serverId}`}>
+              <Pencil className="size-4" /> Edit
+            </Link>
+            <button className="btn-primary" onClick={runAll} disabled={running}>
+              <Play className="size-4" /> {running ? "Queuing…" : "Run all tasks now"}
+            </button>
+          </div>
+        </div>
+        {d.issues.length > 0 && (
+          <div className="mt-4 border-t border-zinc-100 pt-3 dark:border-zinc-800">
+            <IssueList issues={d.issues} />
+          </div>
+        )}
+        {res.error && (
+          <div className="mt-3">
+            <ErrorBox error={res.error} />
+          </div>
+        )}
+      </div>
+
+      <Tabs tabs={TABS} value={tab} onChange={go} />
+
+      {tab === "overview" && (
+        <div className="space-y-5">
+          <Overview {...props} go={go} />
+          <Section title="Recent task runs">
+            <RunsTab {...props} limit={10} compact />
+          </Section>
+        </div>
+      )}
+      {tab === "cpu" && <CpuTab {...props} />}
+      {tab === "memory" && <MemoryTab {...props} />}
+      {tab === "io" && <IoTab {...props} />}
+      {tab === "disk" && <DiskTab {...props} />}
+      {tab === "network" && <NetworkTab {...props} />}
+      {tab === "os" && <OsTab {...props} />}
+      {tab === "packages" && <PackagesTab {...props} />}
+      {tab === "updates" && <UpdatesTab {...props} />}
+      {tab === "logs" && <LogsTab {...props} />}
+      {tab === "runs" && <RunsTab {...props} />}
+    </div>
+  );
+}

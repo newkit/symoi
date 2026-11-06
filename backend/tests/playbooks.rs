@@ -1,0 +1,274 @@
+//! Integration tests for every task playbook.
+//!
+//! Each test runs the real playbook from `ansible/playbooks` through the
+//! backend's ansible runner against localhost (`ansible_connection=local`),
+//! validates the JSON output with the same typed structs the backend uses
+//! when storing results and checks the values for plausibility.
+//!
+//! Requires `ansible-playbook` in PATH; tests are skipped otherwise.
+
+use serde::de::DeserializeOwned;
+use serde_json::{json, Value};
+use std::{path::PathBuf, process::Command, time::Duration};
+use symoai::{
+    ansible::{Outcome, Runner, Target},
+    kinds::*,
+};
+
+fn ansible_available() -> bool {
+    let ok = Command::new("ansible-playbook").arg("--version").output().is_ok_and(|o| o.status.success());
+    if !ok {
+        eprintln!("ansible-playbook not found – skipping playbook test");
+    }
+    ok
+}
+
+fn runner() -> Runner {
+    Runner {
+        bin: "ansible-playbook".into(),
+        playbook_dir: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../ansible/playbooks"),
+        timeout: Duration::from_secs(600),
+        host_key_checking: false,
+    }
+}
+
+async fn run_kind(kind: TaskKind, params: Value) -> (Outcome, Value) {
+    let params = kind.sanitize_params(&params).expect("valid params");
+    let outcome = runner().run(&kind.playbook(), &Target::local(), &params).await.expect("runner error");
+    assert!(outcome.success, "{} playbook failed: {:?}\n{}", kind, outcome.error, outcome.output);
+    let normalized = kind
+        .normalize_output(outcome.result.clone().unwrap())
+        .unwrap_or_else(|e| panic!("{kind}: {e}\n{:?}", outcome.result));
+    (outcome, normalized)
+}
+
+async fn run_typed<T: DeserializeOwned>(kind: TaskKind, params: Value) -> T {
+    let (_, v) = run_kind(kind, params).await;
+    serde_json::from_value(v).unwrap()
+}
+
+#[tokio::test]
+async fn ping_playbook() {
+    if !ansible_available() {
+        return;
+    }
+    let o = runner().run("ping.yml", &Target::local(), &json!({})).await.unwrap();
+    assert!(o.success, "{}", o.output);
+    assert_eq!(o.result.unwrap(), json!({"pong": true}));
+}
+
+#[tokio::test]
+async fn cpu_playbook() {
+    if !ansible_available() {
+        return;
+    }
+    let d: CpuData = run_typed(TaskKind::Cpu, json!({})).await;
+    assert!(d.cpu_count >= 1);
+    assert!(d.load1 >= 0.0 && d.load5 >= 0.0 && d.load15 >= 0.0);
+    assert!(d.total_procs >= d.running_procs && d.total_procs > 0);
+}
+
+#[tokio::test]
+async fn memory_playbook() {
+    if !ansible_available() {
+        return;
+    }
+    let d: MemoryData = run_typed(TaskKind::Memory, json!({})).await;
+    assert!(d.mem_total_kb > 0);
+    assert!(d.mem_available_kb <= d.mem_total_kb);
+    assert!((0.0..=100.0).contains(&d.mem_used_percent));
+    assert!((0.0..=100.0).contains(&d.swap_used_percent));
+}
+
+#[tokio::test]
+async fn io_pressure_playbook() {
+    if !ansible_available() {
+        return;
+    }
+    let d: IoPressureData = run_typed(TaskKind::IoPressure, json!({})).await;
+    let psi = std::path::Path::new("/proc/pressure/io").exists();
+    assert_eq!(d.available, psi);
+    if psi {
+        let some = d.some.expect("some line");
+        assert!((0.0..=100.0).contains(&some.avg60));
+    } else {
+        assert!(d.some.is_none() && d.full.is_none());
+    }
+}
+
+#[tokio::test]
+async fn disk_playbook() {
+    if !ansible_available() {
+        return;
+    }
+    let d: DiskData = run_typed(TaskKind::Disk, json!({})).await;
+    assert!(!d.filesystems.is_empty());
+    let root = d.filesystems.iter().find(|f| f.mount == "/").expect("root filesystem present");
+    assert!(root.size_kb > 0);
+    assert!((0.0..=100.0).contains(&root.used_percent));
+    assert!(d.filesystems.iter().all(|f| f.fstype != "tmpfs"));
+}
+
+#[tokio::test]
+async fn network_playbook_reachable() {
+    if !ansible_available() {
+        return;
+    }
+    let d: NetworkData = run_typed(TaskKind::Network, json!({"target_host": "127.0.0.1", "ping_count": 2})).await;
+    assert_eq!(d.target, "127.0.0.1");
+    assert!(d.reachable, "{d:?}");
+    assert_eq!(d.transmitted, 2);
+    assert_eq!(d.received, 2);
+    assert_eq!(d.packet_loss_percent, 0.0);
+    assert!(d.rtt_avg_ms.is_some());
+    assert_eq!(d.port, None);
+}
+
+#[tokio::test]
+async fn network_playbook_unreachable_and_closed_port() {
+    if !ansible_available() {
+        return;
+    }
+    // TEST-NET-1 (RFC 5737) is never routed; port 9 on it is closed/unreachable.
+    let d: NetworkData =
+        run_typed(TaskKind::Network, json!({"target_host": "192.0.2.1", "ping_count": 1, "check_port": 9})).await;
+    assert!(!d.reachable, "{d:?}");
+    assert_eq!(d.received, 0);
+    assert_eq!(d.packet_loss_percent, 100.0);
+    assert_eq!(d.port, Some(9));
+    assert_eq!(d.port_open, Some(false));
+}
+
+#[tokio::test]
+async fn os_info_playbook() {
+    if !ansible_available() {
+        return;
+    }
+    let d: OsInfoData = run_typed(TaskKind::OsInfo, json!({})).await;
+    assert!(!d.distribution.is_empty() && d.distribution != "unknown");
+    let uname = Command::new("uname").arg("-r").output().unwrap();
+    assert_eq!(d.kernel, String::from_utf8_lossy(&uname.stdout).trim());
+    assert!(d.uptime_seconds > 0);
+    assert!(!d.architecture.is_empty());
+}
+
+#[tokio::test]
+async fn packages_playbook() {
+    if !ansible_available() {
+        return;
+    }
+    let d: PackagesData = run_typed(TaskKind::Packages, json!({})).await;
+    assert!(d.count > 10, "expected installed packages, got {}", d.count);
+    assert_eq!(d.count, d.packages.len());
+    assert!(d.packages.iter().all(|p| !p.name.is_empty() && !p.version.is_empty()));
+    // every Linux distribution has some flavour of bash or coreutils installed
+    assert!(d.packages.iter().any(|p| p.name == "bash" || p.name.starts_with("coreutils")));
+}
+
+#[tokio::test]
+async fn packages_playbook_cli_fallback_matches_package_facts() {
+    if !ansible_available() {
+        return;
+    }
+    // Hosts without python3-apt / rpm bindings use dpkg-query / rpm instead.
+    // Bypasses sanitize_params on purpose: `symo_force_cli` is a test-only switch.
+    let o = runner().run("packages.yml", &Target::local(), &json!({"symo_force_cli": true})).await.unwrap();
+    assert!(o.success, "{:?}\n{}", o.error, o.output);
+    let cli: PackagesData =
+        serde_json::from_value(TaskKind::Packages.normalize_output(o.result.unwrap()).unwrap()).unwrap();
+    let facts: PackagesData = run_typed(TaskKind::Packages, json!({})).await;
+    assert!(cli.count > 10);
+    assert!(cli.packages.iter().all(|p| !p.name.is_empty() && !p.version.is_empty() && !p.version.contains('\t')));
+    // both methods must see (nearly) the same package set
+    let diff = (cli.count as i64 - facts.count as i64).abs();
+    assert!(diff <= 5, "cli {} vs package_facts {}", cli.count, facts.count);
+    let bash_cli = cli.packages.iter().find(|p| p.name == "bash");
+    let bash_facts = facts.packages.iter().find(|p| p.name == "bash");
+    assert_eq!(bash_cli, bash_facts);
+}
+
+#[tokio::test]
+async fn updates_playbook() {
+    if !ansible_available() {
+        return;
+    }
+    let d: UpdatesData = run_typed(TaskKind::Updates, json!({})).await;
+    assert!(["apt", "dnf", "dnf5", "yum", "zypper"].contains(&d.pkg_mgr.as_str()), "{}", d.pkg_mgr);
+    for u in &d.upgradable {
+        assert!(!u.name.is_empty() && !u.version.is_empty(), "{u:?}");
+        assert!(!u.name.contains(' '));
+    }
+    assert!(d.removable.iter().all(|n| !n.is_empty() && !n.contains(' ')));
+}
+
+#[tokio::test]
+async fn logs_playbook_transfers_and_flags_missing_files() {
+    if !ansible_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let small = dir.path().join("app.log");
+    std::fs::write(&small, "started\nERROR: db connection lost\nwarning: retrying\nok\n").unwrap();
+    let big = dir.path().join("big.log");
+    std::fs::write(&big, format!("{}\nTAIL error marker\n", "x".repeat(5000))).unwrap();
+
+    let params = json!({
+        "paths": [small, big, "/nonexistent/symo.log"],
+        "max_bytes": 1024,
+        "journal": false,
+    });
+    let (outcome, v) = run_kind(TaskKind::Logs, params).await;
+    let d: LogsPlaybookOutput = serde_json::from_value(v).unwrap();
+    assert_eq!(d.files.len(), 3, "journal disabled => only the requested files");
+
+    let f0 = &d.files[0];
+    assert!(f0.exists && !f0.truncated && f0.error.is_none());
+    let content = std::fs::read_to_string(outcome.output_dir().join(f0.local_file.as_ref().unwrap())).unwrap();
+    assert!(content.contains("ERROR: db connection lost"));
+    let a = symoai::logs::analyze(&content);
+    assert_eq!((a.error_count, a.warning_count), (1, 1));
+
+    let f1 = &d.files[1];
+    assert!(f1.truncated, "file larger than max_bytes must be truncated");
+    let tail = std::fs::read(outcome.output_dir().join(f1.local_file.as_ref().unwrap())).unwrap();
+    assert_eq!(tail.len(), 1024);
+    assert!(String::from_utf8_lossy(&tail).ends_with("TAIL error marker\n"));
+
+    let f2 = &d.files[2];
+    assert!(!f2.exists);
+    assert!(f2.local_file.is_none());
+    assert_eq!(f2.error.as_deref(), Some("not found"));
+}
+
+#[tokio::test]
+async fn logs_playbook_with_journal() {
+    if !ansible_available() {
+        return;
+    }
+    let (_, v) = run_kind(TaskKind::Logs, json!({"paths": [], "journal": true, "journal_lines": 50})).await;
+    let d: LogsPlaybookOutput = serde_json::from_value(v).unwrap();
+    assert_eq!(d.files.len(), 1);
+    assert_eq!(d.files[0].path, "journalctl");
+}
+
+#[tokio::test]
+async fn failing_playbook_reports_error() {
+    if !ansible_available() {
+        return;
+    }
+    // unreachable SSH target: nothing listens on port 1
+    let target = Target {
+        host: "127.0.0.1".into(),
+        port: 1,
+        user: "nobody".into(),
+        password: None,
+        private_key: None,
+        use_become: false,
+        become_password: None,
+        connection: None,
+    };
+    let o = runner().run("cpu.yml", &target, &json!({})).await.unwrap();
+    assert!(!o.success);
+    assert!(o.unreachable, "{}", o.output);
+    assert!(o.error.unwrap().starts_with("unreachable:"));
+}

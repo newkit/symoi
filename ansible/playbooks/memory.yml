@@ -1,0 +1,36 @@
+---
+# Health: RAM and swap usage from /proc/meminfo.
+# Output: {mem_total_kb, mem_available_kb, mem_used_percent, swap_total_kb, swap_free_kb, swap_used_percent}
+- name: Collect memory usage
+  hosts: all
+  gather_facts: false
+  tasks:
+    - name: Read /proc/meminfo
+      ansible.builtin.command: cat /proc/meminfo
+      register: meminfo
+      changed_when: false
+
+    - name: Build result
+      ansible.builtin.set_fact:
+        symo_result: >-
+          {%- set m = {} -%}
+          {%- for line in meminfo.stdout_lines -%}
+          {%- set kv = line.split(':') -%}
+          {%- set _ = m.update({kv[0] | trim: (kv[1].split() | first | default('0')) | int}) -%}
+          {%- endfor -%}
+          {%- set total = m.get('MemTotal', 0) -%}
+          {%- set avail = m.get('MemAvailable', m.get('MemFree', 0) + m.get('Buffers', 0) + m.get('Cached', 0)) -%}
+          {%- set stotal = m.get('SwapTotal', 0) -%}
+          {%- set sfree = m.get('SwapFree', 0) -%}
+          {{ {'mem_total_kb': total, 'mem_available_kb': avail,
+              'mem_used_percent': (((total - avail) * 100.0 / total) if total > 0 else 0.0) | round(1),
+              'swap_total_kb': stotal, 'swap_free_kb': sfree,
+              'swap_used_percent': (((stotal - sfree) * 100.0 / stotal) if stotal > 0 else 0.0) | round(1)} }}
+
+    - name: Write result
+      ansible.builtin.copy:
+        content: "{{ symo_result | to_json }}"
+        dest: "{{ output_file }}"
+        mode: "0600"
+      delegate_to: localhost
+      become: false

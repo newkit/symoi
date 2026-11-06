@@ -1,0 +1,457 @@
+import { useEffect, useState, type FormEvent } from "react";
+import { Check, Copy, KeyRound, Plus, Save, Trash2 } from "lucide-react";
+import { api, errorMessage } from "../api/client";
+import type { Settings, SshKey } from "../api/types";
+import { useAsync } from "../lib/useAsync";
+import { formatDateTime, formatDuration } from "../lib/format";
+import { ConfirmDialog, Modal } from "../components/Modal";
+import { useToast } from "../components/Toast";
+import { EmptyState, ErrorBox, PageHeader, Section, Spinner } from "../components/ui";
+
+async function copyText(text: string): Promise<void> {
+  if (navigator.clipboard && window.isSecureContext) {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  ta.select();
+  document.execCommand("copy");
+  document.body.removeChild(ta);
+}
+
+function CopyButton({ text, label = "Copy public key" }: { text: string; label?: string }) {
+  const [done, setDone] = useState(false);
+  const toast = useToast();
+  return (
+    <button
+      type="button"
+      className="btn-ghost px-2"
+      title={label}
+      onClick={async () => {
+        try {
+          await copyText(text);
+          setDone(true);
+          window.setTimeout(() => setDone(false), 1500);
+        } catch (e) {
+          toast.error(`Copy failed: ${errorMessage(e)}`);
+        }
+      }}
+    >
+      {done ? <Check className="size-4 text-status-good" /> : <Copy className="size-4" />}
+      <span className="hidden lg:inline">{done ? "Copied" : "Copy"}</span>
+    </button>
+  );
+}
+
+// ---------------- SSH keys ----------------
+
+function AddKeyModal({ open, onClose, onCreated }: { open: boolean; onClose: () => void; onCreated: (k: SshKey) => void }) {
+  const [mode, setMode] = useState<"generate" | "import">("generate");
+  const [name, setName] = useState("");
+  const [keyType, setKeyType] = useState<"ed25519" | "rsa">("ed25519");
+  const [comment, setComment] = useState("");
+  const [priv, setPriv] = useState("");
+  const [pub, setPub] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (open) {
+      setName("");
+      setComment("");
+      setPriv("");
+      setPub("");
+      setError(null);
+    }
+  }, [open]);
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!name.trim()) return setError("Name is required");
+    if (mode === "import" && !priv.trim()) return setError("Paste the private key");
+    setSaving(true);
+    setError(null);
+    try {
+      const k =
+        mode === "generate"
+          ? await api.generateSshKey({ name: name.trim(), key_type: keyType, comment: comment.trim() || null })
+          : await api.importSshKey({ name: name.trim(), private_key: priv.endsWith("\n") ? priv : priv + "\n", public_key: pub.trim() || null });
+      onCreated(k);
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Modal
+      open={open}
+      onClose={onClose}
+      title="Add SSH key"
+      size="lg"
+      footer={
+        <>
+          <button type="button" className="btn-secondary" onClick={onClose} disabled={saving}>
+            Cancel
+          </button>
+          <button type="submit" form="key-form" className="btn-primary" disabled={saving}>
+            {saving ? "Working…" : mode === "generate" ? "Generate key" : "Import key"}
+          </button>
+        </>
+      }
+    >
+      <form id="key-form" onSubmit={submit} className="space-y-4">
+        <div className="inline-flex rounded-md border border-zinc-300 p-0.5 dark:border-zinc-700" role="group">
+          {(["generate", "import"] as const).map((m) => (
+            <button
+              key={m}
+              type="button"
+              onClick={() => setMode(m)}
+              aria-pressed={mode === m}
+              className={`rounded px-3 py-1 text-sm font-medium ${mode === m ? "bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900" : "text-zinc-600 hover:bg-zinc-100 dark:text-zinc-300 dark:hover:bg-zinc-800"}`}
+            >
+              {m === "generate" ? "Generate new key" : "Import existing key"}
+            </button>
+          ))}
+        </div>
+        {error && <ErrorBox error={error} />}
+        <div>
+          <label className="label" htmlFor="k-name">
+            Name
+          </label>
+          <input id="k-name" className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder="symoai-monitoring" autoFocus />
+        </div>
+        {mode === "generate" ? (
+          <div className="grid gap-4 sm:grid-cols-2">
+            <div>
+              <label className="label" htmlFor="k-type">
+                Key type
+              </label>
+              <select id="k-type" className="input" value={keyType} onChange={(e) => setKeyType(e.target.value as "ed25519" | "rsa")}>
+                <option value="ed25519">ed25519 (recommended)</option>
+                <option value="rsa">RSA</option>
+              </select>
+            </div>
+            <div>
+              <label className="label" htmlFor="k-comment">
+                Comment <span className="font-normal text-zinc-500">(optional)</span>
+              </label>
+              <input id="k-comment" className="input" value={comment} onChange={(e) => setComment(e.target.value)} placeholder="symoai@monitoring" />
+            </div>
+            <p className="help sm:col-span-2">After generating, copy the public key into ~/.ssh/authorized_keys on each server.</p>
+          </div>
+        ) : (
+          <>
+            <div>
+              <label className="label" htmlFor="k-priv">
+                Private key
+              </label>
+              <textarea
+                id="k-priv"
+                className="input font-mono text-xs"
+                rows={8}
+                value={priv}
+                onChange={(e) => setPriv(e.target.value)}
+                placeholder={"-----BEGIN OPENSSH PRIVATE KEY-----\n…\n-----END OPENSSH PRIVATE KEY-----"}
+                spellCheck={false}
+                autoComplete="off"
+              />
+              <p className="help">Stored on the SymoAI server and never returned by the API. Passphrase-protected keys are not supported.</p>
+            </div>
+            <div>
+              <label className="label" htmlFor="k-pub">
+                Public key <span className="font-normal text-zinc-500">(optional – derived if omitted)</span>
+              </label>
+              <textarea id="k-pub" className="input font-mono text-xs" rows={2} value={pub} onChange={(e) => setPub(e.target.value)} placeholder="ssh-ed25519 AAAA… comment" spellCheck={false} />
+            </div>
+          </>
+        )}
+        <button type="submit" className="hidden" />
+      </form>
+    </Modal>
+  );
+}
+
+function SshKeysSection() {
+  const keys = useAsync(() => api.listSshKeys(), []);
+  const toast = useToast();
+  const [adding, setAdding] = useState(false);
+  const [created, setCreated] = useState<SshKey | null>(null);
+  const [deleting, setDeleting] = useState<SshKey | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const doDelete = async () => {
+    if (!deleting) return;
+    setBusy(true);
+    try {
+      await api.deleteSshKey(deleting.id);
+      toast.success(`Key "${deleting.name}" deleted`);
+      setDeleting(null);
+      void keys.reload();
+    } catch (e) {
+      toast.error(errorMessage(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Section
+      title="SSH keys"
+      actions={
+        <button className="btn-primary" onClick={() => setAdding(true)}>
+          <Plus className="size-4" /> Add key
+        </button>
+      }
+    >
+      {keys.loading && <Spinner />}
+      {keys.error && <ErrorBox error={keys.error} onRetry={() => void keys.reload()} />}
+      {keys.data && keys.data.length === 0 && (
+        <EmptyState title="No SSH keys" icon={<KeyRound className="size-8 text-zinc-300 dark:text-zinc-600" />}>
+          Generate a key pair or import an existing private key to authenticate against your servers.
+        </EmptyState>
+      )}
+      {keys.data && keys.data.length > 0 && (
+        <div className="overflow-x-auto">
+          <table className="table-base">
+            <thead>
+              <tr>
+                <th>Name</th>
+                <th>Type</th>
+                <th>Fingerprint</th>
+                <th className="text-right">Used by</th>
+                <th>Created</th>
+                <th className="text-right">Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {keys.data.map((k) => (
+                <tr key={k.id}>
+                  <td className="font-medium">{k.name}</td>
+                  <td className="text-xs">{k.key_type}</td>
+                  <td className="max-w-[16rem] truncate font-mono text-xs" title={k.fingerprint}>
+                    {k.fingerprint}
+                  </td>
+                  <td className="tabular text-right">
+                    {k.used_by} server{k.used_by === 1 ? "" : "s"}
+                  </td>
+                  <td className="whitespace-nowrap text-xs text-zinc-500">{formatDateTime(k.created_at)}</td>
+                  <td>
+                    <div className="flex items-center justify-end gap-1">
+                      <CopyButton text={k.public_key} />
+                      <button
+                        className="btn-ghost px-2 text-red-600 dark:text-red-400"
+                        onClick={() => setDeleting(k)}
+                        disabled={k.used_by > 0}
+                        title={k.used_by > 0 ? `In use by ${k.used_by} server(s) – reassign them before deleting` : "Delete"}
+                      >
+                        <Trash2 className="size-4" />
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {keys.data.some((k) => k.used_by > 0) && <p className="help">Keys that are in use by servers cannot be deleted.</p>}
+        </div>
+      )}
+      <AddKeyModal
+        open={adding}
+        onClose={() => setAdding(false)}
+        onCreated={(k) => {
+          setAdding(false);
+          setCreated(k);
+          toast.success(`Key "${k.name}" added`);
+          void keys.reload();
+        }}
+      />
+      <Modal open={created !== null} onClose={() => setCreated(null)} title={`Key "${created?.name}" ready`} footer={<button className="btn-primary" onClick={() => setCreated(null)}>Done</button>}>
+        {created && (
+          <div className="space-y-3 text-sm">
+            <p>Add this public key to <code className="font-mono">~/.ssh/authorized_keys</code> of the monitoring user on each server:</p>
+            <pre className="max-h-48 overflow-auto rounded-md bg-zinc-100 p-2 font-mono text-xs break-all whitespace-pre-wrap dark:bg-zinc-950">{created.public_key}</pre>
+            <div className="flex items-center justify-between">
+              <span className="font-mono text-xs text-zinc-500">{created.fingerprint}</span>
+              <CopyButton text={created.public_key} />
+            </div>
+          </div>
+        )}
+      </Modal>
+      <ConfirmDialog
+        open={deleting !== null}
+        title="Delete SSH key"
+        message={
+          <>
+            Delete key <strong>{deleting?.name}</strong>? The private key will be removed permanently.
+          </>
+        }
+        busy={busy}
+        onConfirm={doDelete}
+        onClose={() => setDeleting(null)}
+      />
+    </Section>
+  );
+}
+
+// ---------------- General settings ----------------
+
+type SettingsForm = Record<keyof Settings, string>;
+
+const SCHEDULE_FIELDS: { key: keyof Settings; label: string; unit: string; help: string; integer: true; min: number; duration?: boolean }[] = [
+  { key: "default_interval_seconds", label: "Default job run rate", unit: "s", help: "Used by periodic tasks without their own interval.", integer: true, min: 30, duration: true },
+  { key: "stale_after_seconds", label: "Stale threshold", unit: "s", help: "No successful contact for this long marks a server red.", integer: true, min: 60, duration: true },
+  { key: "retention_days", label: "Retention", unit: "days", help: "Results and logs older than this are deleted.", integer: true, min: 1 },
+];
+
+const THRESHOLD_ROWS: { label: string; warn: keyof Settings; crit: keyof Settings; unit: string; help: string }[] = [
+  { label: "CPU load per core", warn: "cpu_load_warn", crit: "cpu_load_crit", unit: "", help: "5-minute load average divided by CPU count" },
+  { label: "Memory used", warn: "memory_warn", crit: "memory_crit", unit: "%", help: "" },
+  { label: "Disk used", warn: "disk_warn", crit: "disk_crit", unit: "%", help: "Per filesystem" },
+  { label: "IO pressure", warn: "io_pressure_warn", crit: "io_pressure_crit", unit: "%", help: "PSI \"some\" avg60" },
+];
+
+function toForm(s: Settings): SettingsForm {
+  return Object.fromEntries(Object.entries(s).map(([k, v]) => [k, String(v)])) as SettingsForm;
+}
+
+function GeneralSettingsSection() {
+  const res = useAsync(() => api.getSettings(), []);
+  const toast = useToast();
+  const [form, setForm] = useState<SettingsForm | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (res.data) setForm(toForm(res.data));
+  }, [res.data]);
+
+  const set = (k: keyof Settings, v: string) => setForm((f) => (f ? { ...f, [k]: v } : f));
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!form || !res.data) return;
+    const out = {} as Settings;
+    for (const k of Object.keys(res.data) as (keyof Settings)[]) {
+      const n = Number(form[k]);
+      if (form[k].trim() === "" || !Number.isFinite(n) || n < 0) return setError(`Invalid value for ${k}`);
+      out[k] = n;
+    }
+    for (const f of SCHEDULE_FIELDS) {
+      if (!Number.isInteger(out[f.key]) || out[f.key] < f.min) return setError(`${f.label} must be a whole number ≥ ${f.min}`);
+    }
+    for (const r of THRESHOLD_ROWS) {
+      if (out[r.warn] > out[r.crit]) return setError(`${r.label}: warning threshold must not exceed critical threshold`);
+    }
+    setSaving(true);
+    setError(null);
+    try {
+      const saved = await api.putSettings(out);
+      res.setData(saved);
+      toast.success("Settings saved");
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const dirty = !!form && !!res.data && JSON.stringify(form) !== JSON.stringify(toForm(res.data));
+
+  return (
+    <Section title="General settings">
+      {res.loading && <Spinner />}
+      {res.error && !form && <ErrorBox error={res.error} onRetry={() => void res.reload()} />}
+      {form && (
+        <form onSubmit={submit} className="space-y-6">
+          {error && <ErrorBox error={error} />}
+          <div className="grid gap-4 md:grid-cols-3">
+            {SCHEDULE_FIELDS.map((f) => {
+              const n = Number(form[f.key]);
+              return (
+                <div key={f.key}>
+                  <label className="label" htmlFor={`set-${f.key}`}>
+                    {f.label}
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <input id={`set-${f.key}`} className="input" type="number" min={f.min} step={1} value={form[f.key]} onChange={(e) => set(f.key, e.target.value)} />
+                    <span className="text-sm text-zinc-500">{f.unit}</span>
+                  </div>
+                  <p className="help">
+                    {f.help}
+                    {f.duration && Number.isFinite(n) && n > 0 ? ` (${formatDuration(n)})` : ""}
+                  </p>
+                </div>
+              );
+            })}
+          </div>
+          <div>
+            <h3 className="mb-2 text-sm font-semibold">Status thresholds</h3>
+            <div className="overflow-x-auto">
+              <table className="table-base">
+                <thead>
+                  <tr>
+                    <th>Metric</th>
+                    <th>
+                      <span className="inline-flex items-center gap-1.5">
+                        <span className="size-2.5 rounded-full bg-status-warning" /> Warning (yellow)
+                      </span>
+                    </th>
+                    <th>
+                      <span className="inline-flex items-center gap-1.5">
+                        <span className="size-2.5 rounded-full bg-status-critical" /> Critical (red)
+                      </span>
+                    </th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {THRESHOLD_ROWS.map((r) => (
+                    <tr key={r.label}>
+                      <td>
+                        <div className="font-medium">{r.label}</div>
+                        {r.help && <div className="text-xs text-zinc-500">{r.help}</div>}
+                      </td>
+                      {[r.warn, r.crit].map((k) => (
+                        <td key={k}>
+                          <div className="flex items-center gap-1.5">
+                            <input className="input w-28" type="number" min={0} step="any" value={form[k]} onChange={(e) => set(k, e.target.value)} aria-label={`${r.label} ${k.endsWith("warn") ? "warning" : "critical"}`} />
+                            <span className="text-sm text-zinc-500">{r.unit}</span>
+                          </div>
+                        </td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            <button type="submit" className="btn-primary" disabled={saving || !dirty}>
+              <Save className="size-4" /> {saving ? "Saving…" : "Save settings"}
+            </button>
+            {dirty && (
+              <button type="button" className="btn-ghost" onClick={() => res.data && setForm(toForm(res.data))}>
+                Reset
+              </button>
+            )}
+          </div>
+        </form>
+      )}
+    </Section>
+  );
+}
+
+export function SettingsPage() {
+  return (
+    <div className="space-y-6">
+      <PageHeader title="Settings" subtitle="SSH credentials, scheduling and status thresholds" />
+      <SshKeysSection />
+      <GeneralSettingsSection />
+    </div>
+  );
+}

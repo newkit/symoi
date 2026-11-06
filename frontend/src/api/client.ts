@@ -1,0 +1,130 @@
+import type {
+  LogFile,
+  LogFileDetail,
+  PackagesData,
+  ResultPoint,
+  Server,
+  ServerInput,
+  ServerStatus,
+  ServerStatusDetail,
+  Settings,
+  SshKey,
+  SshKeyGenerate,
+  SshKeyImport,
+  Task,
+  TaskInput,
+  TaskKind,
+  TaskKindInfo,
+  TaskRun,
+  TaskRunDetail,
+} from "./types";
+
+export class ApiError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+    this.name = "ApiError";
+  }
+}
+
+/** Build a query string, skipping null/undefined/"" values. */
+export function buildQuery(params: Record<string, string | number | boolean | null | undefined>): string {
+  const q = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) {
+    if (v === null || v === undefined || v === "") continue;
+    q.set(k, String(v));
+  }
+  const s = q.toString();
+  return s ? `?${s}` : "";
+}
+
+async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  let res: Response;
+  try {
+    res = await fetch(`/api${path}`, {
+      method,
+      headers: body !== undefined ? { "Content-Type": "application/json" } : undefined,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+  } catch (e) {
+    throw new ApiError(0, `Network error: ${(e as Error).message}`);
+  }
+  if (res.status === 204) return undefined as T;
+  const text = await res.text();
+  let json: unknown = null;
+  if (text) {
+    try {
+      json = JSON.parse(text);
+    } catch {
+      json = null;
+    }
+  }
+  if (!res.ok) {
+    const msg =
+      json && typeof json === "object" && "error" in json && typeof (json as { error: unknown }).error === "string"
+        ? (json as { error: string }).error
+        : `${res.status} ${res.statusText || "Request failed"}`;
+    throw new ApiError(res.status, msg);
+  }
+  return json as T;
+}
+
+const get = <T>(p: string) => request<T>("GET", p);
+const post = <T>(p: string, b?: unknown) => request<T>("POST", p, b ?? {});
+const put = <T>(p: string, b: unknown) => request<T>("PUT", p, b);
+const del = (p: string) => request<void>("DELETE", p);
+
+export const api = {
+  // SSH keys
+  listSshKeys: () => get<SshKey[]>("/ssh-keys"),
+  importSshKey: (b: SshKeyImport) => post<SshKey>("/ssh-keys", b),
+  generateSshKey: (b: SshKeyGenerate) => post<SshKey>("/ssh-keys/generate", b),
+  deleteSshKey: (id: number) => del(`/ssh-keys/${id}`),
+
+  // Servers
+  listServers: () => get<Server[]>("/servers"),
+  getServer: (id: number) => get<Server>(`/servers/${id}`),
+  createServer: (b: ServerInput) => post<Server>("/servers", b),
+  updateServer: (id: number, b: ServerInput) => put<Server>(`/servers/${id}`, b),
+  deleteServer: (id: number) => del(`/servers/${id}`),
+  testServer: (id: number) => post<{ success: boolean; message: string }>(`/servers/${id}/test`),
+  runServer: (id: number) => post<{ queued: number }>(`/servers/${id}/run`),
+
+  // Task kinds / tasks
+  listTaskKinds: () => get<TaskKindInfo[]>("/task-kinds"),
+  listTasks: () => get<Task[]>("/tasks"),
+  getTask: (id: number) => get<Task>(`/tasks/${id}`),
+  createTask: (b: TaskInput) => post<Task>("/tasks", b),
+  updateTask: (id: number, b: TaskInput) => put<Task>(`/tasks/${id}`, b),
+  deleteTask: (id: number) => del(`/tasks/${id}`),
+  runTask: (id: number, serverId: number | null = null) =>
+    post<{ queued: number }>(`/tasks/${id}/run`, { server_id: serverId }),
+
+  // Runs
+  listRuns: (q: { server_id?: number; task_id?: number; limit?: number } = {}) =>
+    get<TaskRun[]>(`/runs${buildQuery(q)}`),
+  getRun: (id: number) => get<TaskRunDetail>(`/runs/${id}`),
+
+  // Collected data
+  results: <T = unknown>(serverId: number, kind: TaskKind, q: { limit?: number; since?: string } = {}) =>
+    get<ResultPoint<T>[]>(`/servers/${serverId}/results${buildQuery({ kind, ...q })}`),
+  packages: (serverId: number) => get<ResultPoint<PackagesData> | null>(`/servers/${serverId}/packages`),
+
+  // Logs
+  listLogs: (serverId: number, latest = true) => get<LogFile[]>(`/servers/${serverId}/logs${buildQuery({ latest })}`),
+  getLog: (id: number) => get<LogFileDetail>(`/logs/${id}`),
+
+  // Status
+  status: () => get<ServerStatus[]>("/status"),
+  serverStatus: (id: number) => get<ServerStatusDetail>(`/servers/${id}/status`),
+
+  // Settings
+  getSettings: () => get<Settings>("/settings"),
+  putSettings: (b: Settings) => put<Settings>("/settings", b),
+};
+
+export function errorMessage(e: unknown): string {
+  if (e instanceof Error) return e.message;
+  return String(e);
+}

@@ -1,0 +1,16 @@
+---
+# Connectivity check used by "Test connection" in the Servers dialog.
+- name: Test connection
+  hosts: all
+  gather_facts: false
+  tasks:
+    - name: Ping via ansible
+      ansible.builtin.ping:
+
+    - name: Write result
+      ansible.builtin.copy:
+        content: "{{ {'pong': true} | to_json }}"
+        dest: "{{ output_file }}"
+        mode: "0600"
+      delegate_to: localhost
+      become: false

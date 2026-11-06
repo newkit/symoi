@@ -1,0 +1,66 @@
+---
+# Health: network connectivity from the server to a target host (ICMP ping,
+# optionally a TCP port check).
+# Parameters: target_host (string), ping_count (int), check_port (int, 0 = no TCP check)
+# Output: {target, transmitted, received, packet_loss_percent, rtt_avg_ms, reachable, port, port_open}
+- name: Check network connectivity
+  hosts: all
+  gather_facts: false
+  vars:
+    target: "{{ target_host | default('1.1.1.1') }}"
+    count: "{{ ping_count | default(3) | int }}"
+    tcp_port: "{{ check_port | default(0) | int }}"
+  tasks:
+    - name: Ping target
+      ansible.builtin.command:
+        argv: [ping, -n, -c, "{{ count }}", -W, "2", "{{ target }}"]
+      register: ping
+      changed_when: false
+      # rc 1 = no reply, rc 2 = other error (e.g. unknown host) – both mean "not reachable"
+      failed_when: ping.rc not in [0, 1, 2]
+
+    - name: Check TCP port
+      ansible.builtin.wait_for:
+        host: "{{ target }}"
+        port: "{{ tcp_port | int }}"
+        timeout: 5
+      register: portcheck
+      ignore_errors: true
+      when: tcp_port | int > 0
+
+    - name: Build result
+      ansible.builtin.set_fact:
+        symo_result: >-
+          {%- set out = ping.stdout | default('') -%}
+          {%- set tx = out | regex_search('(\d+) packets transmitted', '\\1') -%}
+          {%- set rx = out | regex_search('(\d+) (packets )?received', '\\1') -%}
+          {%- set loss = out | regex_search('([\d.]+)% packet loss', '\\1') -%}
+          {%- set rtt = out | regex_search('= [\d.]+/([\d.]+)/', '\\1') -%}
+          {%- set txi = (tx | first | int) if tx else 0 -%}
+          {%- set rxi = (rx | first | int) if rx else 0 -%}
+          {%- set port_open = (not (portcheck.failed | default(false))) if (tcp_port | int > 0) else none -%}
+          {{ {'target': target, 'transmitted': txi, 'received': rxi,
+              'packet_loss_percent': (loss | first | float) if loss else 100.0,
+              'rtt_avg_ms': (rtt | first | float) if rtt else none,
+              'reachable': rxi > 0 or port_open == true,
+              'port': (tcp_port | int) if (tcp_port | int > 0) else none,
+              'port_open': port_open} }}
+
+    # No packet sent at all, no DNS problem and no TCP check: ping could not run
+    # (e.g. missing CAP_NET_RAW / not installed). Report that instead of a
+    # misleading "unreachable".
+    - name: Verify that ping could run
+      ansible.builtin.fail:
+        msg: "ping could not be executed: {{ ping.msg | default('') }} {{ ping.stderr | default('') }}"
+      when:
+        - symo_result.transmitted == 0
+        - tcp_port | int == 0
+        - (ping.stderr | default('')) is not search('resolv|not known|unknown host|Name or service')
+
+    - name: Write result
+      ansible.builtin.copy:
+        content: "{{ symo_result | to_json }}"
+        dest: "{{ output_file }}"
+        mode: "0600"
+      delegate_to: localhost
+      become: false

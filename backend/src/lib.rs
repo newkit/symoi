@@ -1,0 +1,27 @@
+//! SymoAI – Linux server monitoring backend.
+//!
+//! Data is gathered by running one Ansible playbook per task kind
+//! (see `ansible/playbooks`), stored in PostgreSQL and exposed via a JSON API.
+
+pub mod ansible;
+pub mod api;
+pub mod config;
+pub mod db;
+pub mod error;
+pub mod executor;
+pub mod kinds;
+pub mod logs;
+pub mod models;
+pub mod scheduler;
+pub mod settings;
+pub mod sshkeys;
+pub mod status;
+
+use std::sync::Arc;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub pool: sqlx::PgPool,
+    pub config: Arc<config::Config>,
+    pub executor: executor::Executor,
+}

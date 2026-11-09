@@ -21,6 +21,10 @@ describe("server tabs by capability", () => {
     expect(tabVisible("containers", web, none)).toBe(true);
     expect(tabVisible("vms", web, none)).toBe(false);
     expect(tabVisible("proxmox", web, () => true)).toBe(false); // capability gone: old data does not count
+    expect(tabVisible("lvm", ["linux", "lvm"], none)).toBe(true);
+    expect(tabVisible("lvm", web, none)).toBe(false);
+    expect(tabVisible("lxc", ["linux", "lxc"], none)).toBe(true);
+    expect(tabVisible("lxc", pf, none)).toBe(false);
   });
   it("before detection: Linux tabs, capability tabs only with data", () => {
     expect(tabVisible("net_io", null, none)).toBe(true);

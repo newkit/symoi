@@ -2,7 +2,7 @@
 
 use crate::{
     kinds::{
-        ContainersData, CpuData, FirewallData, ProxmoxData, WebserverData, DiskData, DiskIoData, IoPressureData, LibvirtData, NetIoData, LogAnalysisData, LogsData, MemoryData, NetworkData, OsInfoData, TaskKind,
+        ContainersData, CpuData, FirewallData, LvmData, LxcData, ProxmoxData, WebserverData, DiskData, DiskIoData, IoPressureData, LibvirtData, NetIoData, LogAnalysisData, LogsData, MemoryData, NetworkData, OsInfoData, TaskKind,
         UpdatesData, UpgradeData,
     },
     settings::Settings,
@@ -65,6 +65,11 @@ pub struct Summary {
     pub vms_total: Option<usize>,
     /// severity of the latest LLM log analysis (ok | warning | critical)
     pub log_analysis: Option<String>,
+    /// LXC / LXD / Incus containers
+    pub lxc_running: Option<usize>,
+    pub lxc_total: Option<usize>,
+    /// fullest LVM thin pool (data or metadata) in %
+    pub lvm_thin_max_percent: Option<f64>,
     /// Proxmox VE guests (VMs + containers, without templates)
     pub pve_guests_running: Option<usize>,
     pub pve_guests_total: Option<usize>,
@@ -327,6 +332,87 @@ pub fn evaluate(s: &Settings, input: &StatusInput) -> Evaluation {
         for n in v.networks.iter().filter(|n| !n.active && n.autostart) {
             push(IssueSeverity::Warning, "libvirt", format!("Network {} is inactive although it is set to autostart", n.name));
         }
+    }
+
+    // LXC / LXD / Incus
+    if let Some(x) = get::<LxcData>(latest, TaskKind::Lxc) {
+        let ok: Vec<_> = x.managers.iter().filter(|m| m.available && m.error.is_none()).collect();
+        if !ok.is_empty() {
+            summary.lxc_total = Some(ok.iter().map(|m| m.containers.len()).sum());
+            summary.lxc_running = Some(ok.iter().flat_map(|m| &m.containers).filter(|c| c.state == "running").count());
+        }
+        for m in x.managers.iter().filter(|m| m.available) {
+            let mgr = match m.manager.as_str() {
+                "lxd" => "LXD",
+                "incus" => "Incus",
+                _ => "LXC",
+            };
+            if let Some(err) = &m.error {
+                push(IssueSeverity::Warning, "lxc", format!("{mgr}: {}", err.chars().take(160).collect::<String>()));
+            }
+            for c in &m.containers {
+                let what = if c.kind == "vm" { "VM" } else { "Container" };
+                match c.state.as_str() {
+                    "running" => {}
+                    "frozen" => push(IssueSeverity::Warning, "lxc", format!("{mgr} {what} {} is frozen", c.name)),
+                    "error" | "aborting" => push(IssueSeverity::Critical, "lxc", format!("{mgr} {what} {} is in state {}", c.name, c.state)),
+                    other if c.autostart => {
+                        push(IssueSeverity::Warning, "lxc", format!("{mgr} {what} {} is {other} although it is set to autostart", c.name))
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // LVM
+    if let Some(l) = get::<LvmData>(latest, TaskKind::Lvm) {
+        if let Some(err) = l.error.as_ref().filter(|_| l.available) {
+            push(IssueSeverity::Warning, "lvm", format!("LVM: {}", err.chars().take(160).collect::<String>()));
+        }
+        for vg in l.vgs.iter().filter(|v| v.partial) {
+            push(IssueSeverity::Critical, "lvm", format!("Volume group {} is partial (physical volume missing)", vg.name));
+        }
+        for pv in l.pvs.iter().filter(|p| p.missing) {
+            push(IssueSeverity::Critical, "lvm", format!("Physical volume {} of {} is missing", pv.name, if pv.vg.is_empty() { "?" } else { &pv.vg }));
+        }
+        let level = |pct: f64| {
+            if pct >= s.disk_crit {
+                Some(IssueSeverity::Critical)
+            } else if pct >= s.disk_warn {
+                Some(IssueSeverity::Warning)
+            } else {
+                None
+            }
+        };
+        let mut thin_max: Option<f64> = None;
+        for lv in &l.lvs {
+            let name = format!("{}/{}", lv.vg, lv.name);
+            if lv.kind == "thin-pool" {
+                for (part, v) in [("data", lv.data_percent), ("metadata", lv.metadata_percent)] {
+                    let Some(v) = v else { continue };
+                    thin_max = Some(thin_max.map_or(v, |m: f64| m.max(v)));
+                    if let Some(sev) = level(v) {
+                        push(sev, "lvm", format!("Thin pool {name} {part} is {v:.1}% full"));
+                    }
+                }
+            }
+            if lv.state.contains("invalid") || lv.state.contains("merge failed") {
+                push(IssueSeverity::Critical, "lvm", format!("Logical volume {name}: {}", lv.state));
+            } else if lv.kind == "snapshot" {
+                if let Some(sev) = lv.data_percent.and_then(level) {
+                    push(sev, "lvm", format!("Snapshot {name} is {:.1}% full", lv.data_percent.unwrap_or(0.0)));
+                }
+            }
+            match lv.health.as_deref() {
+                None | Some("writemostly") => {}
+                Some(h @ ("partial" | "failed" | "needs repair" | "data space out")) => {
+                    push(IssueSeverity::Critical, "lvm", format!("Logical volume {name}: {h}"))
+                }
+                Some(h) => push(IssueSeverity::Warning, "lvm", format!("Logical volume {name}: {h}")),
+            }
+        }
+        summary.lvm_thin_max_percent = thin_max.map(round1);
     }
 
     // Proxmox VE
@@ -855,6 +941,61 @@ mod tests {
                         "cpu_percent": null, "maxcpu": 2, "mem_bytes": null, "maxmem_bytes": null, "uptime_seconds": null}],
             "storages": [{"name": "local", "node": "pve1", "kind": "dir", "status": storage.0, "shared": false, "total_bytes": 100, "used_bytes": storage.1}],
             "backups": [{"starttime": 2, "endtime": null, "status": "running", "id": ""}, {"starttime": 1, "endtime": 2, "status": backup, "id": ""}]})
+    }
+
+    fn lv(name: &str, kind: &str, state: &str, health: Option<&str>, data: Option<f64>, meta: Option<f64>) -> Value {
+        json!({"vg": "vg0", "name": name, "size_bytes": 1, "type": kind, "segtype": kind, "active": state == "active", "state": state,
+               "health": health, "data_percent": data, "metadata_percent": meta, "pool": null, "origin": null, "attr": ""})
+    }
+
+    fn lvm(lvs: Vec<Value>, partial: bool, missing: bool) -> Value {
+        json!({"available": true, "version": "2", "error": null,
+            "vgs": [{"name": "vg0", "size_bytes": 10, "free_bytes": 1, "pv_count": 1, "lv_count": 1, "snap_count": 0, "partial": partial, "exported": false, "attr": ""}],
+            "pvs": [{"name": "/dev/sda2", "vg": "vg0", "size_bytes": 10, "free_bytes": 1, "missing": missing, "attr": ""}],
+            "lvs": lvs})
+    }
+
+    #[test]
+    fn lvm_rules() {
+        let ok = vec![lv("root", "linear", "active", None, None, None), lv("pool", "thin-pool", "active", None, Some(50.0), Some(10.0))];
+        let e = eval(one(TaskKind::Lvm, lvm(ok.clone(), false, false)));
+        assert_eq!(e.status, StatusColor::Green, "{:?}", e.issues);
+        assert_eq!(e.summary.lvm_thin_max_percent, Some(50.0));
+        assert_eq!(eval(one(TaskKind::Lvm, lvm(ok.clone(), true, false))).status, StatusColor::Red, "partial VG");
+        assert_eq!(eval(one(TaskKind::Lvm, lvm(ok, false, true))).status, StatusColor::Red, "missing PV");
+        let thin = |d: f64, m: f64| eval(one(TaskKind::Lvm, lvm(vec![lv("pool", "thin-pool", "active", None, Some(d), Some(m))], false, false)));
+        assert_eq!(thin(85.0, 10.0).status, StatusColor::Yellow);
+        assert_eq!(thin(95.0, 10.0).status, StatusColor::Red);
+        let e = thin(10.0, 92.0);
+        assert_eq!(e.status, StatusColor::Red);
+        assert!(e.issues[0].message.contains("metadata"), "{:?}", e.issues);
+        assert_eq!(e.summary.lvm_thin_max_percent, Some(92.0));
+        let one_lv = |v: Value| eval(one(TaskKind::Lvm, lvm(vec![v], false, false))).status;
+        assert_eq!(one_lv(lv("snap", "snapshot", "active", None, Some(85.0), None)), StatusColor::Yellow);
+        assert_eq!(one_lv(lv("snap", "snapshot", "invalid snapshot", None, Some(100.0), None)), StatusColor::Red);
+        assert_eq!(one_lv(lv("data", "raid", "active", Some("partial"), None, None)), StatusColor::Red);
+        assert_eq!(one_lv(lv("data", "raid", "active", Some("refresh needed"), None, None)), StatusColor::Yellow);
+        assert_eq!(one_lv(lv("data", "raid", "active", Some("writemostly"), None, None)), StatusColor::Green);
+        assert_eq!(one_lv(lv("old", "linear", "inactive", None, None, None)), StatusColor::Green, "inactive LVs are fine");
+    }
+
+    fn lxc_c(name: &str, kind: &str, state: &str, autostart: bool) -> Value {
+        json!({"name": name, "type": kind, "state": state, "autostart": autostart, "ipv4": [], "memory_bytes": null, "cpu_seconds": null, "pid": null})
+    }
+
+    #[test]
+    fn lxc_rules() {
+        let x = |cs: Vec<Value>, err: Option<&str>| json!({"managers": [{"manager": "incus", "available": true, "version": "6", "error": err, "containers": cs}]});
+        let e = eval(one(TaskKind::Lxc, x(vec![lxc_c("a", "container", "running", true), lxc_c("b", "container", "stopped", false)], None)));
+        assert_eq!(e.status, StatusColor::Green, "{:?}", e.issues);
+        assert_eq!((e.summary.lxc_running, e.summary.lxc_total), (Some(1), Some(2)));
+        let e = eval(one(TaskKind::Lxc, x(vec![lxc_c("w", "vm", "stopped", true)], None)));
+        assert_eq!(e.status, StatusColor::Yellow);
+        assert!(e.issues[0].message.contains("Incus VM w is stopped although it is set to autostart"), "{:?}", e.issues);
+        assert_eq!(eval(one(TaskKind::Lxc, x(vec![lxc_c("f", "container", "frozen", false)], None))).status, StatusColor::Yellow);
+        assert_eq!(eval(one(TaskKind::Lxc, x(vec![lxc_c("e", "container", "error", false)], None))).status, StatusColor::Red);
+        let e = eval(one(TaskKind::Lxc, x(vec![], Some("permission denied"))));
+        assert_eq!((e.status, e.summary.lxc_total), (StatusColor::Yellow, None));
     }
 
     #[test]

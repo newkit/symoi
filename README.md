@@ -17,6 +17,8 @@ in a web UI with a green / yellow / red status per server.
 | Status | Upgradable + auto-removable packages (apt, dnf/dnf5/yum, zypper) | `updates.yml` |
 | Status | Docker/Podman containers: state, health check, exit code, CPU, memory | `containers.yml` |
 | Status | libvirt virtual machines (state, vCPUs, memory, autostart), storage pools, networks | `libvirt.yml` |
+| Status | LXC system containers (classic LXC, LXD, Incus): state, autostart, IPv4, memory, CPU time | `lxc.yml` |
+| Status | LVM: volume groups, physical volumes (missing), logical volumes (state, health), thin pool / snapshot usage | `lvm.yml` |
 | Status | Proxmox VE: quorum, nodes, VMs/containers, storages, last backup jobs (`pvesh`) | `proxmox.yml` |
 | Status | pfSense: version, pf state/state table, rules, CARP, gateways, services | `pfsense.yml` |
 | Status | OPNsense: version, pf state/state table, rules, CARP, gateways | `opnsense.yml` |
@@ -213,14 +215,15 @@ make test
 
 The *OS information* task detects what a server offers (`ansible/playbooks/files/detect.py`):
 `linux` or `freebsd`/`openbsd`/`netbsd` + `bsd`, `proxmox`, `pfsense`, `opnsense`, `apache`,
-`nginx`, `docker`, `podman`, `libvirt`. Every task kind declares what it needs
+`nginx`, `docker`, `podman`, `libvirt`, `lvm` (an active logical volume exists), `lxc` (LXC, LXD or
+Incus installed). Every task kind declares what it needs
 (`requires` in `/api/task-kinds`):
 
 * any server – CPU, memory, disk, network, OS information, packages, logs, reboot
   (CPU, memory and disk have BSD branches: `sysctl`, `swapinfo`, `df`/`mount -p`);
 * `linux` – IO pressure, disk IO, network IO, updates, update server, remove unneeded
   packages, clear cache and temp files (also run before the first detection);
-* a specific capability – containers (docker/podman), VMs (libvirt), Proxmox VE, pfSense,
+* a specific capability – containers (docker/podman), VMs (libvirt), LXC (lxc), LVM (lvm), Proxmox VE, pfSense,
   OPNsense, web server (apache/nginx). They wait until *OS information* has detected the server.
 
 Tasks a server does not support are skipped by the scheduler and "Run tasks" (an explicit run
@@ -254,6 +257,20 @@ The result (freed bytes per step) is shown in the *Updates* tab.
 
 All tables of the server view (filesystems, disk IO, interfaces, containers, VMs, pools,
 packages, Proxmox, gateways, certificates, …) can be sorted by clicking a column header.
+
+### LVM and LXC
+
+*LVM* reads `vgs`, `pvs` and `lvs` (column output, works with old lvm2 versions too; needs
+sudo/become). Critical: partial volume group / missing physical volume, invalid snapshot,
+logical volume health partial/failed/needs repair, thin pool data or metadata above the disk
+critical threshold. Warning: thin pool or snapshot usage above the disk warning threshold,
+other health flags (refresh needed, mismatches), lvm errors. A fully allocated volume group is
+not an issue.
+
+*LXC* lists classic LXC containers (`lxc-ls --fancy`, `lxc-info` for memory/CPU of running
+ones), LXD (`lxc list --format json`) and Incus (`incus list --format json`, containers and
+VMs). Warnings: containers set to autostart that are not running, frozen containers, manager
+errors (e.g. missing permissions); critical: containers in an error state.
 
 ### Containers and virtual machines
 

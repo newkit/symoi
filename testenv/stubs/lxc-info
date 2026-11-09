@@ -1,0 +1,3 @@
+#!/bin/sh
+# stub: lxc-info -n NAME -H
+printf 'Name:           %s\nState:          RUNNING\nPID:            4242\nCPU use:        12500000000\nMemory use:     104857600\n' "$2"

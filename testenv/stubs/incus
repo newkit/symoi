@@ -1,0 +1,7 @@
+#!/bin/sh
+# stub: Incus (a running container, a stopped VM with autostart)
+case "$1" in
+  version) printf 'Client version: 6.0.1\nServer version: 6.0.1\n' ;;
+  list) echo '[{"name":"app","type":"container","status":"Running","config":{"boot.autostart":"true"},"state":{"pid":777,"cpu":{"usage":3000000000},"memory":{"usage":52428800},"network":{"lo":{"addresses":[{"family":"inet","address":"127.0.0.1","scope":"local"}]},"eth0":{"addresses":[{"family":"inet","address":"10.10.10.5","scope":"global"},{"family":"inet6","address":"fd42::5","scope":"global"}]}}}},{"name":"win","type":"virtual-machine","status":"Stopped","config":{"boot.autostart":"true"},"state":null}]' ;;
+  *) exit 1 ;;
+esac

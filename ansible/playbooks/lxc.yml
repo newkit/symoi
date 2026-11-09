@@ -1,0 +1,28 @@
+---
+# Status: LXC system containers – classic LXC (lxc-ls / lxc-info), LXD (lxc)
+# and Incus: state, autostart, IPv4 addresses, memory and CPU time
+# (files/lxc.py). Usually needs sudo/become or a root login.
+# Output: {managers: [{manager, available, version, error, containers}]}
+- name: Collect LXC containers
+  hosts: all
+  gather_facts: true
+  gather_subset: [min]
+  # test hook (stub commands on PATH); not settable through task parameters
+  environment: "{{ symo_env | default({}) }}"
+  tasks:
+    - name: Run the LXC collector
+      ansible.builtin.script:
+        cmd: files/lxc.py
+        executable: "{{ ansible_facts.python.executable | default('python3') }}"
+      register: out
+      changed_when: false
+      timeout: 300
+      become: "{{ use_become | default(false) | bool }}"
+
+    - name: Write result
+      ansible.builtin.copy:
+        content: "{{ out.stdout | from_json | to_json }}"
+        dest: "{{ output_file }}"
+        mode: "0600"
+      delegate_to: localhost
+      become: false

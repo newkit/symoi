@@ -869,3 +869,75 @@ async fn webserver_cleanup_and_detection_on_prepared_test_target() {
         assert_eq!(d.steps.iter().find(|s| s.name == name).unwrap().freed_bytes, 0, "{name}: {d:?}");
     }
 }
+
+#[tokio::test]
+async fn lvm_playbook_with_stub_commands() {
+    if !ansible_available() {
+        return;
+    }
+    let o = runner().run("lvm.yml", &Target::local(), &stub_env(json!({}))).await.unwrap();
+    assert!(o.success, "{:?}\n{}", o.error, o.output);
+    let d: LvmData = serde_json::from_value(TaskKind::Lvm.normalize_output(o.result.unwrap()).unwrap()).unwrap();
+    assert!(d.available && d.error.is_none(), "{:?}", d.error);
+    assert_eq!(d.version.as_deref(), Some("2.03.16(2)"));
+    assert_eq!(d.vgs.len(), 2);
+    let vg0 = d.vgs.iter().find(|v| v.name == "vg0").unwrap();
+    assert_eq!((vg0.size_bytes, vg0.free_bytes, vg0.lv_count, vg0.partial), (Some(107_374_182_400), Some(10_737_418_240), 4, false));
+    assert!(d.vgs.iter().any(|v| v.name == "vgdata" && v.partial));
+    assert!(d.pvs.iter().any(|p| p.name == "[unknown]" && p.missing && p.vg == "vgdata"));
+    let lv = |n: &str| d.lvs.iter().find(|l| l.name == n).unwrap_or_else(|| panic!("{n}"));
+    assert_eq!((lv("root").kind.as_str(), lv("root").active), ("linear", true));
+    let pool = lv("pool");
+    assert_eq!((pool.kind.as_str(), pool.data_percent, pool.metadata_percent), ("thin-pool", Some(85.5), Some(12.3)));
+    assert_eq!((lv("thinvol").kind.as_str(), lv("thinvol").pool.as_deref()), ("thin", Some("pool")));
+    let snap = lv("snap");
+    assert_eq!((snap.kind.as_str(), snap.state.as_str(), snap.origin.as_deref()), ("snapshot", "invalid snapshot", Some("root")));
+    assert_eq!((lv("data").kind.as_str(), lv("data").health.as_deref()), ("raid", Some("partial")));
+}
+
+#[tokio::test]
+async fn lxc_playbook_with_stub_commands() {
+    if !ansible_available() {
+        return;
+    }
+    let o = runner().run("lxc.yml", &Target::local(), &stub_env(json!({}))).await.unwrap();
+    assert!(o.success, "{:?}\n{}", o.error, o.output);
+    let d: LxcData = serde_json::from_value(TaskKind::Lxc.normalize_output(o.result.unwrap()).unwrap()).unwrap();
+    let classic = d.managers.iter().find(|m| m.manager == "lxc").expect("classic LXC");
+    assert!(classic.error.is_none(), "{:?}", classic.error);
+    assert_eq!(classic.version.as_deref(), Some("5.0.2"));
+    let web = classic.containers.iter().find(|c| c.name == "web").unwrap();
+    assert_eq!((web.state.as_str(), web.autostart, web.ipv4.clone()), ("running", true, vec!["10.0.3.10".to_string(), "10.0.3.11".to_string()]));
+    assert_eq!((web.memory_bytes, web.cpu_seconds, web.pid), (Some(104_857_600), Some(12.5), Some(4242)));
+    assert!(classic.containers.iter().any(|c| c.name == "db" && c.state == "stopped" && c.autostart && c.ipv4.is_empty()));
+    assert!(classic.containers.iter().any(|c| c.name == "build" && c.state == "frozen"));
+    let incus = d.managers.iter().find(|m| m.manager == "incus").expect("Incus");
+    assert_eq!(incus.version.as_deref(), Some("6.0.1"));
+    let app = incus.containers.iter().find(|c| c.name == "app").unwrap();
+    assert_eq!((app.kind.as_str(), app.ipv4.clone(), app.memory_bytes, app.cpu_seconds), ("container", vec!["10.10.10.5".to_string()], Some(52_428_800), Some(3.0)));
+    assert!(incus.containers.iter().any(|c| c.name == "win" && c.kind == "vm" && c.state == "stopped" && c.autostart));
+}
+
+/// lvm/lxc capability detection (detect.py): LVM only when an active logical
+/// volume exists (device-mapper uuid "LVM-…" in sysfs), LXC with any manager.
+#[test]
+fn detect_lvm_and_lxc() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../ansible/playbooks/files/detect.py");
+    let stubs = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../testenv/stubs");
+    let root = tempfile::tempdir().unwrap();
+    let detect = |path: String| -> Vec<String> {
+        let out = Command::new("python3").arg(&dir).env("PATH", path).env("SYMO_ROOT", root.path()).output().unwrap();
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        serde_json::from_value(v["capabilities"].clone()).unwrap()
+    };
+    let with_stubs = format!("{}:/usr/bin:/bin", stubs.display());
+    // no device-mapper device: lvm2 installed but not in use
+    std::fs::create_dir_all(root.path().join("sys/block/dm-0/dm")).unwrap();
+    std::fs::write(root.path().join("sys/block/dm-0/dm/uuid"), "CRYPT-LUKS2-abc").unwrap();
+    let caps = detect(with_stubs.clone());
+    assert!(caps.contains(&"lxc".to_string()), "{caps:?}");
+    assert!(!caps.contains(&"lvm".to_string()), "no active LV: {caps:?}");
+    std::fs::create_dir_all(root.path().join("sys/block/dm-1/dm")).unwrap();
+    std::fs::write(root.path().join("sys/block/dm-1/dm/uuid"), "LVM-abcdef").unwrap();
+    assert!(detect(with_stubs).contains(&"lvm".to_string()));
+}

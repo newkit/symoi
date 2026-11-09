@@ -1,0 +1,6 @@
+#!/bin/sh
+# stub: classic LXC (db is stopped although autostart is on, build is frozen)
+case "$1" in
+  --version) echo "5.0.2" ;;
+  *) printf 'NAME  STATE   AUTOSTART IPV4\nweb   RUNNING 1         10.0.3.10, 10.0.3.11\ndb    STOPPED 1         -\nbuild FROZEN  0         -\n' ;;
+esac

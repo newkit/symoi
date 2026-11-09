@@ -1,0 +1,7 @@
+#!/bin/sh
+# stub: lvm2 lvs – thin pool 85.5% full, invalid snapshot, partial raid1
+echo "  vg0|root|53687091200|-wi-ao----|linear|||||"
+echo "  vg0|pool|32212254720|twi-aotz--|thin-pool|85.50|12.30|||"
+echo "  vg0|thinvol|21474836480|Vwi-aotz--|thin|40.00||pool||"
+echo "  vg0|snap|5368709120|swi-I-s---|snapshot|100.00|||root|"
+echo "  vgdata|data|214748364800|rwi-a-r-p-|raid1|||||"

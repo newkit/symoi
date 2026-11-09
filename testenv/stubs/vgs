@@ -1,0 +1,4 @@
+#!/bin/sh
+# stub: lvm2 vgs (vgdata is partial: one PV missing)
+echo "  vg0|107374182400|10737418240|1|4|1|wz--n-"
+echo "  vgdata|429496729600|0|2|1|0|wz-pn-"

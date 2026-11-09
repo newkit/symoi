@@ -12,7 +12,7 @@ export type TaskKind =
   | "cpu" | "memory" | "io_pressure" | "disk" | "disk_io"    // health
   | "network" | "net_io"
   | "os_info" | "packages" | "updates" | "logs"              // status
-  | "containers" | "libvirt"
+  | "containers" | "libvirt" | "lxc" | "lvm"
   | "proxmox" | "pfsense" | "opnsense" | "webserver"         // only on servers with that capability
   | "upgrade" | "autoremove" | "cleanup" | "reboot"          // maintenance: changes the server
   | "log_analysis";                                          // analyze: LLM, runs inside the backend
@@ -55,7 +55,7 @@ export interface Server {
   description: string;
   group_ids: number[];     // server groups this server belongs to
   // detected by the OS information task: linux, bsd, freebsd, openbsd, netbsd, proxmox, pfsense,
-  // opnsense, apache, nginx, docker, podman, libvirt; null = not detected yet
+  // opnsense, apache, nginx, docker, podman, libvirt, lvm, lxc; null = not detected yet
   capabilities: string[] | null;
   created_at: string;
   updated_at: string;
@@ -220,6 +220,27 @@ export interface VmDomain { name: string; state: string; vcpus: number | null; m
 export interface VmPool { name: string; state: string; autostart: boolean | null; capacity_bytes: number | null; allocation_bytes: number | null; available_bytes: number | null }
 export interface VmNetwork { name: string; active: boolean; autostart: boolean; bridge: string | null }
 export interface LibvirtData { available: boolean; uri: string; version: string | null; error: string | null; domains: VmDomain[]; pools: VmPool[]; networks: VmNetwork[] }
+// LVM (lvm2 report commands); sizes in bytes
+export interface LvmVg { name: string; size_bytes: number | null; free_bytes: number | null; pv_count: number; lv_count: number; snap_count: number; partial: boolean; exported: boolean; attr: string }
+export interface LvmPv { name: string; vg: string; size_bytes: number | null; free_bytes: number | null; missing: boolean; attr: string }
+export interface LvmLv {
+  vg: string; name: string; size_bytes: number | null;
+  type: string;                  // linear | thin-pool | thin | snapshot | raid | mirrored | cache | …
+  segtype: string; active: boolean;
+  state: string;                 // active | inactive | suspended | invalid snapshot | …
+  health: string | null;         // partial | refresh needed | mismatches exist | … ; null = ok
+  data_percent: number | null;   // thin pool / thin volume data, snapshot COW usage
+  metadata_percent: number | null;
+  pool: string | null; origin: string | null; attr: string;
+}
+export interface LvmData { available: boolean; version: string | null; error: string | null; vgs: LvmVg[]; pvs: LvmPv[]; lvs: LvmLv[] }
+// LXC system containers: classic LXC, LXD, Incus
+export interface LxcContainer {
+  name: string; type: "container" | "vm"; state: string;   // running | stopped | frozen | …
+  autostart: boolean; ipv4: string[]; memory_bytes: number | null; cpu_seconds: number | null; pid: number | null;
+}
+export interface LxcManager { manager: "lxc" | "lxd" | "incus"; available: boolean; version: string | null; error: string | null; containers: LxcContainer[] }
+export interface LxcData { managers: LxcManager[] }   // installed managers only
 // Proxmox VE (pvesh)
 export interface PveNode { name: string; online: boolean; cpu_percent: number | null; maxcpu: number | null; mem_bytes: number | null; maxmem_bytes: number | null; uptime_seconds: number | null }
 export interface PveGuest {
@@ -320,6 +341,9 @@ export interface StatusSummary {
   containers_total: number | null;
   vms_running: number | null;           // null = libvirt not available
   vms_total: number | null;
+  lxc_running: number | null;           // LXC / LXD / Incus containers; null = none installed
+  lxc_total: number | null;
+  lvm_thin_max_percent: number | null;  // fullest LVM thin pool (data or metadata)
   pve_guests_running: number | null;    // Proxmox VE VMs + containers (no templates)
   pve_guests_total: number | null;
   firewall_states_percent: number | null;   // pf state table usage (pfSense / OPNsense)
@@ -438,6 +462,11 @@ export interface Settings {
 * Containers: unhealthy / restarting / dead containers and engine errors (warning).
   libvirt: crashed VM (critical), paused VM, autostart VM not running, inactive storage pool,
   pool usage above the disk thresholds, inactive autostart network.
+* LVM (`lvm`): partial VG / missing PV, invalid snapshot, LV health partial / failed / needs
+  repair, thin pool data or metadata above `disk_crit` (critical); thin pool or snapshot usage
+  above `disk_warn`, other health flags, lvm errors (warning).
+* LXC (`lxc`): container in an error state (critical); autostart container not running,
+  frozen container, manager error (warning).
 * Proxmox VE (`proxmox`): cluster without quorum or offline node (critical), storage not
   `available`, storage usage above the disk thresholds, failed last backup job (newest finished
   vzdump task of the node), pvesh errors (warning).

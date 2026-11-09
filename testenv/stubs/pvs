@@ -1,0 +1,5 @@
+#!/bin/sh
+# stub: lvm2 pvs
+echo "  /dev/sda2|vg0|107374182400|10737418240|a--"
+echo "  /dev/sdb1|vgdata|214748364800|0|a--"
+echo "  [unknown]|vgdata|214748364800|0|a-m"

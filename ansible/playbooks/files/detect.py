@@ -4,7 +4,7 @@
 Prints {"capabilities": [...], "uptime_seconds": n, "boot_id": "..."}.
 Capabilities decide which tasks run on a server and which tabs are shown:
   linux | freebsd/openbsd/netbsd + bsd | proxmox | pfsense | opnsense |
-  apache | nginx | docker | podman | libvirt
+  apache | nginx | docker | podman | libvirt | lvm | lxc
 """
 import json
 import os
@@ -14,7 +14,9 @@ import subprocess
 import time
 
 # sbin directories are often not in a normal user's PATH
-SEARCH = os.environ.get("PATH", "").split(os.pathsep) + ["/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/sbin", "/usr/bin", "/bin"]
+SEARCH = os.environ.get("PATH", "").split(os.pathsep) + ["/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/sbin", "/usr/bin", "/bin", "/snap/bin"]
+# test hook: read /sys below this directory
+ROOT = os.environ.get("SYMO_ROOT", "")
 
 
 def which(*names):
@@ -48,6 +50,17 @@ def uptime_and_boot(system):
     return (int(time.time()) - boot if boot else 0), (str(boot) if boot else "")
 
 
+def lvm_in_use():
+    """Active logical volumes are device-mapper devices with an "LVM-" uuid
+    (readable without root, unlike the LVM metadata)."""
+    base = ROOT + "/sys/block"
+    try:
+        names = os.listdir(base)
+    except OSError:
+        return False
+    return any(n.startswith("dm-") and read(os.path.join(base, n, "dm", "uuid")).startswith("LVM-") for n in names)
+
+
 def main():
     system = platform.system().lower()
     caps = []
@@ -68,6 +81,11 @@ def main():
     for tool, cap in (("docker", "docker"), ("podman", "podman"), ("virsh", "libvirt")):
         if which(tool):
             caps.append(cap)
+    if which("lvs") and lvm_in_use():
+        caps.append("lvm")
+    # classic LXC (lxc-*), LXD (client "lxc") or Incus
+    if which("lxc-ls", "lxc", "incus"):
+        caps.append("lxc")
     uptime, boot_id = uptime_and_boot(system)
     print(json.dumps({"capabilities": caps, "uptime_seconds": uptime, "boot_id": boot_id}))
 

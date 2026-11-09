@@ -2,7 +2,7 @@ import { useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import { ArrowLeft, Pencil, RefreshCw } from "lucide-react";
 import { api, errorMessage } from "../../api/client";
-import type { CpuData, DiskData, IoPressureData, MemoryData, Mute, MuteCategory, NetworkData, OsInfoData, ServerStatusDetail, Settings, StatusColor, UpdatesData } from "../../api/types";
+import type { CpuData, DiskData, LvmData, IoPressureData, MemoryData, Mute, MuteCategory, NetworkData, OsInfoData, ServerStatusDetail, Settings, StatusColor, UpdatesData } from "../../api/types";
 import { ActiveMutes, MuteMenu, UnmuteButton } from "../../components/Mute";
 import { RunTasksMenu } from "../../components/RunTasksMenu";
 import { MUTE_ALL, findMute, muteCategoryLabel, muteDurationLabel } from "../../lib/mute";
@@ -21,9 +21,10 @@ import { DiskIoTab, NetIoTab } from "./IoLoadTabs";
 import { ContainersTab, VmsTab } from "./VirtTabs";
 import { FirewallTab, ProxmoxTab, WebserverTab } from "./ServiceTabs";
 import { TasksTab } from "./TasksTab";
+import { LvmTab, LxcTab } from "./LvmLxcTabs";
 import { tabVisible } from "../../lib/tabs";
 
-export type TabId = "overview" | "cpu" | "memory" | "io" | "disk" | "disk_io" | "network" | "net_io" | "os" | "packages" | "updates" | "containers" | "vms" | "proxmox" | "firewall" | "web" | "logs" | "analysis" | "tasks" | "runs";
+export type TabId = "overview" | "cpu" | "memory" | "io" | "disk" | "disk_io" | "network" | "net_io" | "os" | "packages" | "updates" | "containers" | "vms" | "lxc" | "lvm" | "proxmox" | "firewall" | "web" | "logs" | "analysis" | "tasks" | "runs";
 
 const TABS: { id: TabId; label: string }[] = [
   { id: "overview", label: "Overview" },
@@ -39,6 +40,8 @@ const TABS: { id: TabId; label: string }[] = [
   { id: "updates", label: "Updates" },
   { id: "containers", label: "Containers" },
   { id: "vms", label: "VMs" },
+  { id: "lxc", label: "LXC" },
+  { id: "lvm", label: "LVM" },
   { id: "proxmox", label: "Proxmox VE" },
   { id: "firewall", label: "Firewall" },
   { id: "web", label: "Web server" },
@@ -136,6 +139,24 @@ function Overview({ detail, t, go, visible }: TabProps & { go: (t: TabId) => voi
         sub={os ? `${os.data.kernel} · up ${formatDuration(os.data.uptime_seconds)}${pkgCount !== undefined ? ` · ${pkgCount} pkgs` : ""}` : at(os)}
         onClick={() => go("os")}
       />
+      {visible("lxc") && s.lxc_total !== null && (
+        <StatTile
+          label="LXC containers"
+          value={`${s.lxc_running ?? 0} / ${s.lxc_total}`}
+          sub="running"
+          status={issueStatus(detail, ["lxc"])}
+          onClick={() => go("lxc")}
+        />
+      )}
+      {visible("lvm") && detail.latest.lvm && (
+        <StatTile
+          label="LVM"
+          value={s.lvm_thin_max_percent === null ? `${(detail.latest.lvm.data as LvmData).vgs.length} VG` : formatPercent(s.lvm_thin_max_percent)}
+          sub={s.lvm_thin_max_percent === null ? "volume groups" : "fullest thin pool"}
+          status={issueStatus(detail, ["lvm"])}
+          onClick={() => go("lvm")}
+        />
+      )}
       {visible("proxmox") && s.pve_guests_total !== null && (
         <StatTile
           label="Proxmox VE guests"
@@ -290,6 +311,8 @@ export function ServerDetailPage() {
       {tab === "updates" && <UpdatesTab {...props} />}
       {tab === "containers" && <ContainersTab {...props} />}
       {tab === "vms" && <VmsTab {...props} />}
+      {tab === "lxc" && <LxcTab {...props} />}
+      {tab === "lvm" && <LvmTab {...props} />}
       {tab === "proxmox" && <ProxmoxTab {...props} />}
       {tab === "firewall" && <FirewallTab {...props} />}
       {tab === "web" && <WebserverTab {...props} />}

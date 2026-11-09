@@ -20,6 +20,8 @@ pub enum TaskKind {
     Logs,
     Containers,
     Libvirt,
+    Lxc,
+    Lvm,
     Proxmox,
     Pfsense,
     Opnsense,
@@ -44,7 +46,7 @@ pub enum TaskGroup {
 }
 
 impl TaskKind {
-    pub const ALL: [TaskKind; 22] = [
+    pub const ALL: [TaskKind; 24] = [
         TaskKind::Cpu,
         TaskKind::Memory,
         TaskKind::IoPressure,
@@ -58,6 +60,8 @@ impl TaskKind {
         TaskKind::Logs,
         TaskKind::Containers,
         TaskKind::Libvirt,
+        TaskKind::Lxc,
+        TaskKind::Lvm,
         TaskKind::Proxmox,
         TaskKind::Pfsense,
         TaskKind::Opnsense,
@@ -84,6 +88,8 @@ impl TaskKind {
             TaskKind::Logs => "logs",
             TaskKind::Containers => "containers",
             TaskKind::Libvirt => "libvirt",
+            TaskKind::Lxc => "lxc",
+            TaskKind::Lvm => "lvm",
             TaskKind::Proxmox => "proxmox",
             TaskKind::Pfsense => "pfsense",
             TaskKind::Opnsense => "opnsense",
@@ -147,6 +153,8 @@ impl TaskKind {
             | TaskKind::Cleanup => Requirement::Linux,
             TaskKind::Containers => Requirement::Any(&["docker", "podman"]),
             TaskKind::Libvirt => Requirement::Any(&["libvirt"]),
+            TaskKind::Lxc => Requirement::Any(&["lxc"]),
+            TaskKind::Lvm => Requirement::Any(&["lvm"]),
             TaskKind::Proxmox => Requirement::Any(&["proxmox"]),
             TaskKind::Pfsense => Requirement::Any(&["pfsense"]),
             TaskKind::Opnsense => Requirement::Any(&["opnsense"]),
@@ -208,6 +216,8 @@ impl TaskKind {
             TaskKind::Logs => "Log files",
             TaskKind::Containers => "Containers (Docker/Podman)",
             TaskKind::Libvirt => "Virtual machines (libvirt)",
+            TaskKind::Lxc => "LXC containers",
+            TaskKind::Lvm => "LVM volumes",
             TaskKind::Proxmox => "Proxmox VE",
             TaskKind::Pfsense => "pfSense",
             TaskKind::Opnsense => "OPNsense",
@@ -234,6 +244,8 @@ impl TaskKind {
             TaskKind::Updates => "Upgradable packages and packages that can be auto-removed (apt/dnf/yum/zypper).",
             TaskKind::Containers => "Docker and Podman containers: state, health check, exit code, CPU and memory. With sudo/become root's containers, otherwise those visible to the login user.",
             TaskKind::Libvirt => "libvirt virtual machines (state, vCPUs, memory, autostart), storage pools and networks via virsh. qemu:///system needs sudo/become or the libvirt group.",
+            TaskKind::Lxc => "LXC system containers – classic LXC (lxc-ls), LXD and Incus: state, autostart, IPv4 addresses, memory and CPU time. Usually needs sudo/become. Only runs where LXC, LXD or Incus is installed.",
+            TaskKind::Lvm => "LVM volume groups, physical volumes and logical volumes: size and free space, missing PVs, LV state and health, thin pool and snapshot usage. Needs sudo/become or root. Only runs where LVM volumes are active.",
             TaskKind::Proxmox => "Proxmox VE cluster: quorum, nodes, VMs and containers, storages and the last backup jobs (pvesh). Needs sudo/become or root. Only runs on Proxmox VE hosts.",
             TaskKind::Pfsense => "pfSense firewall: version, packet filter state and state table usage, rules, CARP, gateways (pfSsh.php) and services. Needs sudo/become or root. Only runs on pfSense.",
             TaskKind::Opnsense => "OPNsense firewall: version, packet filter state and state table usage, rules, CARP and gateways. Needs sudo/become or root. Only runs on OPNsense.",
@@ -377,6 +389,8 @@ impl TaskKind {
             TaskKind::Logs => norm::<LogsPlaybookOutput>(v),
             TaskKind::Containers => norm::<ContainersData>(v),
             TaskKind::Libvirt => norm::<LibvirtData>(v),
+            TaskKind::Lxc => norm::<LxcData>(v),
+            TaskKind::Lvm => norm::<LvmData>(v),
             TaskKind::Proxmox => norm::<ProxmoxData>(v),
             TaskKind::Pfsense | TaskKind::Opnsense => norm::<FirewallData>(v),
             TaskKind::Webserver => norm::<WebserverData>(v),
@@ -929,6 +943,99 @@ pub struct LibvirtData {
     pub networks: Vec<VmNetwork>,
 }
 
+// ---------------- LVM ----------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LvmVg {
+    pub name: String,
+    pub size_bytes: Option<u64>,
+    pub free_bytes: Option<u64>,
+    pub pv_count: u32,
+    pub lv_count: u32,
+    pub snap_count: u32,
+    /// one or more physical volumes are missing
+    pub partial: bool,
+    pub exported: bool,
+    pub attr: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LvmPv {
+    pub name: String,
+    /// "" = not in a volume group
+    pub vg: String,
+    pub size_bytes: Option<u64>,
+    pub free_bytes: Option<u64>,
+    pub missing: bool,
+    pub attr: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LvmLv {
+    pub vg: String,
+    pub name: String,
+    pub size_bytes: Option<u64>,
+    /// linear, thin-pool, thin, snapshot, raid, mirrored, cache, …
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub segtype: String,
+    pub active: bool,
+    /// active, inactive, suspended, invalid snapshot, …
+    pub state: String,
+    /// partial, refresh needed, mismatches exist, … (None = ok)
+    pub health: Option<String>,
+    /// thin pool / thin volume data usage, snapshot COW usage
+    pub data_percent: Option<f64>,
+    pub metadata_percent: Option<f64>,
+    pub pool: Option<String>,
+    pub origin: Option<String>,
+    pub attr: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LvmData {
+    /// lvm2 tools are installed
+    pub available: bool,
+    pub version: Option<String>,
+    pub error: Option<String>,
+    pub vgs: Vec<LvmVg>,
+    pub pvs: Vec<LvmPv>,
+    pub lvs: Vec<LvmLv>,
+}
+
+// ---------------- LXC ----------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LxcContainer {
+    pub name: String,
+    /// container | vm (LXD/Incus virtual machines)
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// running | stopped | frozen | …
+    pub state: String,
+    pub autostart: bool,
+    pub ipv4: Vec<String>,
+    pub memory_bytes: Option<u64>,
+    pub cpu_seconds: Option<f64>,
+    pub pid: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LxcManager {
+    /// lxc (classic) | lxd | incus
+    pub manager: String,
+    pub available: bool,
+    pub version: Option<String>,
+    pub error: Option<String>,
+    pub containers: Vec<LxcContainer>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LxcData {
+    /// installed managers only
+    pub managers: Vec<LxcManager>,
+}
+
 // ---------------- Proxmox VE ----------------
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1258,6 +1365,27 @@ mod tests {
         let old = json!({"distribution": "Debian", "version": "12", "major_version": "12", "release": "bookworm", "os_family": "Debian",
             "kernel": "6.1", "architecture": "x86_64", "hostname": "h", "uptime_seconds": 1, "pkg_mgr": "apt", "boot_id": "b"});
         assert_eq!(TaskKind::OsInfo.normalize_output(old).unwrap()["capabilities"], json!([]));
+    }
+
+    #[test]
+    fn lvm_and_lxc_kinds() {
+        for (k, cap) in [(TaskKind::Lvm, "lvm"), (TaskKind::Lxc, "lxc")] {
+            assert_eq!((k.group(), k.category()), (TaskGroup::Monitoring, "status"));
+            assert!(k.seed_periodic() && !k.is_action());
+            assert_eq!(k.sanitize_params(&Value::Null).unwrap(), json!({}));
+            assert!(!k.supported_by(None) && !k.supported_by(Some(&["linux".to_string()])));
+            assert!(k.supported_by(Some(&["linux".to_string(), cap.to_string()])));
+        }
+        let l = json!({"available": true, "version": "2.03.16(2)", "error": null,
+            "vgs": [{"name": "vg0", "size_bytes": 10, "free_bytes": 1, "pv_count": 1, "lv_count": 1, "snap_count": 0, "partial": false, "exported": false, "attr": "wz--n-"}],
+            "pvs": [{"name": "/dev/sda2", "vg": "vg0", "size_bytes": 10, "free_bytes": 1, "missing": false, "attr": "a--"}],
+            "lvs": [{"vg": "vg0", "name": "pool", "size_bytes": 5, "type": "thin-pool", "segtype": "thin-pool", "active": true, "state": "active",
+                     "health": null, "data_percent": 50.0, "metadata_percent": 5.0, "pool": null, "origin": null, "attr": "twi-aotz--"}]});
+        let n = TaskKind::Lvm.normalize_output(l).unwrap();
+        assert_eq!(n["lvs"][0]["type"], "thin-pool", "serialized as `type`");
+        let x = json!({"managers": [{"manager": "lxc", "available": true, "version": "5", "error": null, "containers": [
+            {"name": "web", "type": "container", "state": "running", "autostart": true, "ipv4": ["10.0.3.10"], "memory_bytes": 1, "cpu_seconds": 1.5, "pid": 1}]}]});
+        assert!(TaskKind::Lxc.normalize_output(x).is_ok());
     }
 
     #[test]

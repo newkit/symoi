@@ -1,7 +1,10 @@
 DATABASE_URL      ?= postgres://symo:symo@127.0.0.1:55433/symoai
 TEST_DATABASE_URL ?= postgres://symo:symo@127.0.0.1:55433/symoai_test
 
-.PHONY: db backend frontend-dev build test test-backend test-frontend lint-playbooks target
+.PHONY: run db backend frontend-dev build test test-backend test-frontend lint-playbooks target
+
+run:               ## DB + backend + frontend dev server (see run.sh --help)
+	./run.sh
 
 db:                ## start PostgreSQL (docker-compose.yml)
 	podman-compose up -d || docker compose up -d

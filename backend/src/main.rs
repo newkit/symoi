@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use symoai::{ansible::Runner, api, config::Config, db, executor::Executor, scheduler, AppState};
+use symoai::{ansible::{self, Runner}, api, config::Config, db, executor::Executor, scheduler, AppState};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -29,7 +29,18 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Wait for Ctrl-C or SIGTERM, then stop running playbooks (they run in their
+/// own process groups and would otherwise be left behind).
 async fn shutdown() {
-    let _ = tokio::signal::ctrl_c().await;
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .expect("install SIGTERM handler");
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = term.recv() => {}
+    }
     tracing::info!("shutting down");
+    let n = ansible::kill_all_running().await;
+    if n > 0 {
+        tracing::info!("terminated {n} running ansible-playbook process group(s)");
+    }
 }

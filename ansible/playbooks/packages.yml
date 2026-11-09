@@ -17,6 +17,7 @@
         manager: auto
       register: pf
       ignore_errors: true
+      timeout: 240
       when: not use_cli
 
     - name: List packages with dpkg-query / rpm (fallback)
@@ -30,6 +31,7 @@
         fi
       register: pkg_cmd
       changed_when: false
+      timeout: 240
       when: use_cli or pf is failed
 
     - name: Build result

@@ -37,16 +37,18 @@
       when: item.stat.exists and item.stat.isreg and (item.stat.readable or priv)
       register: tails
       changed_when: false
+      timeout: 120
       failed_when: false
       become: "{{ priv }}"
 
     - name: Export systemd journal (warning and above)
       ansible.builtin.shell: >-
         command -v journalctl >/dev/null &&
-        journalctl --no-pager -q -o short-iso -p warning -n {{ journal_lines | default(2000) | int }}
+        timeout 100 journalctl --no-pager -q -o short-iso -p warning -n {{ journal_lines | default(2000) | int }}
         > {{ stage.path }}/journal.log
       register: jr
       changed_when: false
+      timeout: 120
       failed_when: false
       when: journal | default(true) | bool
       become: "{{ priv }}"

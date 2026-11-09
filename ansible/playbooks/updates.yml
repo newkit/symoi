@@ -11,6 +11,10 @@
     mgr: "{{ ansible_facts.pkg_mgr | default('unknown') }}"
     rpm_family: "{{ mgr in ['dnf', 'dnf5', 'yum'] }}"
     rpm_cmd: "{{ 'yum' if mgr == 'yum' else 'dnf' }}"
+    # Package managers can hang (locks, slow mirrors): the remote `timeout`
+    # stops the process on the server, the task `timeout` bounds the task.
+    remote_timeout: 200
+    task_timeout: 240
   tasks:
     - name: Fail on unsupported package manager
       ansible.builtin.fail:
@@ -19,59 +23,66 @@
 
     # ---------------- apt ----------------
     - name: Refresh apt cache
-      ansible.builtin.command: apt-get update -qq
+      ansible.builtin.command: timeout {{ remote_timeout }} apt-get update -qq
       become: "{{ use_become | default(false) | bool }}"
       changed_when: false
+      timeout: "{{ task_timeout }}"
       failed_when: false
       when: mgr == 'apt' and (refresh_cache | default(false) | bool)
 
     - name: List upgradable (apt)
-      ansible.builtin.command: apt list --upgradable
+      ansible.builtin.command: timeout {{ remote_timeout }} apt list --upgradable
       environment: {LANG: C}
       register: apt_up
       changed_when: false
+      timeout: "{{ task_timeout }}"
       when: mgr == 'apt'
 
     - name: Simulate autoremove (apt)
-      ansible.builtin.command: apt-get -s autoremove
+      ansible.builtin.command: timeout {{ remote_timeout }} apt-get -s autoremove
       environment: {LANG: C}
       register: apt_rm
       changed_when: false
+      timeout: "{{ task_timeout }}"
       when: mgr == 'apt'
 
     # ---------------- dnf / yum ----------------
     - name: Check updates (dnf/yum)
       ansible.builtin.command:
-        argv: "{{ [rpm_cmd, '-q', 'check-update'] + (['--refresh'] if (refresh_cache | default(false) | bool) else []) }}"
+        argv: "{{ ['timeout', remote_timeout | string, rpm_cmd, '-q', 'check-update'] + (['--refresh'] if (refresh_cache | default(false) | bool) else []) }}"
       environment: {LANG: C}
       register: dnf_up
       changed_when: false
+      timeout: "{{ task_timeout }}"
       # rc 100 means "updates available"
       failed_when: dnf_up.rc not in [0, 100]
       when: rpm_family | bool
 
     - name: List unneeded packages (dnf/yum)
       ansible.builtin.command:
-        argv: ["{{ rpm_cmd }}", -q, repoquery, --unneeded, --qf, "%{name}\n"]
+        argv: [timeout, "{{ remote_timeout }}", "{{ rpm_cmd }}", -q, repoquery, --unneeded, --qf, "%{name}\n"]
       environment: {LANG: C}
       register: dnf_rm
       changed_when: false
+      timeout: "{{ task_timeout }}"
       failed_when: false
       when: rpm_family | bool
 
     # ---------------- zypper ----------------
     - name: List updates (zypper)
-      ansible.builtin.command: zypper -q --non-interactive list-updates
+      ansible.builtin.command: timeout {{ remote_timeout }} zypper -q --non-interactive list-updates
       environment: {LANG: C}
       register: zy_up
       changed_when: false
+      timeout: "{{ task_timeout }}"
       when: mgr == 'zypper'
 
     - name: List unneeded packages (zypper)
-      ansible.builtin.command: zypper -q --non-interactive packages --unneeded
+      ansible.builtin.command: timeout {{ remote_timeout }} zypper -q --non-interactive packages --unneeded
       environment: {LANG: C}
       register: zy_rm
       changed_when: false
+      timeout: "{{ task_timeout }}"
       failed_when: false
       when: mgr == 'zypper'
 

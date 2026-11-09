@@ -61,11 +61,23 @@ task per kind is created (all servers, periodic; packages / updates / OS info / 
 ## Running
 
 ```bash
+./run.sh                      # DB + backend + Vite dev server (hot reload) -> http://127.0.0.1:5173
+./run.sh --release            # DB + release backend serving the built UI  -> http://127.0.0.1:8080
+./run.sh --db-only            # only PostgreSQL on 127.0.0.1:55433 (docker-compose.yml)
+```
+
+`run.sh` starts the database with podman-compose / docker compose, waits until it is ready,
+builds what is needed and runs backend and frontend with prefixed output. Ctrl-C stops
+backend and frontend (including running playbooks); the database keeps running
+(`podman-compose down` to stop it).
+
+Individual steps:
+
+```bash
 make db                       # PostgreSQL on 127.0.0.1:55433 (docker-compose.yml)
 ./build.sh                    # frontend/dist + backend/target/release/symoai
                               #   --test: also run all tests, --debug: debug build
 make backend                  # http://localhost:8080  (API + built UI)
-# during UI development additionally:
 make frontend-dev             # http://localhost:5173 with hot reload
 ```
 
@@ -109,6 +121,19 @@ make test
 `symo`/`symo`, sudo allowed) to try the app end-to-end. Note: inside rootless containers
 `ping` is not permitted, so the network task fails there with a clear message; use a TCP
 port check (`check_port`) or a real host.
+
+## Troubleshooting
+
+* **Many `ssh-agent` (or other) processes on a monitored host** – Ansible starts a
+  non-interactive shell over SSH for every task, and bash reads `~/.bashrc` for those too.
+  A line like `eval $(ssh-agent -s)` there starts a new agent on every connection. Only
+  start it in interactive shells and reuse a running agent, e.g.
+  `if [[ $- == *i* ]]; then …; fi`. SymoAI uses Ansible pipelining to keep the number of
+  connections per task low.
+* **Stuck runs** – each playbook run is limited by `RUN_TIMEOUT_SECS`; package manager
+  commands additionally have a timeout on the server. On timeout or backend shutdown
+  (Ctrl-C / SIGTERM) the whole `ansible-playbook` process tree is terminated. After a
+  `kill -9` of the backend, leftover processes have to be killed manually.
 
 ## Security notes
 

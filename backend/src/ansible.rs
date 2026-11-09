@@ -11,9 +11,11 @@
 use anyhow::Context;
 use serde_json::{json, Map, Value};
 use std::{
+    collections::HashSet,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::{LazyLock, Mutex},
     time::Duration,
 };
 use tempfile::TempDir;
@@ -163,14 +165,24 @@ impl Runner {
             .env("ANSIBLE_DEPRECATION_WARNINGS", "0")
             .env("ANSIBLE_TIMEOUT", "20")
             .env("ANSIBLE_STDOUT_CALLBACK", "default")
+            // one SSH session per task instead of several: faster, and fewer
+            // login shells (with their profile scripts) on the monitored host
+            .env("ANSIBLE_PIPELINING", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            // own process group, so ansible-playbook *and* its ssh/sshpass
+            // children can be killed together (timeout, shutdown)
+            .process_group(0)
             .kill_on_drop(true);
 
         let child = cmd.spawn().with_context(|| format!("failed to start {}", self.bin))?;
+        // Kills the whole group if this future is dropped or times out before
+        // ansible-playbook finished.
+        let mut group = ProcessGroup::register(child.id());
         let (exit_code, output) = match tokio::time::timeout(self.timeout, child.wait_with_output()).await {
             Ok(res) => {
+                group.disarm();
                 let out = res?;
                 let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
                 let err = String::from_utf8_lossy(&out.stderr);
@@ -210,6 +222,81 @@ impl Runner {
         };
         Ok(Outcome { success, unreachable, exit_code, output, result, error, workdir })
     }
+}
+
+// ---------------------------------------------------------------------------
+// Process group bookkeeping
+// ---------------------------------------------------------------------------
+
+/// Process groups of currently running ansible-playbook invocations.
+static RUNNING_GROUPS: LazyLock<Mutex<HashSet<i32>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+
+fn signal_group(pgid: i32, sig: i32) {
+    if pgid > 1 {
+        // SAFETY: plain syscall; a negative pid addresses the process group
+        unsafe {
+            libc::kill(-pgid, sig);
+        }
+    }
+}
+
+/// Terminate a process group: SIGTERM now, SIGKILL after a grace period.
+fn terminate_group(pgid: i32) {
+    signal_group(pgid, libc::SIGTERM);
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(3));
+        signal_group(pgid, libc::SIGKILL);
+    });
+}
+
+/// Registered while ansible-playbook runs. Dropping it before `disarm()`
+/// (timeout, cancelled future) kills the whole process group.
+struct ProcessGroup {
+    pgid: Option<i32>,
+    armed: bool,
+}
+
+impl ProcessGroup {
+    fn register(pid: Option<u32>) -> Self {
+        let pgid = pid.and_then(|p| i32::try_from(p).ok());
+        if let Some(g) = pgid {
+            RUNNING_GROUPS.lock().unwrap().insert(g);
+        }
+        ProcessGroup { pgid, armed: true }
+    }
+
+    /// ansible-playbook exited normally; leave remaining processes (e.g. the
+    /// ssh ControlPersist master, which exits by itself) alone.
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        if let Some(g) = self.pgid {
+            RUNNING_GROUPS.lock().unwrap().remove(&g);
+            if self.armed {
+                terminate_group(g);
+            }
+        }
+    }
+}
+
+/// Kill all running ansible-playbook process groups (backend shutdown).
+/// Returns the number of groups signalled.
+pub async fn kill_all_running() -> usize {
+    let groups: Vec<i32> = RUNNING_GROUPS.lock().unwrap().drain().collect();
+    for g in &groups {
+        signal_group(*g, libc::SIGTERM);
+    }
+    if !groups.is_empty() {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        for g in &groups {
+            signal_group(*g, libc::SIGKILL);
+        }
+    }
+    groups.len()
 }
 
 async fn write_private(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {

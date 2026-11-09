@@ -1,8 +1,10 @@
 // Copied verbatim from docs/API.md – the contract between backend and frontend.
 // ---------- common ----------
 export type TaskKind =
-  | "cpu" | "memory" | "io_pressure" | "disk" | "network"   // health
+  | "cpu" | "memory" | "io_pressure" | "disk" | "disk_io"    // health
+  | "network" | "net_io"
   | "os_info" | "packages" | "updates" | "logs"              // status
+  | "containers" | "libvirt"
   | "upgrade" | "autoremove" | "reboot"                      // maintenance: changes the server
   | "log_analysis";                                          // analyze: LLM, runs inside the backend
 
@@ -149,12 +151,40 @@ export interface PressureLine { avg10: number; avg60: number; avg300: number; to
 export interface IoPressureData { available: boolean; some: PressureLine | null; full: PressureLine | null }
 export interface Filesystem { device: string; fstype: string; size_kb: number; used_kb: number; available_kb: number; used_percent: number; mount: string }
 export interface DiskData { filesystems: Filesystem[] }
+export interface DiskIoDevice {
+  name: string; read_bytes_per_sec: number; write_bytes_per_sec: number; read_iops: number; write_iops: number;
+  utilization_percent: number;   // busy time share of the sample
+  await_ms: number | null;       // average time per IO
+}
+export interface DiskIoData { interval_seconds: number; devices: DiskIoDevice[] }
+export interface NetIoInterface {
+  name: string; operstate: string;
+  speed_mbps: number | null;     // null if the driver reports no link speed (e.g. virtio)
+  rx_bytes_per_sec: number; tx_bytes_per_sec: number; rx_packets_per_sec: number; tx_packets_per_sec: number;
+  rx_errors: number; tx_errors: number; rx_dropped: number; tx_dropped: number;   // during the sample
+  utilization_percent: number | null;   // max(rx, tx) / link speed
+}
+export interface NetIoData { interval_seconds: number; interfaces: NetIoInterface[] }
 export interface NetworkData { target: string; transmitted: number; received: number; packet_loss_percent: number; rtt_avg_ms: number | null; reachable: boolean; port: number | null; port_open: boolean | null }
 export interface OsInfoData { distribution: string; version: string; major_version: string; release: string; os_family: string; kernel: string; architecture: string; hostname: string; uptime_seconds: number; pkg_mgr: string; boot_id?: string }
 export interface Package { name: string; version: string; arch: string }
 export interface PackagesData { count: number; packages: Package[] }
 export interface UpdateEntry { name: string; version: string; repo: string }
 export interface UpdatesData { pkg_mgr: string; upgradable: UpdateEntry[]; removable: string[] }
+export interface Container {
+  id: string; name: string; image: string;
+  state: string;                 // running | exited | created | paused | restarting | dead | …
+  status: string;                // engine's human readable status, e.g. "Up 3 hours (healthy)"
+  health: "healthy" | "unhealthy" | "starting" | null;
+  exit_code: number | null; created: string | null;
+  cpu_percent: number | null; mem_usage_bytes: number | null; mem_limit_bytes: number | null;
+}
+export interface ContainerEngine { engine: "docker" | "podman"; available: boolean; version: string | null; error: string | null; containers: Container[] }
+export interface ContainersData { engines: ContainerEngine[] }
+export interface VmDomain { name: string; state: string; vcpus: number | null; max_memory_kb: number | null; used_memory_kb: number | null; autostart: boolean | null; persistent: boolean | null }
+export interface VmPool { name: string; state: string; autostart: boolean | null; capacity_bytes: number | null; allocation_bytes: number | null; available_bytes: number | null }
+export interface VmNetwork { name: string; active: boolean; autostart: boolean; bridge: string | null }
+export interface LibvirtData { available: boolean; uri: string; version: string | null; error: string | null; domains: VmDomain[]; pools: VmPool[]; networks: VmNetwork[] }
 export interface AutoremoveData { pkg_mgr: string; removed: string[]; remaining: number }
 export interface RebootData { rebooted: boolean; reboot_required: boolean; boot_id_before: string; boot_id_after: string; elapsed_seconds: number | null }
 export interface LogAnalysisFinding { severity: "info" | "warning" | "critical"; title: string; description: string; evidence: string[]; recommendation: string }
@@ -228,6 +258,8 @@ export interface LlmSettingsInput extends Omit<LlmSettings, "default_base_url" |
 }
 // GET /api/settings/llm -> LlmSettings;  PUT /api/settings/llm body LlmSettingsInput -> LlmSettings
 // POST /api/settings/llm/test  body LlmSettingsInput (optional, unsaved values) -> { success: boolean; message: string; latency_ms?: number }
+export interface LlmModel { id: string; name: string }
+// POST /api/settings/llm/models  body LlmSettingsInput (optional, unsaved values) -> { models: LlmModel[] }   (400 with error message on failure)
 
 // ---------- Muted alarms ----------
 export type MuteCategory = TaskKind | "contact" | "*";   // "*" = all alarms of the server
@@ -258,12 +290,18 @@ export interface StatusSummary {
   mem_used_percent: number | null;
   disk_max_used_percent: number | null;
   io_some_avg60: number | null;
+  disk_io_max_util: number | null;      // highest disk busy % of the last disk IO sample
+  net_max_util: number | null;          // highest link utilization % (interfaces with known speed)
   network_reachable: boolean | null;
   upgradable_count: number | null;
   removable_count: number | null;
   log_errors: number | null;
   log_warnings: number | null;
   log_analysis: "ok" | "warning" | "critical" | null;   // latest LLM log analysis
+  containers_running: number | null;    // null = no container engine installed
+  containers_total: number | null;
+  vms_running: number | null;           // null = libvirt not available
+  vms_total: number | null;
 }
 export interface ServerStatus {
   server: Server;
@@ -292,6 +330,10 @@ export interface Settings {
   disk_crit: number;                  // (90)
   io_pressure_warn: number;           // "some" avg60 percent (10)
   io_pressure_crit: number;           // (25)
+  disk_io_warn: number;               // disk busy % (80)
+  disk_io_crit: number;               // (95)
+  net_util_warn: number;              // network link utilization % (80)
+  net_util_crit: number;              // (95)
   mute_durations_seconds: number[];   // durations offered when muting; 0 = indefinitely ([300, 86400, 604800, 0])
 }
 // GET /api/settings -> Settings

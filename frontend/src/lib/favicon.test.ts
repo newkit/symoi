@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { faviconHref, faviconSvg, overallHealth } from "./favicon";
+import { faviconHref, faviconSvg, healthColors, healthLabel, overallHealth } from "./favicon";
 
 describe("favicon", () => {
   it("derives the overall health", () => {
@@ -20,6 +20,14 @@ describe("favicon", () => {
     expect(y).toContain('stroke="#3f2a00"');
     expect(faviconSvg("green")).toContain('stroke="#ffffff"');
     expect(faviconSvg("green")).toContain('rx="8"');
+  });
+
+  it("shares the colors with the sidebar logo", () => {
+    expect(healthColors(null)).toEqual({ background: "#2563eb", foreground: "#ffffff" });
+    expect(healthColors("yellow").foreground).toBe("#3f2a00");
+    expect(faviconSvg("red")).toContain(`fill="${healthColors("red").background}"`);
+    expect(healthLabel("red")).toMatch(/critical/);
+    expect(healthLabel(null)).toBe("SymoAI");
   });
 
   it("encodes a data URL", () => {

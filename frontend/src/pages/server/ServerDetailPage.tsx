@@ -17,8 +17,10 @@ import { OsTab, PackagesTab, UpdatesTab } from "./InfoTabs";
 import { LogsTab } from "./LogsTab";
 import { RunsTab } from "./RunsTab";
 import { AnalysisTab } from "./AnalysisTab";
+import { DiskIoTab, NetIoTab } from "./IoLoadTabs";
+import { ContainersTab, VmsTab } from "./VirtTabs";
 
-export type TabId = "overview" | "cpu" | "memory" | "io" | "disk" | "network" | "os" | "packages" | "updates" | "logs" | "analysis" | "runs";
+export type TabId = "overview" | "cpu" | "memory" | "io" | "disk" | "disk_io" | "network" | "net_io" | "os" | "packages" | "updates" | "containers" | "vms" | "logs" | "analysis" | "runs";
 
 const TABS: { id: TabId; label: string }[] = [
   { id: "overview", label: "Overview" },
@@ -26,10 +28,14 @@ const TABS: { id: TabId; label: string }[] = [
   { id: "memory", label: "Memory" },
   { id: "io", label: "IO pressure" },
   { id: "disk", label: "Disk" },
+  { id: "disk_io", label: "Disk IO" },
   { id: "network", label: "Network" },
+  { id: "net_io", label: "Network IO" },
   { id: "os", label: "OS" },
   { id: "packages", label: "Packages" },
   { id: "updates", label: "Updates" },
+  { id: "containers", label: "Containers" },
+  { id: "vms", label: "VMs" },
   { id: "logs", label: "Logs" },
   { id: "analysis", label: "Analysis" },
   { id: "runs", label: "Task runs" },
@@ -233,10 +239,14 @@ export function ServerDetailPage() {
       {tab === "memory" && <MemoryTab {...props} />}
       {tab === "io" && <IoTab {...props} />}
       {tab === "disk" && <DiskTab {...props} />}
+      {tab === "disk_io" && <DiskIoTab {...props} />}
       {tab === "network" && <NetworkTab {...props} />}
+      {tab === "net_io" && <NetIoTab {...props} />}
       {tab === "os" && <OsTab {...props} />}
       {tab === "packages" && <PackagesTab {...props} />}
       {tab === "updates" && <UpdatesTab {...props} />}
+      {tab === "containers" && <ContainersTab {...props} />}
+      {tab === "vms" && <VmsTab {...props} />}
       {tab === "logs" && <LogsTab {...props} />}
       {tab === "analysis" && <AnalysisTab {...props} />}
       {tab === "runs" && <RunsTab {...props} />}

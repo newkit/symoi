@@ -15,6 +15,10 @@ export const DEFAULT_SETTINGS: Settings = {
   disk_crit: 90,
   io_pressure_warn: 10,
   io_pressure_crit: 25,
+  disk_io_warn: 80,
+  disk_io_crit: 95,
+  net_util_warn: 80,
+  net_util_crit: 95,
   mute_durations_seconds: [300, 86400, 604800, 0],
 };
 

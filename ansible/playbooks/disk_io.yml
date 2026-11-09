@@ -1,0 +1,70 @@
+---
+# Health: disk IO load per physical disk, from two samples of /proc/diskstats.
+# Parameters: sample_seconds (int) - time between the two samples
+# Output: {interval_seconds, devices: [{name, read_bytes_per_sec, write_bytes_per_sec,
+#          read_iops, write_iops, utilization_percent, await_ms}]}
+- name: Collect disk IO load
+  hosts: all
+  gather_facts: false
+  vars:
+    sample: "{{ sample_seconds | default(5) | int }}"
+  tasks:
+    # physical disks only (have a device link): no partitions, loop, dm, zram,
+    # optical (sr*) or floppy (fd*) drives
+    - name: Sample /proc/diskstats twice
+      ansible.builtin.shell: |
+        for d in /sys/block/*; do case "${d##*/}" in sr*|fd*) continue ;; esac; [ -e "$d/device" ] && echo "DISK ${d##*/}"; done
+        date +%s%N
+        cat /proc/diskstats
+        echo ---
+        sleep {{ sample }}
+        date +%s%N
+        cat /proc/diskstats
+      register: ds
+      changed_when: false
+      timeout: "{{ sample | int + 60 }}"
+
+    - name: Build result
+      ansible.builtin.set_fact:
+        symo_result: >-
+          {%- set ns = namespace(part=0, t0=0, t1=0, expect_ts=true) -%}
+          {%- set disks = [] -%}
+          {%- set a = {} -%}
+          {%- set b = {} -%}
+          {%- for line in ds.stdout_lines -%}
+          {%-   set f = line.split() -%}
+          {%-   if f | length == 0 -%}
+          {%-   elif f[0] == 'DISK' -%}{%- set _ = disks.append(f[1]) -%}
+          {%-   elif f[0] == '---' -%}{%- set ns.part = 1 -%}{%- set ns.expect_ts = true -%}
+          {%-   elif ns.expect_ts -%}
+          {%-     if ns.part == 0 -%}{%- set ns.t0 = f[0] | int -%}{%- else -%}{%- set ns.t1 = f[0] | int -%}{%- endif -%}
+          {%-     set ns.expect_ts = false -%}
+          {%-   elif f | length >= 14 and f[2] in disks -%}
+          {%-     set _ = (a if ns.part == 0 else b).update({f[2]: f}) -%}
+          {%-   endif -%}
+          {%- endfor -%}
+          {%- set secs = ((ns.t1 - ns.t0) / 1e9) if ns.t1 > ns.t0 else (sample | float) -%}
+          {%- set devices = [] -%}
+          {%- for name in disks if name in a and name in b -%}
+          {%-   set x = a[name] -%}{%- set y = b[name] -%}
+          {%-   set reads = (y[3] | int) - (x[3] | int) -%}
+          {%-   set writes = (y[7] | int) - (x[7] | int) -%}
+          {%-   set ms_rw = (y[6] | int) - (x[6] | int) + (y[10] | int) - (x[10] | int) -%}
+          {%-   set busy_ms = (y[12] | int) - (x[12] | int) -%}
+          {%-   set _ = devices.append({'name': name,
+                  'read_bytes_per_sec': (((y[5] | int) - (x[5] | int)) * 512 / secs) | round(1),
+                  'write_bytes_per_sec': (((y[9] | int) - (x[9] | int)) * 512 / secs) | round(1),
+                  'read_iops': (reads / secs) | round(2),
+                  'write_iops': (writes / secs) | round(2),
+                  'utilization_percent': [100.0, busy_ms / (secs * 10)] | min | round(1),
+                  'await_ms': (ms_rw / (reads + writes)) | round(2) if (reads + writes) > 0 else none}) -%}
+          {%- endfor -%}
+          {{ {'interval_seconds': secs | round(3), 'devices': devices} }}
+
+    - name: Write result
+      ansible.builtin.copy:
+        content: "{{ symo_result | to_json }}"
+        dest: "{{ output_file }}"
+        mode: "0600"
+      delegate_to: localhost
+      become: false

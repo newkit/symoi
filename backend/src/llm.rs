@@ -329,6 +329,76 @@ pub async fn complete(s: &LlmSettings, r: &LlmRequest<'_>) -> Result<LlmResponse
     }
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct ModelInfo {
+    pub id: String,
+    /// display name if the provider reports one, otherwise the id
+    pub name: String,
+}
+
+/// Base URL of the provider without trailing slash.
+fn base(s: &LlmSettings) -> String {
+    let b = if s.base_url.is_empty() { default_url(&s.provider) } else { s.base_url.as_str() };
+    b.trim_end_matches('/').to_string()
+}
+
+/// Models offered by the provider: Anthropic Models API (`GET /v1/models`,
+/// paginated) or OpenAI-compatible `GET /models` (also Ollama, vLLM, …).
+pub async fn list_models(s: &LlmSettings) -> Result<Vec<ModelInfo>, LlmError> {
+    if !matches!(s.provider.as_str(), "anthropic" | "openai") {
+        return Err(LlmError::Config("provider must be 'anthropic' or 'openai'".into()));
+    }
+    if s.provider == "anthropic" && s.api_key.is_empty() {
+        return Err(LlmError::Config("an API key is needed to list the models".into()));
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(s.timeout_seconds.clamp(10, 60)))
+        .build()
+        .map_err(|e| LlmError::Http(e.to_string()))?;
+    let mut models = Vec::new();
+    let mut after: Option<String> = None;
+    for _page in 0..20 {
+        let req = if s.provider == "anthropic" {
+            let mut q = vec![("limit".to_string(), "1000".to_string())];
+            if let Some(a) = &after {
+                q.push(("after_id".into(), a.clone()));
+            }
+            client
+                .get(format!("{}/v1/models", base(s)))
+                .query(&q)
+                .header("x-api-key", &s.api_key)
+                .header("anthropic-version", ANTHROPIC_VERSION)
+        } else {
+            let r = client.get(format!("{}/models", base(s)));
+            if s.api_key.is_empty() { r } else { r.bearer_auth(&s.api_key) }
+        };
+        let resp = req.send().await.map_err(|e| LlmError::Http(e.to_string()))?;
+        let status = resp.status();
+        let v: Value = resp.json().await.unwrap_or(Value::Null);
+        if !status.is_success() {
+            let message = v["error"]["message"].as_str().or_else(|| v["error"].as_str()).unwrap_or("no error message").to_string();
+            return Err(LlmError::Api { status: status.as_u16(), message });
+        }
+        for m in v["data"].as_array().into_iter().flatten() {
+            if let Some(id) = m["id"].as_str() {
+                let name = m["display_name"].as_str().filter(|n| !n.is_empty()).unwrap_or(id);
+                models.push(ModelInfo { id: id.to_string(), name: name.to_string() });
+            }
+        }
+        // only the Anthropic API paginates
+        if s.provider == "anthropic" && v["has_more"] == true {
+            match v["last_id"].as_str() {
+                Some(last) => after = Some(last.to_string()),
+                None => break,
+            }
+        } else {
+            break;
+        }
+    }
+    models.dedup_by(|a, b| a.id == b.id);
+    Ok(models)
+}
+
 /// Interpret a successful response body (exposed for tests).
 pub fn parse_response(provider: &str, v: &Value) -> Result<LlmResponse, LlmError> {
     let (text, model, input_tokens, output_tokens) = if provider == "anthropic" {
@@ -515,6 +585,20 @@ mod tests {
             .route("/v1/chat/completions", post(|Json(_b): Json<Value>| async {
                 Json(json!({"model": "local", "choices": [{"finish_reason": "stop", "message": {"content": "{\"status\": \"ok\"}"}}]}))
             }))
+            .route("/v1/models", axum::routing::get(|headers: HeaderMap, axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>| async move {
+                if headers.get("x-api-key").map(|v| v != "sk-test").unwrap_or(true) {
+                    return (axum::http::StatusCode::UNAUTHORIZED, Json(json!({"type": "error", "error": {"type": "authentication_error", "message": "invalid x-api-key"}})));
+                }
+                // two pages
+                if q.get("after_id").map(String::as_str) == Some("claude-opus-5-5") {
+                    (axum::http::StatusCode::OK, Json(json!({"data": [{"id": "claude-haiku-5-5", "display_name": "Claude Haiku 5.5"}], "has_more": false, "last_id": "claude-haiku-5-5"})))
+                } else {
+                    (axum::http::StatusCode::OK, Json(json!({"data": [{"id": "claude-opus-5-5", "display_name": "Claude Opus 5.5"}], "has_more": true, "last_id": "claude-opus-5-5"})))
+                }
+            }))
+            .route("/v1/openai/models", axum::routing::get(|| async {
+                Json(json!({"object": "list", "data": [{"id": "llama3.3:70b", "object": "model"}, {"id": "qwen3:32b", "object": "model"}]}))
+            }))
             .route("/bad/v1/messages", post(|| async {
                 (axum::http::StatusCode::UNAUTHORIZED, Json(json!({"type": "error", "error": {"type": "authentication_error", "message": "invalid x-api-key"}})))
             }))
@@ -548,5 +632,23 @@ mod tests {
 
         let oa = LlmSettings { provider: "openai".into(), base_url: format!("{base}/v1"), model: "local".into(), api_key: "".into(), ..s };
         assert_eq!(complete(&oa, &LlmRequest { system: "s", user: "u", schema: &sc }).await.unwrap().json["status"], "ok");
+    }
+
+    #[tokio::test]
+    async fn list_models_both_providers() {
+        let base = serve(Mock::default()).await;
+        let a = LlmSettings { base_url: base.clone(), api_key: "sk-test".into(), ..Default::default() };
+        let m = list_models(&a).await.unwrap();
+        assert_eq!(m, vec![
+            ModelInfo { id: "claude-opus-5-5".into(), name: "Claude Opus 5.5".into() },
+            ModelInfo { id: "claude-haiku-5-5".into(), name: "Claude Haiku 5.5".into() },
+        ], "both pages");
+        let wrong = LlmSettings { api_key: "nope".into(), ..a.clone() };
+        assert!(matches!(list_models(&wrong).await, Err(LlmError::Api { status: 401, .. })));
+        assert!(matches!(list_models(&LlmSettings { api_key: "".into(), ..a }).await, Err(LlmError::Config(_))));
+        let o = LlmSettings { provider: "openai".into(), base_url: format!("{base}/v1/openai"), ..Default::default() };
+        let m = list_models(&o).await.unwrap();
+        assert_eq!(m.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(), vec!["llama3.3:70b", "qwen3:32b"]);
+        assert_eq!(m[0].name, "llama3.3:70b", "no display name: id");
     }
 }

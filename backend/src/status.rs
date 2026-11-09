@@ -2,7 +2,7 @@
 
 use crate::{
     kinds::{
-        CpuData, DiskData, IoPressureData, LogAnalysisData, LogsData, MemoryData, NetworkData, OsInfoData, TaskKind,
+        ContainersData, CpuData, DiskData, DiskIoData, IoPressureData, LibvirtData, NetIoData, LogAnalysisData, LogsData, MemoryData, NetworkData, OsInfoData, TaskKind,
         UpdatesData, UpgradeData,
     },
     settings::Settings,
@@ -47,11 +47,19 @@ pub struct Summary {
     pub mem_used_percent: Option<f64>,
     pub disk_max_used_percent: Option<f64>,
     pub io_some_avg60: Option<f64>,
+    /// highest disk utilization (busy %) of the last disk IO sample
+    pub disk_io_max_util: Option<f64>,
+    /// highest link utilization (%) of interfaces that report a speed
+    pub net_max_util: Option<f64>,
     pub network_reachable: Option<bool>,
     pub upgradable_count: Option<usize>,
     pub removable_count: Option<usize>,
     pub log_errors: Option<i64>,
     pub log_warnings: Option<i64>,
+    pub containers_running: Option<usize>,
+    pub containers_total: Option<usize>,
+    pub vms_running: Option<usize>,
+    pub vms_total: Option<usize>,
     /// severity of the latest LLM log analysis (ok | warning | critical)
     pub log_analysis: Option<String>,
 }
@@ -158,6 +166,34 @@ pub fn evaluate(s: &Settings, input: &StatusInput) -> Evaluation {
             }
         }
     }
+    if let Some(dio) = get::<DiskIoData>(latest, TaskKind::DiskIo) {
+        summary.disk_io_max_util = dio.devices.iter().map(|d| d.utilization_percent).reduce(f64::max);
+        for d in &dio.devices {
+            let msg = || format!("Disk {} is {:.0}% busy (disk IO load)", d.name, d.utilization_percent);
+            if d.utilization_percent >= s.disk_io_crit {
+                push(IssueSeverity::Critical, "disk_io", msg());
+            } else if d.utilization_percent >= s.disk_io_warn {
+                push(IssueSeverity::Warning, "disk_io", msg());
+            }
+        }
+    }
+    if let Some(nio) = get::<NetIoData>(latest, TaskKind::NetIo) {
+        summary.net_max_util = nio.interfaces.iter().filter_map(|i| i.utilization_percent).reduce(f64::max);
+        for i in &nio.interfaces {
+            if let Some(u) = i.utilization_percent {
+                let msg = || format!("Interface {} is at {:.0}% of its link speed", i.name, u);
+                if u >= s.net_util_crit {
+                    push(IssueSeverity::Critical, "net_io", msg());
+                } else if u >= s.net_util_warn {
+                    push(IssueSeverity::Warning, "net_io", msg());
+                }
+            }
+            let errors = i.rx_errors + i.tx_errors;
+            if errors > 0 {
+                push(IssueSeverity::Warning, "net_io", format!("{errors} error(s) on interface {} during the last sample", i.name));
+            }
+        }
+    }
     if let Some(net) = get::<NetworkData>(latest, TaskKind::Network) {
         summary.network_reachable = Some(net.reachable && net.port_open != Some(false));
         if !net.reachable {
@@ -198,6 +234,69 @@ pub fn evaluate(s: &Settings, input: &StatusInput) -> Evaluation {
         if errors > 0 {
             let files = logs.files.iter().filter(|f| f.error_count > 0).count();
             push(IssueSeverity::Warning, "logs", format!("{errors} error line(s) in {files} log file(s)"));
+        }
+    }
+
+    // containers
+    if let Some(c) = get::<ContainersData>(latest, TaskKind::Containers) {
+        let all: Vec<_> = c.engines.iter().flat_map(|e| e.containers.iter().map(move |x| (e.engine.as_str(), x))).collect();
+        if c.engines.iter().any(|e| e.available) {
+            summary.containers_total = Some(all.len());
+            summary.containers_running = Some(all.iter().filter(|(_, x)| x.state == "running").count());
+        }
+        for e in c.engines.iter().filter(|e| e.available) {
+            if let Some(err) = &e.error {
+                push(IssueSeverity::Warning, "containers", format!("{}: {}", e.engine, err.chars().take(160).collect::<String>()));
+            }
+        }
+        for (engine, x) in &all {
+            if x.health.as_deref() == Some("unhealthy") {
+                push(IssueSeverity::Warning, "containers", format!("Container {} ({engine}) is unhealthy", x.name));
+            }
+            if matches!(x.state.as_str(), "restarting" | "dead") {
+                push(IssueSeverity::Warning, "containers", format!("Container {} ({engine}) is {}", x.name, x.state));
+            }
+        }
+    }
+
+    // libvirt virtual machines
+    if let Some(v) = get::<LibvirtData>(latest, TaskKind::Libvirt) {
+        if v.available {
+            if let Some(err) = &v.error {
+                push(IssueSeverity::Warning, "libvirt", format!("libvirt ({}): {}", v.uri, err.chars().take(160).collect::<String>()));
+            } else {
+                summary.vms_total = Some(v.domains.len());
+                summary.vms_running = Some(v.domains.iter().filter(|d| d.state == "running").count());
+            }
+        }
+        for d in &v.domains {
+            match d.state.as_str() {
+                "crashed" => push(IssueSeverity::Critical, "libvirt", format!("VM {} has crashed", d.name)),
+                "paused" => push(IssueSeverity::Warning, "libvirt", format!("VM {} is paused", d.name)),
+                "running" => {}
+                other if d.autostart == Some(true) => {
+                    push(IssueSeverity::Warning, "libvirt", format!("VM {} is {other} although it is set to autostart", d.name))
+                }
+                _ => {}
+            }
+        }
+        for p in &v.pools {
+            if p.state != "running" {
+                push(IssueSeverity::Warning, "libvirt", format!("Storage pool {} is {}", p.name, p.state));
+            } else if let (Some(cap), Some(alloc)) = (p.capacity_bytes, p.allocation_bytes) {
+                if cap > 0 {
+                    let used = alloc as f64 * 100.0 / cap as f64;
+                    let msg = || format!("Storage pool {} is {used:.1}% full", p.name);
+                    if used >= s.disk_crit {
+                        push(IssueSeverity::Critical, "libvirt", msg());
+                    } else if used >= s.disk_warn {
+                        push(IssueSeverity::Warning, "libvirt", msg());
+                    }
+                }
+            }
+        }
+        for n in v.networks.iter().filter(|n| !n.active && n.autostart) {
+            push(IssueSeverity::Warning, "libvirt", format!("Network {} is inactive although it is set to autostart", n.name));
         }
     }
 
@@ -506,5 +605,100 @@ mod tests {
         assert_eq!(eval(one(TaskKind::LogAnalysis, analysis("critical"))).status, StatusColor::Red);
         // mutable like every other category
         assert_eq!(eval_muted(one(TaskKind::LogAnalysis, analysis("critical")), &["log_analysis"], |_| {}).status, StatusColor::Green);
+    }
+
+    fn disk_io(util: f64) -> Value {
+        json!({"interval_seconds": 5.0, "devices": [
+            {"name": "sda", "read_bytes_per_sec": 0.0, "write_bytes_per_sec": 0.0, "read_iops": 0.0, "write_iops": 0.0,
+             "utilization_percent": 1.0, "await_ms": null},
+            {"name": "sdb", "read_bytes_per_sec": 1e6, "write_bytes_per_sec": 2e6, "read_iops": 10.0, "write_iops": 20.0,
+             "utilization_percent": util, "await_ms": 3.0}]})
+    }
+
+    fn net_io(util: Option<f64>, errors: u64) -> Value {
+        json!({"interval_seconds": 5.0, "interfaces": [{"name": "eth0", "operstate": "up", "speed_mbps": util.map(|_| 1000),
+            "rx_bytes_per_sec": 1e6, "tx_bytes_per_sec": 1e5, "rx_packets_per_sec": 100.0, "tx_packets_per_sec": 50.0,
+            "rx_errors": errors, "tx_errors": 0, "rx_dropped": 3, "tx_dropped": 0, "utilization_percent": util}]})
+    }
+
+    #[test]
+    fn disk_io_thresholds() {
+        assert_eq!(eval(one(TaskKind::DiskIo, disk_io(50.0))).status, StatusColor::Green);
+        let e = eval(one(TaskKind::DiskIo, disk_io(85.0)));
+        assert_eq!(e.status, StatusColor::Yellow);
+        assert_eq!(e.issues[0].message, "Disk sdb is 85% busy (disk IO load)");
+        assert_eq!(e.summary.disk_io_max_util, Some(85.0));
+        assert_eq!(eval(one(TaskKind::DiskIo, disk_io(99.0))).status, StatusColor::Red);
+    }
+
+    #[test]
+    fn net_io_thresholds_and_errors() {
+        let e = eval(one(TaskKind::NetIo, net_io(None, 0)));
+        assert_eq!(e.status, StatusColor::Green, "no link speed: no utilization, drops are ignored");
+        assert_eq!(e.summary.net_max_util, None);
+        assert_eq!(eval(one(TaskKind::NetIo, net_io(Some(10.0), 0))).status, StatusColor::Green);
+        assert_eq!(eval(one(TaskKind::NetIo, net_io(Some(85.0), 0))).status, StatusColor::Yellow);
+        assert_eq!(eval(one(TaskKind::NetIo, net_io(Some(97.0), 0))).status, StatusColor::Red);
+        let e = eval(one(TaskKind::NetIo, net_io(None, 4)));
+        assert_eq!(e.status, StatusColor::Yellow);
+        assert!(e.issues[0].message.starts_with("4 error(s) on interface eth0"));
+    }
+
+    fn container(name: &str, state: &str, health: Option<&str>) -> Value {
+        json!({"id": "x", "name": name, "image": "img", "state": state, "status": "", "health": health, "exit_code": null,
+               "created": null, "cpu_percent": null, "mem_usage_bytes": null, "mem_limit_bytes": null})
+    }
+
+    fn containers(list: Vec<Value>, error: Option<&str>) -> Value {
+        json!({"engines": [
+            {"engine": "docker", "available": false, "version": null, "error": null, "containers": []},
+            {"engine": "podman", "available": true, "version": "5", "error": error, "containers": list}]})
+    }
+
+    #[test]
+    fn container_rules() {
+        let ok = containers(vec![container("db", "running", Some("healthy")), container("job", "exited", None)], None);
+        let e = eval(one(TaskKind::Containers, ok));
+        assert_eq!(e.status, StatusColor::Green, "exited containers are not an issue: {:?}", e.issues);
+        assert_eq!((e.summary.containers_running, e.summary.containers_total), (Some(1), Some(2)));
+        let e = eval(one(TaskKind::Containers, containers(vec![container("web", "running", Some("unhealthy"))], None)));
+        assert_eq!(e.status, StatusColor::Yellow);
+        assert_eq!(e.issues[0].message, "Container web (podman) is unhealthy");
+        assert_eq!(eval(one(TaskKind::Containers, containers(vec![container("w", "restarting", None)], None))).status, StatusColor::Yellow);
+        let e = eval(one(TaskKind::Containers, containers(vec![], Some("permission denied"))));
+        assert_eq!(e.status, StatusColor::Yellow);
+        assert_eq!(e.issues[0].message, "podman: permission denied");
+        // no engine installed: no numbers, no issues
+        let none = json!({"engines": [{"engine": "docker", "available": false, "version": null, "error": null, "containers": []}]});
+        let e = eval(one(TaskKind::Containers, none));
+        assert_eq!((e.status, e.summary.containers_total), (StatusColor::Green, None));
+    }
+
+    fn libvirt(domains: Vec<Value>, pool_alloc: u64, pool_state: &str) -> Value {
+        json!({"available": true, "uri": "qemu:///system", "version": "9", "error": null, "domains": domains,
+               "pools": [{"name": "images", "state": pool_state, "autostart": true, "capacity_bytes": 100, "allocation_bytes": pool_alloc, "available_bytes": 100 - pool_alloc}],
+               "networks": [{"name": "default", "active": true, "autostart": true, "bridge": "virbr0"}]})
+    }
+
+    fn vm(name: &str, state: &str, autostart: bool) -> Value {
+        json!({"name": name, "state": state, "vcpus": 2, "max_memory_kb": 1, "used_memory_kb": 1, "autostart": autostart, "persistent": true})
+    }
+
+    #[test]
+    fn libvirt_rules() {
+        let e = eval(one(TaskKind::Libvirt, libvirt(vec![vm("a", "running", true), vm("b", "shut off", false)], 10, "running")));
+        assert_eq!(e.status, StatusColor::Green, "{:?}", e.issues);
+        assert_eq!((e.summary.vms_running, e.summary.vms_total), (Some(1), Some(2)));
+        let e = eval(one(TaskKind::Libvirt, libvirt(vec![vm("b", "shut off", true)], 10, "running")));
+        assert_eq!(e.status, StatusColor::Yellow);
+        assert_eq!(e.issues[0].message, "VM b is shut off although it is set to autostart");
+        assert_eq!(eval(one(TaskKind::Libvirt, libvirt(vec![vm("c", "paused", false)], 10, "running"))).status, StatusColor::Yellow);
+        assert_eq!(eval(one(TaskKind::Libvirt, libvirt(vec![vm("c", "crashed", false)], 10, "running"))).status, StatusColor::Red);
+        assert_eq!(eval(one(TaskKind::Libvirt, libvirt(vec![], 85, "running"))).status, StatusColor::Yellow, "pool 85% (disk warn 80)");
+        assert_eq!(eval(one(TaskKind::Libvirt, libvirt(vec![], 95, "running"))).status, StatusColor::Red);
+        assert_eq!(eval(one(TaskKind::Libvirt, libvirt(vec![], 0, "inactive"))).status, StatusColor::Yellow);
+        let unavailable = json!({"available": false, "uri": "qemu:///system", "version": null, "error": null, "domains": [], "pools": [], "networks": []});
+        let e = eval(one(TaskKind::Libvirt, unavailable));
+        assert_eq!((e.status, e.summary.vms_total), (StatusColor::Green, None));
     }
 }

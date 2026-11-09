@@ -1,7 +1,7 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { CheckCircle2, Loader2, Plug, Save, Sparkles, XCircle } from "lucide-react";
+import { CheckCircle2, ListRestart, Loader2, Plug, Save, Sparkles, XCircle } from "lucide-react";
 import { api, errorMessage } from "../api/client";
-import type { LlmSettings, LlmSettingsInput } from "../api/types";
+import type { LlmModel, LlmSettings, LlmSettingsInput } from "../api/types";
 import { useAsync } from "../lib/useAsync";
 import { useToast } from "./Toast";
 import { ErrorBox, Section, Spinner, Toggle } from "./ui";
@@ -36,6 +36,13 @@ function toForm(s: LlmSettings): Form {
   };
 }
 
+/** Options for the model dropdown: the found models, plus the current model if the provider did not list it. */
+export function modelOptions(models: LlmModel[], current: string): { value: string; label: string }[] {
+  const opts = models.map((m) => ({ value: m.id, label: m.name && m.name !== m.id ? `${m.name} (${m.id})` : m.id }));
+  if (current && !models.some((m) => m.id === current)) opts.unshift({ value: current, label: `${current} (not in list)` });
+  return opts;
+}
+
 /** Form -> API input, or an error message. */
 export function llmFormToInput(f: Form): LlmSettingsInput | string {
   const num = (v: string, name: string, min: number, max: number): number | string => {
@@ -68,12 +75,44 @@ export function LlmSettingsSection() {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [test, setTest] = useState<{ success: boolean; message: string } | "pending" | null>(null);
+  const [models, setModels] = useState<LlmModel[] | null>(null);
+  const [modelsBusy, setModelsBusy] = useState(false);
+  const [modelsError, setModelsError] = useState<string | null>(null);
+  const [manual, setManual] = useState(false);
 
   useEffect(() => {
     if (res.data) setF(toForm(res.data));
   }, [res.data]);
 
-  const set = <K extends keyof Form>(k: K, v: Form[K]) => setF((x) => (x ? { ...x, [k]: v } : x));
+  const set = <K extends keyof Form>(k: K, v: Form[K]) => {
+    setF((x) => (x ? { ...x, [k]: v } : x));
+    // a fetched model list belongs to the provider, URL and key it was fetched with
+    if (k === "provider" || k === "base_url" || k === "api_key" || k === "remove_key") {
+      setModels(null);
+      setModelsError(null);
+    }
+  };
+
+  const queryModels = async () => {
+    if (!f) return;
+    // the model itself is not needed to list models
+    const input = llmFormToInput({ ...f, model: f.model.trim() || "-" });
+    if (typeof input === "string") return setModelsError(input);
+    setModelsBusy(true);
+    setModelsError(null);
+    try {
+      const r = await api.listLlmModels(input);
+      setModels(r.models);
+      setManual(false);
+      if (r.models.length === 0) setModelsError("The provider returned no models");
+      else if (!f.model.trim()) set("model", r.models[0].id);
+    } catch (err) {
+      setModels(null);
+      setModelsError(errorMessage(err));
+    } finally {
+      setModelsBusy(false);
+    }
+  };
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -136,17 +175,41 @@ export function LlmSettingsSection() {
               </select>
             </div>
             <div>
-              <label className="label" htmlFor="llm-model">
-                Model
-              </label>
-              <input id="llm-model" className="input" list="llm-models" value={f.model} onChange={(e) => set("model", e.target.value)} />
-              {f.provider === "anthropic" && (
-                <datalist id="llm-models">
-                  {MODEL_SUGGESTIONS.map((m) => (
-                    <option key={m} value={m} />
+              <div className="flex items-center justify-between gap-2">
+                <label className="label" htmlFor="llm-model">
+                  Model
+                </label>
+                <span className="mb-1 flex items-center gap-2 text-xs">
+                  {models && models.length > 0 && (
+                    <button type="button" className="text-sky-700 hover:underline dark:text-sky-300" onClick={() => setManual((m) => !m)}>
+                      {manual ? "Choose from list" : "Enter manually"}
+                    </button>
+                  )}
+                  <button type="button" className="inline-flex items-center gap-1 text-sky-700 hover:underline disabled:opacity-50 dark:text-sky-300" onClick={queryModels} disabled={modelsBusy} title="Fetch the models the provider offers">
+                    {modelsBusy ? <Loader2 className="size-3.5 animate-spin" /> : <ListRestart className="size-3.5" />} Query models
+                  </button>
+                </span>
+              </div>
+              {models && models.length > 0 && !manual ? (
+                <select id="llm-model" className="input" value={f.model} onChange={(e) => set("model", e.target.value)}>
+                  {modelOptions(models, f.model).map((o) => (
+                    <option key={o.value} value={o.value}>
+                      {o.label}
+                    </option>
                   ))}
-                </datalist>
+                </select>
+              ) : (
+                <>
+                  <input id="llm-model" className="input" list="llm-models" value={f.model} onChange={(e) => set("model", e.target.value)} />
+                  <datalist id="llm-models">
+                    {(models ?? (f.provider === "anthropic" ? MODEL_SUGGESTIONS.map((m) => ({ id: m, name: m })) : [])).map((m) => (
+                      <option key={m.id} value={m.id} />
+                    ))}
+                  </datalist>
+                </>
               )}
+              {modelsError && <p className="mt-1 text-xs text-red-600 dark:text-red-400">{modelsError}</p>}
+              {models && models.length > 0 && !modelsError && <p className="help">{models.length} model{models.length === 1 ? "" : "s"} found.</p>}
             </div>
             <div>
               <label className="label" htmlFor="llm-url">

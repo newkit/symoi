@@ -11,11 +11,15 @@ pub enum TaskKind {
     Memory,
     IoPressure,
     Disk,
+    DiskIo,
     Network,
+    NetIo,
     OsInfo,
     Packages,
     Updates,
     Logs,
+    Containers,
+    Libvirt,
     Upgrade,
     Autoremove,
     Reboot,
@@ -35,16 +39,20 @@ pub enum TaskGroup {
 }
 
 impl TaskKind {
-    pub const ALL: [TaskKind; 13] = [
+    pub const ALL: [TaskKind; 17] = [
         TaskKind::Cpu,
         TaskKind::Memory,
         TaskKind::IoPressure,
         TaskKind::Disk,
+        TaskKind::DiskIo,
         TaskKind::Network,
+        TaskKind::NetIo,
         TaskKind::OsInfo,
         TaskKind::Packages,
         TaskKind::Updates,
         TaskKind::Logs,
+        TaskKind::Containers,
+        TaskKind::Libvirt,
         TaskKind::Upgrade,
         TaskKind::Autoremove,
         TaskKind::Reboot,
@@ -57,11 +65,15 @@ impl TaskKind {
             TaskKind::Memory => "memory",
             TaskKind::IoPressure => "io_pressure",
             TaskKind::Disk => "disk",
+            TaskKind::DiskIo => "disk_io",
+            TaskKind::NetIo => "net_io",
             TaskKind::Network => "network",
             TaskKind::OsInfo => "os_info",
             TaskKind::Packages => "packages",
             TaskKind::Updates => "updates",
             TaskKind::Logs => "logs",
+            TaskKind::Containers => "containers",
+            TaskKind::Libvirt => "libvirt",
             TaskKind::Upgrade => "upgrade",
             TaskKind::Autoremove => "autoremove",
             TaskKind::Reboot => "reboot",
@@ -121,7 +133,13 @@ impl TaskKind {
     pub fn is_health(&self) -> bool {
         matches!(
             self,
-            TaskKind::Cpu | TaskKind::Memory | TaskKind::IoPressure | TaskKind::Disk | TaskKind::Network
+            TaskKind::Cpu
+                | TaskKind::Memory
+                | TaskKind::IoPressure
+                | TaskKind::Disk
+                | TaskKind::DiskIo
+                | TaskKind::Network
+                | TaskKind::NetIo
         )
     }
 
@@ -131,11 +149,15 @@ impl TaskKind {
             TaskKind::Memory => "Memory usage",
             TaskKind::IoPressure => "IO pressure",
             TaskKind::Disk => "Disk usage",
+            TaskKind::DiskIo => "Disk IO load",
+            TaskKind::NetIo => "Network interface load",
             TaskKind::Network => "Network connectivity",
             TaskKind::OsInfo => "OS information",
             TaskKind::Packages => "Installed packages",
             TaskKind::Updates => "Outstanding updates",
             TaskKind::Logs => "Log files",
+            TaskKind::Containers => "Containers (Docker/Podman)",
+            TaskKind::Libvirt => "Virtual machines (libvirt)",
             TaskKind::Upgrade => "Update server",
             TaskKind::Autoremove => "Remove unneeded packages",
             TaskKind::Reboot => "Reboot server",
@@ -149,10 +171,14 @@ impl TaskKind {
             TaskKind::Memory => "RAM and swap usage from /proc/meminfo.",
             TaskKind::IoPressure => "IO pressure stall information (PSI) from /proc/pressure/io.",
             TaskKind::Disk => "Usage of all local, non-pseudo filesystems (df).",
+            TaskKind::DiskIo => "Throughput, IOPS, latency and utilization (busy time) per physical disk, from two samples of /proc/diskstats.",
+            TaskKind::NetIo => "Receive/transmit throughput, packets, errors and drops per network interface and utilization of the link speed, from two samples of /proc/net/dev.",
             TaskKind::Network => "Ping a target host from the server, optionally check a TCP port.",
             TaskKind::OsInfo => "OS vendor, version, kernel (patch level), architecture and uptime.",
             TaskKind::Packages => "List of installed packages (ansible package_facts).",
             TaskKind::Updates => "Upgradable packages and packages that can be auto-removed (apt/dnf/yum/zypper).",
+            TaskKind::Containers => "Docker and Podman containers: state, health check, exit code, CPU and memory. With sudo/become root's containers, otherwise those visible to the login user.",
+            TaskKind::Libvirt => "libvirt virtual machines (state, vCPUs, memory, autostart), storage pools and networks via virsh. qemu:///system needs sudo/become or the libvirt group.",
             TaskKind::Logs => "Transfer log files and the systemd journal, store and analyze them for errors and warnings.",
             TaskKind::Autoremove => "Remove packages that are no longer needed (apt/dnf autoremove, zypper unneeded packages). Changes the server! Needs sudo/become or root.",
             TaskKind::Reboot => "Reboot the server and wait until it is back. Changes the server! Needs sudo/become or root. Optionally only if a reboot is required (e.g. after a kernel update).",
@@ -177,6 +203,14 @@ impl TaskKind {
 
     pub fn params(&self) -> Vec<ParamSpec> {
         match self {
+            TaskKind::Libvirt => vec![ParamSpec::new(
+                "libvirt_uri", "Connection URI", ParamType::String, json!("qemu:///system"),
+                "libvirt connection, e.g. qemu:///system, qemu:///session, xen:///system (test:///default = mock driver).",
+            )],
+            TaskKind::DiskIo | TaskKind::NetIo => vec![ParamSpec::new(
+                "sample_seconds", "Sample duration (seconds)", ParamType::Number, json!(5),
+                "Time between the two samples the rates are calculated from (1–60).",
+            )],
             TaskKind::Network => vec![
                 ParamSpec::new("target_host", "Target host", ParamType::String, json!("1.1.1.1"),
                     "Host name or IP address the server must be able to reach."),
@@ -265,10 +299,14 @@ impl TaskKind {
             TaskKind::IoPressure => norm::<IoPressureData>(v),
             TaskKind::Disk => norm::<DiskData>(v),
             TaskKind::Network => norm::<NetworkData>(v),
+            TaskKind::DiskIo => norm::<DiskIoData>(v),
+            TaskKind::NetIo => norm::<NetIoData>(v),
             TaskKind::OsInfo => norm::<OsInfoData>(v),
             TaskKind::Packages => norm::<PackagesData>(v),
             TaskKind::Updates => norm::<UpdatesData>(v),
             TaskKind::Logs => norm::<LogsPlaybookOutput>(v),
+            TaskKind::Containers => norm::<ContainersData>(v),
+            TaskKind::Libvirt => norm::<LibvirtData>(v),
             TaskKind::Upgrade => norm::<UpgradeData>(v),
             TaskKind::Autoremove => norm::<AutoremoveData>(v),
             TaskKind::Reboot => norm::<RebootData>(v),
@@ -302,6 +340,21 @@ fn validate_value(key: &str, v: &Value) -> Result<(), String> {
         "max_bytes" => {
             if !(1024..=50 * 1024 * 1024).contains(&v.as_i64().unwrap_or(0)) {
                 return Err("max_bytes must be between 1024 and 52428800".into());
+            }
+        }
+        "libvirt_uri" => {
+            let s = v.as_str().unwrap_or_default();
+            let ok = s.contains("://")
+                && !s.starts_with('-')
+                && s.len() <= 200
+                && s.chars().all(|c| c.is_ascii_alphanumeric() || "+:/._-?=&@".contains(c));
+            if !ok {
+                return Err("libvirt_uri must be a libvirt connection URI like qemu:///system".into());
+            }
+        }
+        "sample_seconds" => {
+            if !(1..=60).contains(&v.as_i64().unwrap_or(0)) {
+                return Err("sample_seconds must be between 1 and 60".into());
             }
         }
         "reboot_timeout_seconds" => {
@@ -500,6 +553,50 @@ pub struct DiskData {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DiskIoDevice {
+    pub name: String,
+    pub read_bytes_per_sec: f64,
+    pub write_bytes_per_sec: f64,
+    pub read_iops: f64,
+    pub write_iops: f64,
+    /// share of the sample time the disk was busy
+    pub utilization_percent: f64,
+    /// average time per completed IO (None without IOs)
+    pub await_ms: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DiskIoData {
+    pub interval_seconds: f64,
+    pub devices: Vec<DiskIoDevice>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NetIoInterface {
+    pub name: String,
+    pub operstate: String,
+    /// link speed; None if the driver does not report it (e.g. virtio)
+    pub speed_mbps: Option<u64>,
+    pub rx_bytes_per_sec: f64,
+    pub tx_bytes_per_sec: f64,
+    pub rx_packets_per_sec: f64,
+    pub tx_packets_per_sec: f64,
+    /// errors / drops during the sample
+    pub rx_errors: u64,
+    pub tx_errors: u64,
+    pub rx_dropped: u64,
+    pub tx_dropped: u64,
+    /// max(rx, tx) relative to the link speed; None without link speed
+    pub utilization_percent: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NetIoData {
+    pub interval_seconds: f64,
+    pub interfaces: Vec<NetIoInterface>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct NetworkData {
     pub target: String,
     pub transmitted: u32,
@@ -628,6 +725,82 @@ pub struct LogAnalysisFinding {
     pub recommendation: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Container {
+    pub id: String,
+    pub name: String,
+    pub image: String,
+    /// running | exited | created | paused | restarting | dead | …
+    pub state: String,
+    pub status: String,
+    /// healthy | unhealthy | starting (None without health check)
+    pub health: Option<String>,
+    pub exit_code: Option<i64>,
+    pub created: Option<String>,
+    pub cpu_percent: Option<f64>,
+    pub mem_usage_bytes: Option<u64>,
+    pub mem_limit_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ContainerEngine {
+    /// docker | podman
+    pub engine: String,
+    /// the CLI is installed
+    pub available: bool,
+    pub version: Option<String>,
+    /// e.g. daemon not running or permission denied
+    pub error: Option<String>,
+    pub containers: Vec<Container>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ContainersData {
+    pub engines: Vec<ContainerEngine>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct VmDomain {
+    pub name: String,
+    /// running | shut off | paused | crashed | …
+    pub state: String,
+    pub vcpus: Option<u32>,
+    pub max_memory_kb: Option<u64>,
+    pub used_memory_kb: Option<u64>,
+    pub autostart: Option<bool>,
+    pub persistent: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct VmPool {
+    pub name: String,
+    pub state: String,
+    pub autostart: Option<bool>,
+    pub capacity_bytes: Option<u64>,
+    pub allocation_bytes: Option<u64>,
+    pub available_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct VmNetwork {
+    pub name: String,
+    pub active: bool,
+    pub autostart: bool,
+    pub bridge: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LibvirtData {
+    /// virsh is installed
+    pub available: bool,
+    pub uri: String,
+    pub version: Option<String>,
+    pub error: Option<String>,
+    pub domains: Vec<VmDomain>,
+    pub pools: Vec<VmPool>,
+    pub networks: Vec<VmNetwork>,
+}
+
 /// Raw output of logs.yml (before the backend stores the files).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LogsPlaybookOutput {
@@ -718,6 +891,48 @@ mod tests {
         assert_eq!(TaskKind::LogAnalysis.playbook_file(), None);
         assert!(!TaskKind::LogAnalysis.seed_periodic(), "needs a configured LLM first");
         assert!(!TaskKind::LogAnalysis.is_action());
+    }
+
+    #[test]
+    fn container_and_vm_kinds() {
+        for k in [TaskKind::Containers, TaskKind::Libvirt] {
+            assert_eq!((k.group(), k.category()), (TaskGroup::Monitoring, "status"));
+            assert!(k.seed_periodic());
+        }
+        assert_eq!(TaskKind::Containers.sanitize_params(&Value::Null).unwrap(), json!({}));
+        assert_eq!(TaskKind::Libvirt.sanitize_params(&Value::Null).unwrap(), json!({"libvirt_uri": "qemu:///system"}));
+        assert!(TaskKind::Libvirt.sanitize_params(&json!({"libvirt_uri": "qemu+ssh://root@host/system"})).is_ok());
+        for bad in ["qemu", "-c x://", "qemu:///system; rm -rf /", "qemu:///$(id)"] {
+            assert!(TaskKind::Libvirt.sanitize_params(&json!({"libvirt_uri": bad})).is_err(), "{bad}");
+        }
+        let c = json!({"engines": [{"engine": "podman", "available": true, "version": "5", "error": null, "containers": [
+            {"id": "abc", "name": "db", "image": "postgres", "state": "running", "status": "Up", "health": null,
+             "exit_code": null, "created": null, "cpu_percent": 0.3, "mem_usage_bytes": 1, "mem_limit_bytes": 2}]}]});
+        assert!(TaskKind::Containers.normalize_output(c).is_ok());
+        let l = json!({"available": true, "uri": "test:///default", "version": "9", "error": null,
+            "domains": [{"name": "test", "state": "running", "vcpus": 2, "max_memory_kb": 1, "used_memory_kb": 1, "autostart": false, "persistent": true}],
+            "pools": [{"name": "p", "state": "running", "autostart": false, "capacity_bytes": 10, "allocation_bytes": 1, "available_bytes": 9}],
+            "networks": [{"name": "default", "active": true, "autostart": false, "bridge": "virbr0"}]});
+        assert!(TaskKind::Libvirt.normalize_output(l).is_ok());
+    }
+
+    #[test]
+    fn io_load_kinds() {
+        for k in [TaskKind::DiskIo, TaskKind::NetIo] {
+            assert_eq!(k.group(), TaskGroup::Monitoring);
+            assert_eq!(k.category(), "health");
+            assert!(k.seed_periodic());
+            assert_eq!(k.sanitize_params(&Value::Null).unwrap(), json!({"sample_seconds": 5}));
+            assert!(k.sanitize_params(&json!({"sample_seconds": 0})).is_err());
+            assert!(k.sanitize_params(&json!({"sample_seconds": 61})).is_err());
+        }
+        let d = json!({"interval_seconds": 5.0, "devices": [{"name": "sda", "read_bytes_per_sec": 1.0, "write_bytes_per_sec": 2.0,
+            "read_iops": 0.1, "write_iops": 0.2, "utilization_percent": 3.0, "await_ms": null}]});
+        assert!(TaskKind::DiskIo.normalize_output(d).is_ok());
+        let n = json!({"interval_seconds": 5.0, "interfaces": [{"name": "eth0", "operstate": "up", "speed_mbps": 1000,
+            "rx_bytes_per_sec": 1.0, "tx_bytes_per_sec": 2.0, "rx_packets_per_sec": 0.1, "tx_packets_per_sec": 0.2,
+            "rx_errors": 0, "tx_errors": 0, "rx_dropped": 0, "tx_dropped": 0, "utilization_percent": 0.01}]});
+        assert!(TaskKind::NetIo.normalize_output(n).is_ok());
     }
 
     #[test]

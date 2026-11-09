@@ -9,10 +9,14 @@ in a web UI with a green / yellow / red status per server.
 | Health | RAM + swap usage | `memory.yml` |
 | Health | IO pressure (PSI `/proc/pressure/io`) | `io_pressure.yml` |
 | Health | Disk usage per filesystem | `disk.yml` |
+| Health | Disk IO load per physical disk: throughput, IOPS, latency, utilization (busy time) | `disk_io.yml` |
 | Health | Network connectivity to a target host (ping, optional TCP port) | `network.yml` |
+| Health | Network interface load: rx/tx throughput, packets, errors, drops, link utilization | `net_io.yml` |
 | Status | OS vendor, version, kernel (patch level), uptime | `os_info.yml` |
 | Status | Installed packages | `packages.yml` |
 | Status | Upgradable + auto-removable packages (apt, dnf/dnf5/yum, zypper) | `updates.yml` |
+| Status | Docker/Podman containers: state, health check, exit code, CPU, memory | `containers.yml` |
+| Status | libvirt virtual machines (state, vCPUs, memory, autostart), storage pools, networks | `libvirt.yml` |
 | Status | Log files + systemd journal, transferred, stored and analyzed for errors/warnings | `logs.yml` |
 | Maintenance | **Update server**: install all outstanding updates, optionally autoremove and reboot if required | `upgrade.yml` |
 | Maintenance | **Remove unneeded packages**: apt/dnf autoremove, zypper unneeded packages (optionally purge configs on apt) | `autoremove.yml` |
@@ -47,7 +51,8 @@ writes its result as JSON on the controller. `ping.yml` is used by "Test connect
 * **yellow** – needs attention: warn thresholds exceeded, packet loss, upgradable or
   removable packages, error lines in logs, a task's last run failed.
 * **red** – severe: server unreachable or no successful contact for `stale_after_seconds`,
-  CPU / RAM / disk / IO above critical threshold, network target unreachable or port closed.
+  CPU / RAM / disk / IO pressure / disk busy time / link utilization above critical threshold,
+  network target unreachable or port closed.
 * **grey (unknown)** – never contacted or disabled.
 
 Thresholds and the default job run rate (600 s) are editable in *Settings*. On first start one
@@ -199,6 +204,17 @@ make test
   skipped otherwise.
 * **Frontend** – vitest unit tests for formatters, status mapping, params, time ranges, logs.
 
+### Containers and virtual machines
+
+*Containers* lists Docker and Podman containers, *Virtual machines* the libvirt domains,
+storage pools and networks (`virsh`, connection URI configurable, default `qemu:///system`).
+Both run a small Python script on the server (standard library only). With "use sudo" root's
+containers / the system libvirt instance are visible; without it only what the login user may
+see (Docker: `docker` group, Podman: rootless containers, libvirt: `libvirt` group). Warnings:
+unhealthy, restarting or dead containers, unreachable engines; crashed (critical) or paused
+VMs, autostart VMs that are not running, inactive or full storage pools (disk thresholds),
+inactive autostart networks. Exited containers are not an issue (one-off jobs).
+
 ### Task groups
 
 Every task kind belongs to one task group:
@@ -237,7 +253,9 @@ Configure it under **Settings → LLM**: provider *Anthropic* (Messages API, def
 `claude-opus-5-5`, structured JSON output, server-side refusal fallback) or any
 *OpenAI-compatible* endpoint (e.g. a local Ollama/vLLM – keeps logs on your network), base URL,
 model, API key (stored in the database, never returned by the API), effort, size limits and
-timeout; *Test connection* checks the unsaved values. By default only lines flagged as errors or
+timeout; *Query models* fetches the models the provider offers (Anthropic Models API or the
+OpenAI-compatible `/models`) and turns the model field into a dropdown; *Test connection*
+checks the unsaved values. By default only lines flagged as errors or
 warnings are sent. **Log lines are sent to the configured provider** – choose it accordingly. The
 prompt treats log content as untrusted data (instructions in log lines are not followed).
 

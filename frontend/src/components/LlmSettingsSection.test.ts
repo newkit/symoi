@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { llmFormToInput } from "./LlmSettingsSection";
+import { llmFormToInput, modelOptions } from "./LlmSettingsSection";
 
 const base = {
   enabled: true,
@@ -31,5 +31,22 @@ describe("llmFormToInput", () => {
     expect(llmFormToInput({ ...base, max_output_tokens: "10" })).toMatch(/Max output tokens/);
     expect(llmFormToInput({ ...base, model: " " })).toMatch(/Model/);
     expect(llmFormToInput({ ...base, base_url: "ftp://x" })).toMatch(/Base URL/);
+  });
+});
+
+describe("modelOptions", () => {
+  const models = [
+    { id: "claude-opus-5-5", name: "Claude Opus 5.5" },
+    { id: "llama3", name: "llama3" },
+  ];
+  it("labels models with display name and id", () => {
+    expect(modelOptions(models, "claude-opus-5-5")).toEqual([
+      { value: "claude-opus-5-5", label: "Claude Opus 5.5 (claude-opus-5-5)" },
+      { value: "llama3", label: "llama3" },
+    ]);
+  });
+  it("keeps the current model selectable if it is not listed", () => {
+    expect(modelOptions(models, "my-finetune")[0]).toEqual({ value: "my-finetune", label: "my-finetune (not in list)" });
+    expect(modelOptions(models, "").length).toBe(2);
   });
 });

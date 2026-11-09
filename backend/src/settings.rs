@@ -17,6 +17,12 @@ pub struct Settings {
     pub disk_crit: f64,
     pub io_pressure_warn: f64,
     pub io_pressure_crit: f64,
+    /// disk busy time (utilization) in percent
+    pub disk_io_warn: f64,
+    pub disk_io_crit: f64,
+    /// network link utilization in percent (interfaces reporting a speed)
+    pub net_util_warn: f64,
+    pub net_util_crit: f64,
     /// Durations offered when muting an alarm; 0 = indefinitely.
     pub mute_durations_seconds: Vec<i64>,
 }
@@ -38,6 +44,10 @@ impl Default for Settings {
             disk_crit: 90.0,
             io_pressure_warn: 10.0,
             io_pressure_crit: 25.0,
+            disk_io_warn: 80.0,
+            disk_io_crit: 95.0,
+            net_util_warn: 80.0,
+            net_util_crit: 95.0,
             mute_durations_seconds: vec![300, 86_400, 604_800, 0],
         }
     }
@@ -59,6 +69,8 @@ impl Settings {
             ("memory", self.memory_warn, self.memory_crit),
             ("disk", self.disk_warn, self.disk_crit),
             ("io_pressure", self.io_pressure_warn, self.io_pressure_crit),
+            ("disk_io", self.disk_io_warn, self.disk_io_crit),
+            ("net_util", self.net_util_warn, self.net_util_crit),
         ];
         for (name, warn, crit) in pairs {
             if warn < 0.0 || crit < 0.0 || warn > crit {

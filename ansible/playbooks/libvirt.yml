@@ -1,0 +1,26 @@
+---
+# Status: libvirt virtual machines, storage pools and networks via virsh
+# (files/libvirt.py, Python standard library only). qemu:///system needs
+# sudo/become or the libvirt group.
+# Parameters: libvirt_uri (string, default qemu:///system)
+# Output: {available, uri, version, error, domains: [...], pools: [...], networks: [...]}
+- name: Collect libvirt virtual machines
+  hosts: all
+  gather_facts: false
+  tasks:
+    - name: Run the libvirt collector
+      ansible.builtin.script:
+        cmd: "files/libvirt.py {{ libvirt_uri | default('qemu:///system') | quote }}"
+        executable: python3
+      register: out
+      changed_when: false
+      timeout: 180
+      become: "{{ use_become | default(false) | bool }}"
+
+    - name: Write result
+      ansible.builtin.copy:
+        content: "{{ out.stdout | from_json | to_json }}"
+        dest: "{{ output_file }}"
+        mode: "0600"
+      delegate_to: localhost
+      become: false

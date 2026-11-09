@@ -83,6 +83,7 @@ pub fn api_router() -> Router<AppState> {
         .route("/settings", get(settings::get).put(settings::put))
         .route("/settings/llm", get(settings::get_llm).put(settings::put_llm))
         .route("/settings/llm/test", post(settings::test_llm))
+        .route("/settings/llm/models", post(settings::list_llm_models))
         .fallback(api_not_found)
 }
 

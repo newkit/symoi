@@ -71,7 +71,7 @@ async fn api_end_to_end() {
     assert_eq!(s, StatusCode::NOT_FOUND);
     assert!(v["error"].is_string());
     let (_, kinds) = call(&app, "GET", "/api/task-kinds", None).await;
-    assert_eq!(kinds.as_array().unwrap().len(), 13);
+    assert_eq!(kinds.as_array().unwrap().len(), 17);
     let ar = kinds.as_array().unwrap().iter().find(|k| k["kind"] == "autoremove").unwrap();
     assert_eq!((ar["group"].as_str(), ar["changes_server"].as_bool(), ar["playbook"].as_str()), (Some("maintenance"), Some(true), Some("autoremove.yml")));
     let la = kinds.as_array().unwrap().iter().find(|k| k["kind"] == "log_analysis").unwrap();
@@ -99,7 +99,10 @@ async fn api_end_to_end() {
     // ---- seeded tasks ----
     let (_, tasks) = call(&app, "GET", "/api/tasks", None).await;
     let tasks = tasks.as_array().unwrap().clone();
-    assert_eq!(tasks.len(), 13);
+    assert_eq!(tasks.len(), 17);
+    for k in ["disk_io", "net_io", "containers", "libvirt"] {
+        assert_eq!(tasks.iter().find(|t| t["kind"] == k).unwrap()["periodic"], true, "{k} is a periodic monitoring task");
+    }
     for k in ["reboot", "log_analysis", "autoremove"] {
         assert_eq!(tasks.iter().find(|t| t["kind"] == k).unwrap()["periodic"], false, "{k} is seeded as manual task");
     }
@@ -489,7 +492,12 @@ async fn api_end_to_end() {
     let captured: Arc<std::sync::Mutex<Vec<Value>>> = Arc::default();
     let mock = {
         let captured = captured.clone();
-        axum::Router::new().route("/v1/messages", axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+        axum::Router::new()
+        .route("/v1/models", axum::routing::get(|| async {
+            axum::Json(json!({"data": [{"id": "claude-opus-5-5", "display_name": "Claude Opus 5.5"},
+                                       {"id": "claude-sonnet-5-5", "display_name": "Claude Sonnet 5.5"}], "has_more": false}))
+        }))
+        .route("/v1/messages", axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
             let captured = captured.clone();
             async move {
                 captured.lock().unwrap().push(body);
@@ -520,6 +528,15 @@ async fn api_end_to_end() {
     assert_eq!(v["has_api_key"], true, "omitted key is kept");
     let (_, t) = call(&app, "POST", "/api/settings/llm/test", None).await;
     assert_eq!(t["success"], true, "{t}");
+    let (s, m) = call(&app, "POST", "/api/settings/llm/models", None).await;
+    assert_eq!(s, StatusCode::OK, "{m}");
+    assert_eq!(m["models"][1], json!({"id": "claude-sonnet-5-5", "name": "Claude Sonnet 5.5"}));
+    // unsaved form values: an unreachable base URL gives a clear error
+    let mut bad = llm_input.clone();
+    bad["base_url"] = json!("http://127.0.0.1:9");
+    let (s, m) = call(&app, "POST", "/api/settings/llm/models", Some(bad)).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(m["error"].as_str().unwrap().contains("LLM request failed"), "{m}");
 
     // log analysis through the executor: stored logs -> LLM -> result + status
     for (path, ago, lines) in [

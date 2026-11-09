@@ -1,0 +1,75 @@
+---
+# Health: network interface load, from two samples of /proc/net/dev.
+# Parameters: sample_seconds (int) - time between the two samples
+# Output: {interval_seconds, interfaces: [{name, operstate, speed_mbps, rx_bytes_per_sec,
+#          tx_bytes_per_sec, rx_packets_per_sec, tx_packets_per_sec, rx_errors, tx_errors,
+#          rx_dropped, tx_dropped, utilization_percent}]}  (errors/drops: during the sample)
+- name: Collect network interface load
+  hosts: all
+  gather_facts: false
+  vars:
+    sample: "{{ sample_seconds | default(5) | int }}"
+  tasks:
+    - name: Sample /proc/net/dev twice
+      ansible.builtin.shell: |
+        for i in /sys/class/net/*; do
+          echo "IF ${i##*/} $(cat $i/speed 2>/dev/null || echo -1) $(cat $i/operstate 2>/dev/null || echo unknown)"
+        done
+        date +%s%N
+        tr ':' ' ' < /proc/net/dev
+        echo ---
+        sleep {{ sample }}
+        date +%s%N
+        tr ':' ' ' < /proc/net/dev
+      register: nd
+      changed_when: false
+      timeout: "{{ sample | int + 60 }}"
+
+    - name: Build result
+      ansible.builtin.set_fact:
+        symo_result: >-
+          {%- set ns = namespace(part=0, t0=0, t1=0, expect_ts=true) -%}
+          {%- set info = {} -%}
+          {%- set a = {} -%}
+          {%- set b = {} -%}
+          {%- for line in nd.stdout_lines -%}
+          {%-   set f = line.split() -%}
+          {%-   if f | length == 0 -%}
+          {%-   elif f[0] == 'IF' and f | length >= 4 -%}{%- set _ = info.update({f[1]: {'speed': f[2], 'state': f[3]}}) -%}
+          {%-   elif f[0] == '---' -%}{%- set ns.part = 1 -%}{%- set ns.expect_ts = true -%}
+          {%-   elif ns.expect_ts -%}
+          {%-     if ns.part == 0 -%}{%- set ns.t0 = f[0] | int -%}{%- else -%}{%- set ns.t1 = f[0] | int -%}{%- endif -%}
+          {%-     set ns.expect_ts = false -%}
+          {%-   elif f | length >= 17 and f[1] is match('^[0-9]+$') -%}
+          {%-     set _ = (a if ns.part == 0 else b).update({f[0]: f}) -%}
+          {%-   endif -%}
+          {%- endfor -%}
+          {%- set secs = ((ns.t1 - ns.t0) / 1e9) if ns.t1 > ns.t0 else (sample | float) -%}
+          {%- set ifaces = [] -%}
+          {%- for name in b | sort if name in a and name != 'lo' and not name.startswith('veth') -%}
+          {%-   set x = a[name] -%}{%- set y = b[name] -%}
+          {%-   set rx = ((y[1] | int) - (x[1] | int)) / secs -%}
+          {%-   set tx = ((y[9] | int) - (x[9] | int)) / secs -%}
+          {%-   set speed = (info[name].speed | default('-1')) | int if name in info else -1 -%}
+          {%-   set _ = ifaces.append({'name': name,
+                  'operstate': info[name].state if name in info else 'unknown',
+                  'speed_mbps': speed if speed > 0 else none,
+                  'rx_bytes_per_sec': rx | round(1),
+                  'tx_bytes_per_sec': tx | round(1),
+                  'rx_packets_per_sec': (((y[2] | int) - (x[2] | int)) / secs) | round(2),
+                  'tx_packets_per_sec': (((y[10] | int) - (x[10] | int)) / secs) | round(2),
+                  'rx_errors': (y[3] | int) - (x[3] | int),
+                  'tx_errors': (y[11] | int) - (x[11] | int),
+                  'rx_dropped': (y[4] | int) - (x[4] | int),
+                  'tx_dropped': (y[12] | int) - (x[12] | int),
+                  'utilization_percent': ([rx, tx] | max * 8 / (speed * 10000)) | round(2) if speed > 0 else none}) -%}
+          {%- endfor -%}
+          {{ {'interval_seconds': secs | round(3), 'interfaces': ifaces} }}
+
+    - name: Write result
+      ansible.builtin.copy:
+        content: "{{ symo_result | to_json }}"
+        dest: "{{ output_file }}"
+        mode: "0600"
+      delegate_to: localhost
+      become: false

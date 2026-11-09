@@ -1,0 +1,26 @@
+---
+# Status: Docker and Podman containers – state, health check, exit code,
+# CPU and memory use (files/containers.py, Python standard library only).
+# With sudo/become root's containers are listed, otherwise those visible to
+# the login user (Docker: docker group; Podman: rootless containers).
+# Output: {engines: [{engine, available, version, error, containers: [...]}]}
+- name: Collect containers
+  hosts: all
+  gather_facts: false
+  tasks:
+    - name: Run the container collector
+      ansible.builtin.script:
+        cmd: files/containers.py
+        executable: python3
+      register: out
+      changed_when: false
+      timeout: 180
+      become: "{{ use_become | default(false) | bool }}"
+
+    - name: Write result
+      ansible.builtin.copy:
+        content: "{{ out.stdout | from_json | to_json }}"
+        dest: "{{ output_file }}"
+        mode: "0600"
+      delegate_to: localhost
+      become: false

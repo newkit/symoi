@@ -22,11 +22,27 @@ const BACKGROUND: Record<"green" | "yellow" | "red" | "logo", string> = {
 const ECG_PATH =
   "M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2";
 
+/** Logo colors for a health state: square background and curve (dark on yellow for contrast). */
+export function healthColors(health: OverallHealth): { background: string; foreground: string } {
+  return { background: BACKGROUND[health ?? "logo"], foreground: health === "yellow" ? "#3f2a00" : "#ffffff" };
+}
+
+export function healthLabel(health: OverallHealth): string {
+  switch (health) {
+    case "green":
+      return "All servers healthy";
+    case "yellow":
+      return "Some servers need attention";
+    case "red":
+      return "Some servers have critical issues";
+    default:
+      return "SymoAI";
+  }
+}
+
 /** The SymoAI logo – rounded square with the ECG curve – in the color of the overall health. */
 export function faviconSvg(health: OverallHealth): string {
-  const bg = BACKGROUND[health ?? "logo"];
-  // white curve, dark on yellow for contrast
-  const fg = health === "yellow" ? "#3f2a00" : "#ffffff";
+  const { background: bg, foreground: fg } = healthColors(health);
   // geometry of the sidebar logo: 28px square, 8px radius, 16px icon centered
   return (
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 28 28">` +

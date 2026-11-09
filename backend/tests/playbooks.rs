@@ -443,3 +443,109 @@ async fn autoremove_playbook_on_test_target() {
     let d2: AutoremoveData = serde_json::from_value(o.result.unwrap()).unwrap();
     assert!(d2.removed.is_empty(), "{:?}", d2.removed);
 }
+
+#[tokio::test]
+async fn disk_io_playbook() {
+    if !ansible_available() {
+        return;
+    }
+    let d: DiskIoData = run_typed(TaskKind::DiskIo, json!({"sample_seconds": 1})).await;
+    assert!((0.9..5.0).contains(&d.interval_seconds), "sample interval {}", d.interval_seconds);
+    assert!(!d.devices.is_empty(), "at least one physical disk");
+    for dev in &d.devices {
+        assert!(!dev.name.starts_with("loop") && !dev.name.starts_with("zram") && !dev.name.starts_with("dm-") && !dev.name.starts_with("sr"), "{}", dev.name);
+        assert!(!dev.name.chars().last().unwrap().is_ascii_digit() || dev.name.starts_with("nvme") || dev.name.starts_with("mmcblk"),
+            "partition reported: {}", dev.name);
+        assert!((0.0..=100.0).contains(&dev.utilization_percent));
+        assert!(dev.read_bytes_per_sec >= 0.0 && dev.write_bytes_per_sec >= 0.0 && dev.read_iops >= 0.0 && dev.write_iops >= 0.0);
+    }
+}
+
+#[tokio::test]
+async fn net_io_playbook() {
+    if !ansible_available() {
+        return;
+    }
+    let d: NetIoData = run_typed(TaskKind::NetIo, json!({"sample_seconds": 1})).await;
+    assert!((0.9..5.0).contains(&d.interval_seconds), "sample interval {}", d.interval_seconds);
+    assert!(!d.interfaces.is_empty(), "at least one interface besides lo");
+    for i in &d.interfaces {
+        assert!(i.name != "lo" && !i.name.starts_with("veth"), "{}", i.name);
+        assert!(i.rx_bytes_per_sec >= 0.0 && i.tx_bytes_per_sec >= 0.0);
+        if let Some(u) = i.utilization_percent {
+            assert!(i.speed_mbps.is_some() && u >= 0.0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn containers_playbook() {
+    if !ansible_available() {
+        return;
+    }
+    let d: ContainersData = run_typed(TaskKind::Containers, json!({})).await;
+    let names: Vec<&str> = d.engines.iter().map(|e| e.engine.as_str()).collect();
+    assert_eq!(names, vec!["docker", "podman"]);
+    for e in &d.engines {
+        let installed = Command::new("sh").arg("-c").arg(format!("command -v {}", e.engine)).output().unwrap().status.success();
+        assert_eq!(e.available, installed, "{}", e.engine);
+        for c in &e.containers {
+            assert!(!c.name.is_empty() && !c.state.is_empty(), "{c:?}");
+            if c.state != "running" {
+                assert!(c.cpu_percent.is_none());
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn libvirt_playbook_without_virsh() {
+    if !ansible_available() {
+        return;
+    }
+    let d: LibvirtData = run_typed(TaskKind::Libvirt, json!({})).await;
+    let installed = Command::new("sh").arg("-c").arg("command -v virsh").output().unwrap().status.success();
+    assert_eq!(d.available, installed);
+    assert_eq!(d.uri, "qemu:///system");
+    if !installed {
+        assert!(d.domains.is_empty() && d.error.is_none());
+    }
+}
+
+/// libvirt's mock driver (test:///default) on the disposable SSH server
+/// (SYMO_TEST_TARGET); needs `virsh` there (apt-get install libvirt-clients).
+#[tokio::test]
+async fn libvirt_playbook_test_driver_on_test_target() {
+    let Ok(spec) = std::env::var("SYMO_TEST_TARGET") else {
+        eprintln!("SYMO_TEST_TARGET not set – skipping");
+        return;
+    };
+    if !ansible_available() {
+        return;
+    }
+    let parts: Vec<&str> = spec.splitn(4, ':').collect();
+    let target = Target {
+        host: parts[0].into(),
+        port: parts[1].parse().unwrap(),
+        user: parts[2].into(),
+        password: Some(parts[3].into()),
+        private_key: None,
+        use_become: false,
+        become_password: None,
+        connection: None,
+    };
+    let params = TaskKind::Libvirt.sanitize_params(&json!({"libvirt_uri": "test:///default"})).unwrap();
+    let o = runner().run("libvirt.yml", &target, &params).await.unwrap();
+    assert!(o.success, "{:?}\n{}", o.error, o.output);
+    let d: LibvirtData = serde_json::from_value(TaskKind::Libvirt.normalize_output(o.result.unwrap()).unwrap()).unwrap();
+    if !d.available {
+        eprintln!("virsh not installed on the test target – skipping");
+        return;
+    }
+    assert!(d.error.is_none(), "{:?}", d.error);
+    let vm = d.domains.iter().find(|x| x.name == "test").expect("mock VM 'test'");
+    assert_eq!(vm.state, "running");
+    assert!(vm.vcpus.unwrap_or(0) >= 1 && vm.max_memory_kb.unwrap_or(0) > 0);
+    assert!(d.pools.iter().any(|p| p.state == "running" && p.capacity_bytes.unwrap_or(0) > 0));
+    assert!(d.networks.iter().any(|n| n.name == "default" && n.active));
+}

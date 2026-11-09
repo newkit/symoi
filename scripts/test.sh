@@ -15,6 +15,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$ROOT/scripts/lib/config.sh"
+source "$ROOT/scripts/lib/node.sh"
 [[ -x "$ROOT/.venv/bin/ansible-playbook" ]] && export PATH="$ROOT/.venv/bin:$PATH"
 
 WHAT=all EXTRA=()
@@ -31,8 +32,9 @@ done
 step() { printf '\n==> %s\n' "$*"; }
 
 t_config() {
-    step "Config loader tests"
+    step "Config loader and script tests"
     python3 "$ROOT/scripts/lib/test_config.py"
+    python3 "$ROOT/scripts/lib/test_node.py"
 }
 t_playbooks() {
     step "Ansible syntax check"
@@ -45,7 +47,7 @@ t_playbooks() {
 t_frontend() {
     step "Frontend tests"
     cd "$ROOT/frontend"
-    [[ -d node_modules ]] || npm ci --no-audit --no-fund
+    ensure_node_modules "$ROOT/frontend"
     npm test
 }
 t_backend() {

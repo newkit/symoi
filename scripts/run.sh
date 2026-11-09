@@ -34,6 +34,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # config.yaml -> SYMO_* / DATABASE_URL / … (also used by the compose files and the backend)
 source "$ROOT/scripts/lib/config.sh"
+source "$ROOT/scripts/lib/node.sh"
 RUN_DIR="$SYMO_RUN_DIR"
 PROJECT="$SYMO_PROJECT"
 COMPOSE_DB=(-p "$PROJECT" -f "$ROOT/docker-compose.yml")
@@ -276,18 +277,15 @@ build_app() {
         step "Building backend (debug)"
         (cd "$ROOT/backend" && cargo build --locked)
         BACKEND_BIN="$ROOT/backend/target/debug/symoi"
-        if [[ ! -d "$ROOT/frontend/node_modules" ]]; then
-            step "Installing frontend dependencies"
-            (cd "$ROOT/frontend" && npm ci --no-audit --no-fund)
-        fi
+        ensure_node_modules "$ROOT/frontend" || die "installing the frontend dependencies failed"
     else
         step "Building backend (release, incremental)"
         (cd "$ROOT/backend" && cargo build --release --locked)
         BACKEND_BIN="$ROOT/backend/target/release/symoi"
         cd "$ROOT/frontend"
-        if [[ ! -f dist/index.html ]] || [[ -n "$(find src index.html package.json vite.config.ts -newer dist/index.html -print -quit)" ]]; then
+        ensure_node_modules "$ROOT/frontend" || die "installing the frontend dependencies failed"
+        if [[ ! -f dist/index.html ]] || [[ -n "$(find src index.html package.json package-lock.json vite.config.ts -newer dist/index.html -print -quit)" ]]; then
             step "Building frontend"
-            [[ -d node_modules ]] || npm ci --no-audit --no-fund
             npm run build
         fi
         cd "$ROOT"

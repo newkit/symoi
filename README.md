@@ -398,6 +398,11 @@ same stubs (put on `PATH` through the test-only `symo_env` variable).
 
 ## Troubleshooting
 
+* **`Failed to resolve import "…"` in the browser after a `git pull`** – new frontend packages
+  were added. `scripts/run.sh`, `make test` and `make build` reinstall `frontend/node_modules`
+  automatically whenever `package-lock.json` changed (`scripts/lib/node.sh`); when starting
+  Vite by hand, run `npm ci` in `frontend/` first.
+
 * **Upgrading from SymoAI (≤ 0.0.18)** – the app was renamed to Symoi. `scripts/run.sh` keeps
   using the existing database volume (`<project>_symoai-pg`). The defaults for the compose
   project and database name are now `symoi`; a `config.yaml` created from the old example

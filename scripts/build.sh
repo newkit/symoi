@@ -14,6 +14,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$ROOT/scripts/lib/config.sh"   # config.yaml (testing.database_url, …)
+source "$ROOT/scripts/lib/node.sh"
 PROFILE=release
 RUN_TESTS=0
 
@@ -44,7 +45,8 @@ done
 
 step "Frontend: installing dependencies"
 cd "$ROOT/frontend"
-npm ci --no-audit --no-fund
+npm ci --no-audit --no-fund   # always a clean install here
+lock_hash "$ROOT/frontend" >node_modules/.symoi-lock-hash   # run.sh / test.sh: up to date
 
 if [[ $RUN_TESTS -eq 1 ]]; then
     step "Frontend: running tests"

@@ -37,7 +37,7 @@ function NavItems({ onNavigate }: { onNavigate?: () => void }) {
   );
 }
 
-/** SymoAI logo in the color of the overall health (same colors as the favicon). */
+/** Symoi logo in the color of the overall health (same colors as the favicon). */
 function Brand({ health }: { health: OverallHealth }) {
   const c = healthColors(health);
   return (
@@ -50,7 +50,7 @@ function Brand({ health }: { health: OverallHealth }) {
       >
         <Activity className="size-4" strokeWidth={2.5} />
       </span>
-      <span className="text-lg font-semibold tracking-tight">SymoAI</span>
+      <span className="text-lg font-semibold tracking-tight">Symoi</span>
     </div>
   );
 }
@@ -87,8 +87,7 @@ export function Layout() {
       <aside className="sticky top-0 hidden h-screen w-56 shrink-0 flex-col gap-6 border-r border-zinc-200 bg-zinc-100/60 p-4 md:flex dark:border-zinc-800 dark:bg-zinc-900/60">
         <Brand health={health} />
         <NavItems />
-        <div className="mt-auto space-y-0.5 px-3 text-xs text-zinc-400">
-          <div>Linux server monitoring</div>
+        <div className="mt-auto px-3 text-xs text-zinc-400">
           <VersionInfo />
         </div>
       </aside>

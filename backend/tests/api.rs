@@ -1,7 +1,7 @@
 //! API integration test against a real PostgreSQL database.
 //!
 //! Set `TEST_DATABASE_URL` (a throw-away database – its schema is wiped!), e.g.
-//!   TEST_DATABASE_URL=postgres://symo:symo@localhost:55433/symoai_test cargo test --test api
+//!   TEST_DATABASE_URL=postgres://symo:symo@localhost:55433/symoi_test cargo test --test api
 //! The test is skipped when the variable is not set.
 
 use axum::{
@@ -12,7 +12,7 @@ use axum::{
 use serde_json::{json, Value};
 use sqlx::PgPool;
 use std::{path::PathBuf, sync::Arc, time::Duration};
-use symoai::{ansible::Runner, api, config::Config, db, executor::Executor, AppState};
+use symoi::{ansible::Runner, api, config::Config, db, executor::Executor, AppState};
 use tower::ServiceExt;
 
 async fn setup() -> Option<(Router, PgPool, Executor)> {

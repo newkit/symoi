@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build SymoAI: frontend (Vite) and backend (Rust).
+# Build Symoi: frontend (Vite) and backend (Rust).
 #
 # Usage: scripts/build.sh [--debug] [--test] [--help]
 #   --debug   build the backend in debug mode (default: release)
@@ -9,7 +9,7 @@
 #
 # Results:
 #   frontend/dist/                         built UI (served by the backend)
-#   backend/target/{release,debug}/symoai  backend binary
+#   backend/target/{release,debug}/symoi  backend binary
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -78,6 +78,6 @@ fi
 
 step "Done"
 echo "UI:      $ROOT/frontend/dist"
-echo "Backend: $ROOT/backend/target/$PROFILE/symoai"
+echo "Backend: $ROOT/backend/target/$PROFILE/symoi"
 echo
-echo "Run:     cd $ROOT/backend && DATABASE_URL=postgres://symo:symo@127.0.0.1:55433/symoai ./target/$PROFILE/symoai"
+echo "Run:     cd $ROOT/backend && DATABASE_URL=postgres://symo:symo@127.0.0.1:55433/symoi ./target/$PROFILE/symoi"

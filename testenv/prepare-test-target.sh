@@ -1,8 +1,8 @@
 #!/bin/sh
 # Prepares the disposable test target (testenv/Containerfile) for the
 # playbook tests of the web server, cleanup, Proxmox and firewall tasks:
-#   podman cp testenv symoai-target:/tmp/testenv
-#   podman exec symoai-target sh /tmp/testenv/prepare-test-target.sh
+#   podman cp testenv symoi-target:/tmp/testenv
+#   podman exec symoi-target sh /tmp/testenv/prepare-test-target.sh
 # Real nginx (TLS certificate expiring in 10 days) and Apache (port 8081),
 # stub commands for Proxmox VE / pfSense / OPNsense, old temp files and a fake
 # package in the apt cache. Never run this on a real server.

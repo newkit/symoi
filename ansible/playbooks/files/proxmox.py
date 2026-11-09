@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SymoAI: Proxmox VE status via pvesh (run on a PVE node, needs root).
+"""Symoi: Proxmox VE status via pvesh (run on a PVE node, needs root).
 
 Prints {"available", "error", "version", "node", "cluster_name", "quorate",
         "nodes": [...], "guests": [...], "storages": [...], "backups": [...]}.

@@ -1,4 +1,4 @@
-# Disposable SSH target for manual / end-to-end testing of SymoAI.
+# Disposable SSH target for manual / end-to-end testing of Symoi.
 # Login: user "symo", password "symo" (sudo allowed with password).
 # BASE: use an old point release (e.g. docker.io/library/debian:12.0-slim) to get a
 # target with outstanding updates for testing the "Update server" task

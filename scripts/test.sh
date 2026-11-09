@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the SymoAI test suites with the settings from config.yaml.
+# Run the Symoi test suites with the settings from config.yaml.
 #
 # Usage: scripts/test.sh [backend|frontend|playbooks|config|all] [-- extra cargo test args]
 #   backend    cargo test: unit, playbook (localhost), process and API tests.

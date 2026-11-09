@@ -1,5 +1,5 @@
 # shellcheck shell=bash
-# Load the SymoAI configuration (config.yaml) into environment variables.
+# Load the Symoi configuration (config.yaml) into environment variables.
 # Source it from a script after ROOT is set:   source "$ROOT/scripts/lib/config.sh"
 #
 # - creates config.yaml from config.example.yaml on first use

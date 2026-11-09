@@ -1,8 +1,8 @@
-# SymoAI backend image. Build context: repository root
-#   podman build -f backend/Containerfile -t symoai-backend .
+# Symoi backend image. Build context: repository root
+#   podman build -f backend/Containerfile -t symoi-backend .
 FROM docker.io/library/rust:1-bookworm AS build
 # lets scripts/cleanup.sh find the intermediate build-stage image
-LABEL org.symoai.build-stage=true
+LABEL org.symoi.build-stage=true
 WORKDIR /src
 COPY backend/ .
 RUN cargo build --release --locked
@@ -18,7 +18,7 @@ COPY requirements.txt /app/requirements.txt
 RUN python3 -m venv /opt/ansible \
     && /opt/ansible/bin/pip install --no-cache-dir -r /app/requirements.txt
 COPY ansible/ /app/ansible/
-COPY --from=build /src/target/release/symoai /app/symoai
+COPY --from=build /src/target/release/symoi /app/symoi
 ENV PATH=/opt/ansible/bin:$PATH \
     PLAYBOOK_DIR=/app/ansible/playbooks \
     STATIC_DIR=/app/no-ui \
@@ -26,4 +26,4 @@ ENV PATH=/opt/ansible/bin:$PATH \
 USER symo
 WORKDIR /app
 EXPOSE 8080
-CMD ["/app/symoai"]
+CMD ["/app/symoi"]

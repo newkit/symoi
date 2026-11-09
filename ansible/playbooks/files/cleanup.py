@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SymoAI: clear package caches, old journal entries and old temp files.
+"""Symoi: clear package caches, old journal entries and old temp files.
 
 Usage: cleanup.py PACKAGE_CACHE(0|1) JOURNAL_DAYS TMP_DAYS DRY_RUN(0|1)
   JOURNAL_DAYS / TMP_DAYS = 0 skips that step.

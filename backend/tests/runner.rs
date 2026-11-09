@@ -4,7 +4,7 @@
 
 use serde_json::json;
 use std::{os::unix::fs::PermissionsExt, path::PathBuf, time::Duration};
-use symoai::ansible::{Runner, Target};
+use symoi::ansible::{Runner, Target};
 
 /// kill_all_running() affects every run in this process, so the tests must not overlap.
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -74,7 +74,7 @@ async fn kill_all_running_stops_active_runs() {
     let child: i32 = std::fs::read_to_string(&pidfile).unwrap().trim().parse().unwrap();
 
     // what the backend does on SIGTERM / Ctrl-C
-    assert!(symoai::ansible::kill_all_running().await >= 1);
+    assert!(symoi::ansible::kill_all_running().await >= 1);
     let outcome = tokio::time::timeout(Duration::from_secs(10), run).await.expect("run finished").unwrap();
     assert!(!outcome.success);
     for _ in 0..50 {

@@ -52,7 +52,7 @@
     - name: Reboot and wait for the server
       ansible.builtin.reboot:
         reboot_timeout: "{{ reboot_timeout_seconds | default(900) | int }}"
-        msg: "Reboot requested by SymoAI"
+        msg: "Reboot requested by Symoi"
       become: "{{ priv }}"
       register: reboot_result
       when: not (only_if_required | default(false) | bool) or (symo_reboot_needed | bool)

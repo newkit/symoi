@@ -1,4 +1,4 @@
-//! SymoAI – Linux server monitoring backend.
+//! Symoi – Linux server monitoring backend.
 //!
 //! Data is gathered by running one Ansible playbook per task kind
 //! (see `ansible/playbooks`), stored in PostgreSQL and exposed via a JSON API.

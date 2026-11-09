@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SymoAI: Apache httpd / nginx status, configuration test and TLS certificates.
+"""Symoi: Apache httpd / nginx status, configuration test and TLS certificates.
 
 Prints {"servers": [{"software", "installed", "version", "running", "enabled",
         "config_ok", "config_error", "listen", "vhosts", "certificates"}]}.

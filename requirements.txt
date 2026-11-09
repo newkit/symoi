@@ -1,4 +1,4 @@
-# SymoAI dependencies
+# Symoi dependencies
 #
 # Install everything (OS packages + this file into ./.venv):  scripts/install-deps.sh
 # Python only (installable):  pip install -r requirements.txt
@@ -14,7 +14,7 @@
 ansible-core>=2.16,<2.19
 
 # ---------------------------------------------------------------------------
-# System packages (host running SymoAI)
+# System packages (host running Symoi)
 # ---------------------------------------------------------------------------
 # rust / cargo        >= 1.80       (tested 1.94.1)    backend build
 # nodejs / npm        >= 20         (tested 22.22.0 / 10.9.4)  frontend build

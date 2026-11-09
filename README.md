@@ -1,4 +1,4 @@
-# SymoAI – Linux server monitoring
+# Symoi – Linux server monitoring
 
 Monitors a fleet of Linux servers (and FreeBSD-based firewalls like pfSense / OPNsense) over SSH using **Ansible** and shows the result
 in a web UI with a green / yellow / red status per server.
@@ -149,19 +149,19 @@ otherwise a built-in parser, so it works before `install-deps.sh` has run (it ne
 
 All services bind to `127.0.0.1` by default (`database.host`, `backend.bind_address`,
 `frontend.bind_address`, `containers.bind_address`). Set `0.0.0.0` to make them reachable
-from the network – SymoAI has no login, so only do that on a trusted network or behind an
+from the network – Symoi has no login, so only do that on a trusted network or behind an
 authenticating reverse proxy. When the Vite dev server is opened via a DNS name, list it in
 `frontend.allowed_hosts`.
 
 Database credentials are applied when the database is **created** (container volume or
 `.run/postgres`). To change them later, either change them in PostgreSQL as well
 (`ALTER USER … PASSWORD …`) or start with a new database (`make stop`, then remove the
-volume `<project>_symoai-pg` or `.run/postgres` – this deletes the collected data).
+volume `<project>_symoi-pg` or `.run/postgres` – this deletes the collected data).
 
 Building and cleaning up separately:
 
 ```bash
-make build                    # = scripts/build.sh: frontend/dist + backend/target/release/symoai
+make build                    # = scripts/build.sh: frontend/dist + backend/target/release/symoi
 make build-test               # build and run all tests;  make build-debug: debug build
 make db                       # only PostgreSQL on 127.0.0.1:55433
 make clean                    # = scripts/cleanup.sh: remove target/, dist/, node_modules/, caches, logs
@@ -169,7 +169,7 @@ make distclean                # also the container images and ./.venv (scripts/c
 ```
 
 `scripts/cleanup.sh --dry-run` shows what would be removed (with sizes); it asks before
-deleting (`--yes` skips that) and refuses while SymoAI is running. Data – the database
+deleting (`--yes` skips that) and refuses while Symoi is running. Data – the database
 volume and `.run/postgres` – is never removed.
 
 Backend environment variables (set by `scripts/run.sh` from `config.yaml`; only needed
@@ -318,8 +318,8 @@ port check (`check_port`) or a real host. For testing the server update, build t
 from an old point release so that updates are outstanding, and run the real upgrade test:
 
 ```bash
-podman build --build-arg BASE=docker.io/library/debian:12.0-slim -t localhost/symoai-testtarget:outdated testenv
-podman run -d --rm --name symoai-target -p 127.0.0.1:2222:22 localhost/symoai-testtarget:outdated
+podman build --build-arg BASE=docker.io/library/debian:12.0-slim -t localhost/symoi-testtarget:outdated testenv
+podman run -d --rm --name symoi-target -p 127.0.0.1:2222:22 localhost/symoi-testtarget:outdated
 SYMO_TEST_TARGET=127.0.0.1:2222:symo:symo make test-backend
 ```
 
@@ -329,8 +329,8 @@ commands from `testenv/stubs/`, old temp files and a fake package in the apt cac
 ever on the disposable container:
 
 ```bash
-podman cp testenv symoai-target:/tmp/testenv
-podman exec symoai-target sh /tmp/testenv/prepare-test-target.sh
+podman cp testenv symoi-target:/tmp/testenv
+podman exec symoi-target sh /tmp/testenv/prepare-test-target.sh
 SYMO_TEST_TARGET=127.0.0.1:2222:symo:symo SYMO_TEST_TARGET_PREPARED=1 make test-backend
 ```
 
@@ -339,11 +339,17 @@ same stubs (put on `PATH` through the test-only `symo_env` variable).
 
 ## Troubleshooting
 
+* **Upgrading from SymoAI (≤ 0.0.18)** – the app was renamed to Symoi. `scripts/run.sh` keeps
+  using the existing database volume (`<project>_symoai-pg`). The defaults for the compose
+  project and database name are now `symoi`; a `config.yaml` created from the old example
+  still sets `project: symoai` and `name: symoai` and keeps working unchanged – if you removed
+  those settings, add them back to keep using the old database.
+
 * **Many `ssh-agent` (or other) processes on a monitored host** – Ansible starts a
   non-interactive shell over SSH for every task, and bash reads `~/.bashrc` for those too.
   A line like `eval $(ssh-agent -s)` there starts a new agent on every connection. Only
   start it in interactive shells and reuse a running agent, e.g.
-  `if [[ $- == *i* ]]; then …; fi`. SymoAI uses Ansible pipelining to keep the number of
+  `if [[ $- == *i* ]]; then …; fi`. Symoi uses Ansible pipelining to keep the number of
   connections per task low.
 * **Stuck runs** – each playbook run is limited by `RUN_TIMEOUT_SECS`; package manager
   commands additionally have a timeout on the server. On timeout or backend shutdown

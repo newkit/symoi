@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install the dependencies of SymoAI on the host that runs it.
+# Install the dependencies of Symoi on the host that runs it.
 #
 # Usage: scripts/install-deps.sh [--yes] [--dry-run] [--no-os] [--no-python] [--with-postgres] [--help]
 #   --yes        do not ask for confirmation (passes -y to the package manager)

@@ -27,7 +27,7 @@ describe("favicon", () => {
     expect(healthColors("yellow").foreground).toBe("#3f2a00");
     expect(faviconSvg("red")).toContain(`fill="${healthColors("red").background}"`);
     expect(healthLabel("red")).toMatch(/critical/);
-    expect(healthLabel(null)).toBe("SymoAI");
+    expect(healthLabel(null)).toBe("Symoi");
   });
 
   it("encodes a data URL", () => {

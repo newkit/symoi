@@ -112,7 +112,7 @@ function AddKeyModal({ open, onClose, onCreated }: { open: boolean; onClose: () 
           <label className="label" htmlFor="k-name">
             Name
           </label>
-          <input id="k-name" className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder="symoai-monitoring" autoFocus />
+          <input id="k-name" className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder="symoi-monitoring" autoFocus />
         </div>
         {mode === "generate" ? (
           <div className="grid gap-4 sm:grid-cols-2">
@@ -129,7 +129,7 @@ function AddKeyModal({ open, onClose, onCreated }: { open: boolean; onClose: () 
               <label className="label" htmlFor="k-comment">
                 Comment <span className="font-normal text-zinc-500">(optional)</span>
               </label>
-              <input id="k-comment" className="input" value={comment} onChange={(e) => setComment(e.target.value)} placeholder="symoai@monitoring" />
+              <input id="k-comment" className="input" value={comment} onChange={(e) => setComment(e.target.value)} placeholder="symoi@monitoring" />
             </div>
             <p className="help sm:col-span-2">After generating, copy the public key into ~/.ssh/authorized_keys on each server.</p>
           </div>
@@ -149,7 +149,7 @@ function AddKeyModal({ open, onClose, onCreated }: { open: boolean; onClose: () 
                 spellCheck={false}
                 autoComplete="off"
               />
-              <p className="help">Stored on the SymoAI server and never returned by the API. Passphrase-protected keys are not supported.</p>
+              <p className="help">Stored on the Symoi server and never returned by the API. Passphrase-protected keys are not supported.</p>
             </div>
             <div>
               <label className="label" htmlFor="k-pub">

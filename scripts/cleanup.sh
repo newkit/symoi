@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Remove build artifacts of SymoAI.
+# Remove build artifacts of Symoi.
 #
 # Usage: scripts/cleanup.sh [--images] [--venv] [--all] [--dry-run] [--yes] [--help]
 #   (default)   backend/target, frontend/dist, frontend/node_modules, Python
 #               caches, *.retry files and log files in .run/
 #   --images    also the container images of scripts/run.sh --mode containers
-#               (localhost/symoai-backend, localhost/symoai-frontend) and their
+#               (localhost/symoi-backend, localhost/symoi-frontend) and their
 #               intermediate build-stage images
 #   --venv      also ./.venv (ansible-core from scripts/install-deps.sh)
 #   --all       all of the above
@@ -38,11 +38,11 @@ step() { printf '\n==> %s\n' "$*"; }
 die()  { echo "error: $*" >&2; exit 1; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
-# refuse while SymoAI is running from this checkout (binaries / node_modules in use)
+# refuse while Symoi is running from this checkout (binaries / node_modules in use)
 for name in backend frontend; do
     f="$RUN_DIR/$name.pid"
     if [[ -f "$f" ]] && kill -0 "$(cat "$f")" 2>/dev/null; then
-        die "SymoAI is running ($name, pid $(cat "$f")) – stop it first: make stop"
+        die "Symoi is running ($name, pid $(cat "$f")) – stop it first: make stop"
     fi
 done
 
@@ -67,12 +67,12 @@ if [[ $IMAGES -eq 1 ]]; then
 fi
 images=()
 if ((${#CTR[@]})); then
-    for img in localhost/symoai-backend:latest localhost/symoai-frontend:latest; do
+    for img in localhost/symoi-backend:latest localhost/symoi-frontend:latest; do
         "${CTR[@]}" image exists "$img" 2>/dev/null || "${CTR[@]}" image inspect "$img" >/dev/null 2>&1 && images+=("$img")
     done
     # intermediate build stages carry this label (see */Containerfile)
     while IFS= read -r id; do [[ -n "$id" ]] && images+=("$id"); done < <(
-        "${CTR[@]}" images -q --filter label=org.symoai.build-stage=true 2>/dev/null | sort -u)
+        "${CTR[@]}" images -q --filter label=org.symoi.build-stage=true 2>/dev/null | sort -u)
 fi
 
 if ((${#paths[@]} == 0 && ${#images[@]} == 0)); then
@@ -105,8 +105,8 @@ if ((${#images[@]})); then
     # containers of the images must be gone first
     # capture first: "cmd | grep -q" can fail under pipefail when grep exits early
     ctr_images="$("${CTR[@]}" ps -a --format '{{.Image}}' 2>/dev/null || true)"
-    if grep -qE 'localhost/symoai-(backend|frontend)' <<<"$ctr_images"; then
-        die "containers of the SymoAI images still exist – stop them first: make stop"
+    if grep -qE 'localhost/symoi-(backend|frontend)' <<<"$ctr_images"; then
+        die "containers of the Symoi images still exist – stop them first: make stop"
     fi
     for i in "${images[@]}"; do
         "${CTR[@]}" rmi -f "$i" >/dev/null 2>&1 && echo "  removed image $i" || echo "  could not remove image $i"

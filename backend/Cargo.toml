@@ -1,6 +1,6 @@
 [package]
-name = "symoai"
-version = "0.0.18"
+name = "symoi"
+version = "0.0.19"
 edition = "2021"
 description = "Linux server monitoring backend (Axum + Ansible + PostgreSQL)"
 
@@ -8,7 +8,7 @@ description = "Linux server monitoring backend (Axum + Ansible + PostgreSQL)"
 path = "src/lib.rs"
 
 [[bin]]
-name = "symoai"
+name = "symoi"
 path = "src/main.rs"
 
 [dependencies]

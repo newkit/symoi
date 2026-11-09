@@ -1,4 +1,4 @@
-# SymoAI REST API
+# Symoi REST API
 
 Base path: `/api`. All bodies are JSON. Timestamps are RFC 3339 strings (UTC).
 Errors: non-2xx status with body `{ "error": "human readable message" }`.

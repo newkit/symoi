@@ -27,7 +27,7 @@ DEFAULT_FILE = os.path.join(ROOT, "config.yaml")
 SCHEMA: dict[str, tuple[object, type]] = {
     "database.host": ("127.0.0.1", str),
     "database.port": (55433, int),
-    "database.name": ("symoai", str),
+    "database.name": ("symoi", str),
     "database.user": ("symo", str),
     "database.password": ("symo", str),
     "database.url": ("", str),
@@ -40,7 +40,7 @@ SCHEMA: dict[str, tuple[object, type]] = {
     "frontend.bind_address": ("127.0.0.1", str),
     "frontend.dev_port": (5173, int),
     "frontend.allowed_hosts": ("", str),
-    "containers.project": ("symoai", str),
+    "containers.project": ("symoi", str),
     "containers.bind_address": ("127.0.0.1", str),
     "containers.ui_port": (8080, int),
     "containers.api_port": (8081, int),

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Start / stop SymoAI.
+# Start / stop Symoi.
 #
 # Usage: scripts/run.sh [start|stop|status|logs] [options]
 #
@@ -42,6 +42,18 @@ DB_HOST=$SYMO_DB_HOST
 DB_PORT=$SYMO_DB_PORT
 DB_USER=$SYMO_DB_USER
 DB_NAME=$SYMO_DB_NAME
+# database volume: <project>_symoi-pg, or the one created before the app was
+# renamed from SymoAI (<project>_symoai-pg) so that existing data stays in use
+if [[ -z "${SYMO_DB_VOLUME:-}" ]]; then
+    SYMO_DB_VOLUME="${PROJECT}_symoi-pg"
+    for ctr in podman docker; do
+        if command -v "$ctr" >/dev/null 2>&1 && "$ctr" volume inspect "${PROJECT}_symoai-pg" >/dev/null 2>&1; then
+            SYMO_DB_VOLUME="${PROJECT}_symoai-pg"
+            break
+        fi
+    done
+fi
+export SYMO_DB_VOLUME
 BACKEND_PORT=$SYMO_BACKEND_PORT
 FRONTEND_PORT=$SYMO_FRONTEND_PORT
 UI_PORT=$SYMO_UI_PORT
@@ -91,7 +103,7 @@ port_busy() { (exec 3<>"/dev/tcp/${2:-127.0.0.1}/$1") 2>/dev/null; }
 check_ports() {
     local host="$1"; shift
     for p in "$@"; do
-        port_busy "$p" "$host" && die "port $p is already in use (SymoAI already running? see scripts/run.sh status / scripts/run.sh stop)"
+        port_busy "$p" "$host" && die "port $p is already in use (Symoi already running? see scripts/run.sh status / scripts/run.sh stop)"
     done
     return 0
 }
@@ -263,7 +275,7 @@ build_app() {
     if [[ $RELEASE -eq 0 ]]; then
         step "Building backend (debug)"
         (cd "$ROOT/backend" && cargo build --locked)
-        BACKEND_BIN="$ROOT/backend/target/debug/symoai"
+        BACKEND_BIN="$ROOT/backend/target/debug/symoi"
         if [[ ! -d "$ROOT/frontend/node_modules" ]]; then
             step "Installing frontend dependencies"
             (cd "$ROOT/frontend" && npm ci --no-audit --no-fund)
@@ -271,7 +283,7 @@ build_app() {
     else
         step "Building backend (release, incremental)"
         (cd "$ROOT/backend" && cargo build --release --locked)
-        BACKEND_BIN="$ROOT/backend/target/release/symoai"
+        BACKEND_BIN="$ROOT/backend/target/release/symoi"
         cd "$ROOT/frontend"
         if [[ ! -f dist/index.html ]] || [[ -n "$(find src index.html package.json vite.config.ts -newer dist/index.html -print -quit)" ]]; then
             step "Building frontend"
@@ -321,11 +333,11 @@ start_app_on_system() {
         done
     fi
     if [[ $DETACH -eq 1 ]]; then
-        step "SymoAI is running in the background: $url"
+        step "Symoi is running in the background: $url"
         info "logs: scripts/run.sh logs   stop: scripts/run.sh stop"
         return
     fi
-    step "SymoAI is running: $url   (Ctrl-C to stop)"
+    step "Symoi is running: $url   (Ctrl-C to stop)"
     # stop everything as soon as one of the processes exits
     wait -n "${PIDS[@]}" || true
     echo "a process exited – shutting down"
@@ -349,7 +361,7 @@ start_containers() {
         printf '.'; sleep 1
     done
     curl -fs "http://$CONTAINERS_REACH:$UI_PORT/api/health" >/dev/null 2>&1 || die "UI/backend not reachable on port $UI_PORT (see scripts/run.sh logs)"
-    step "SymoAI is running in containers: http://$CONTAINERS_REACH:$UI_PORT   (API: http://$CONTAINERS_REACH:$API_PORT/api)"
+    step "Symoi is running in containers: http://$CONTAINERS_REACH:$UI_PORT   (API: http://$CONTAINERS_REACH:$API_PORT/api)"
     info "note: inside the backend container 'localhost' is the container itself – monitor"
     info "      the container host via its IP or host.containers.internal"
     if [[ $DETACH -eq 1 ]]; then
@@ -378,7 +390,7 @@ cmd_start() {
 }
 
 cmd_stop() {
-    step "Stopping SymoAI"
+    step "Stopping Symoi"
     stop_proc frontend
     stop_proc backend
     stop_system_db
@@ -393,7 +405,7 @@ cmd_stop() {
 }
 
 cmd_status() {
-    step "SymoAI status (project $PROJECT)"
+    step "Symoi status (project $PROJECT)"
     [[ -f "$RUN_DIR/mode" ]] && info "last started mode: $(cat "$RUN_DIR/mode")"
     for p in backend frontend; do
         if proc_alive "$p"; then info "$p: running (pid $(cat "$(pidfile "$p")"))"; else info "$p: not running on the system"; fi

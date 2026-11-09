@@ -10,7 +10,7 @@
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use std::{path::PathBuf, process::Command, time::Duration};
-use symoai::{
+use symoi::{
     ansible::{Outcome, Runner, Target},
     kinds::*,
 };
@@ -295,7 +295,7 @@ async fn logs_playbook_transfers_and_flags_missing_files() {
     assert!(f0.exists && !f0.truncated && f0.error.is_none());
     let content = std::fs::read_to_string(outcome.output_dir().join(f0.local_file.as_ref().unwrap())).unwrap();
     assert!(content.contains("ERROR: db connection lost"));
-    let a = symoai::logs::analyze(&content);
+    let a = symoi::logs::analyze(&content);
     assert_eq!((a.error_count, a.warning_count), (1, 1));
 
     let f1 = &d.files[1];

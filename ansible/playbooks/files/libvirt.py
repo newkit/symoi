@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SymoAI: libvirt virtual machines, storage pools and networks via virsh.
+"""Symoi: libvirt virtual machines, storage pools and networks via virsh.
 
 Runs on the monitored server (Python >= 3.6, standard library only).
 Usage: libvirt.py [URI]   (default qemu:///system; test:///default = libvirt's mock driver)

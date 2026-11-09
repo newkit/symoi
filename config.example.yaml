@@ -1,4 +1,4 @@
-# SymoAI configuration.
+# Symoi configuration.
 #
 # Copy to config.yaml and adjust (the scripts do this automatically on first
 # use). config.yaml is not tracked by git – it contains passwords.
@@ -15,16 +15,16 @@ database:
   # created – changing them later needs a new database (see README).
   host: 127.0.0.1
   port: 55433
-  name: symoai
+  name: symoi
   user: symo
   password: symo
   # Optional: complete connection URL of an existing PostgreSQL server. If set,
   # host/port/name/user/password are ignored and run.sh --mode host does not
-  # start its own database.  Example: postgres://user:secret@db.example.com:5432/symoai
+  # start its own database.  Example: postgres://user:secret@db.example.com:5432/symoi
   url: ""
 
 # bind_address: 127.0.0.1 = only reachable from this machine; 0.0.0.0 = all
-# interfaces (reachable from the network – SymoAI has no login, see README).
+# interfaces (reachable from the network – Symoi has no login, see README).
 backend:
   bind_address: 127.0.0.1
   port: 8080                  # API (and, with --release, the built UI)
@@ -43,7 +43,7 @@ frontend:
 
 containers:
   # scripts/run.sh --mode containers
-  project: symoai             # compose project name (prefix of containers and volumes)
+  project: symoi             # compose project name (prefix of containers and volumes)
   bind_address: 127.0.0.1     # host address the UI and API ports are published on
   ui_port: 8080               # published port of the frontend container (UI + /api)
   api_port: 8081              # published port of the backend container
@@ -53,6 +53,6 @@ paths:
 
 testing:
   # Throw-away database for the API integration test – its schema is WIPED.
-  # Empty = the API test is skipped.  Example: postgres://symo:symo@127.0.0.1:55433/symoai_test
+  # Empty = the API test is skipped.  Example: postgres://symo:symo@127.0.0.1:55433/symoi_test
   database_url: ""
   target_port: 2222           # SSH port of the disposable test server (make target)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SymoAI: pfSense / OPNsense status (FreeBSD pf firewall), needs root.
+"""Symoi: pfSense / OPNsense status (FreeBSD pf firewall), needs root.
 
 Usage: firewall.py pfsense|opnsense
 Prints {"flavor", "available", "version", "pf_enabled", "states_current",

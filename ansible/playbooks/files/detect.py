@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SymoAI: detect platform capabilities, uptime and boot id (Linux and BSD).
+"""Symoi: detect platform capabilities, uptime and boot id (Linux and BSD).
 
 Prints {"capabilities": [...], "uptime_seconds": n, "boot_id": "..."}.
 Capabilities decide which tasks run on a server and which tabs are shown:

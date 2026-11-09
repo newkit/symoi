@@ -1,4 +1,4 @@
-# PostgreSQL for SymoAI. Started by scripts/run.sh, which sets the SYMO_*
+# PostgreSQL for Symoi. Started by scripts/run.sh, which sets the SYMO_*
 # variables from config.yaml (defaults below apply when used directly).
 services:
   db:
@@ -6,11 +6,14 @@ services:
     environment:
       POSTGRES_USER: ${SYMO_DB_USER:-symo}
       POSTGRES_PASSWORD: ${SYMO_DB_PASSWORD:-symo}
-      POSTGRES_DB: ${SYMO_DB_NAME:-symoai}
+      POSTGRES_DB: ${SYMO_DB_NAME:-symoi}
     ports:
       - "${SYMO_DB_HOST:-127.0.0.1}:${SYMO_DB_PORT:-55433}:5432"
     volumes:
-      - symoai-pg:/var/lib/postgresql/data
+      - db-data:/var/lib/postgresql/data
 
 volumes:
-  symoai-pg:
+  db-data:
+    # scripts/run.sh keeps using the volume of installations from before the
+    # rename (<project>_symoai-pg) if it exists
+    name: ${SYMO_DB_VOLUME:-symoi_symoi-pg}

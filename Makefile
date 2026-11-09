@@ -1,4 +1,4 @@
-# SymoAI – entry points. The logic lives in scripts/*.sh; pass extra options
+# Symoi – entry points. The logic lives in scripts/*.sh; pass extra options
 # with ARGS, e.g.   make run ARGS="--mode host -d"   or   make clean ARGS=--dry-run
 # `make` / `make help` lists all targets.
 # Settings (ports, passwords, …) come from config.yaml – see config.example.yaml.
@@ -13,7 +13,7 @@ CONFIG = python3 scripts/lib/config.py get
         clean distclean config test test-backend test-frontend test-config lint-playbooks target target-stop
 
 help:              ## list all targets
-	@echo "SymoAI – make targets (extra options: ARGS=\"...\")"
+	@echo "Symoi – make targets (extra options: ARGS=\"...\")"
 	@grep -hE '^[a-zA-Z_-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "} {printf "  make %-16s %s\n", $$1, $$2}'
 
 # ---- scripts/install-deps.sh ------------------------------------------------
@@ -87,8 +87,8 @@ lint-playbooks:    ## ansible syntax check of all playbooks
 
 # ---- test target ------------------------------------------------------------
 target:            ## disposable Debian SSH server on 127.0.0.1:<testing.target_port> (symo/symo)
-	podman build -t localhost/symoai-testtarget testenv
-	podman run -d --rm --name symoai-target -p 127.0.0.1:$$($(CONFIG) testing.target_port):22 localhost/symoai-testtarget
+	podman build -t localhost/symoi-testtarget testenv
+	podman run -d --rm --name symoi-target -p 127.0.0.1:$$($(CONFIG) testing.target_port):22 localhost/symoi-testtarget
 
 target-stop:       ## remove the disposable SSH server
-	podman rm -f symoai-target
+	podman rm -f symoi-target

@@ -18,7 +18,7 @@ const BACKGROUND: Record<"green" | "yellow" | "red" | "logo", string> = {
   red: "#d03b3b",
 };
 
-/** lucide "activity" icon (the ECG curve of the SymoAI logo), 24×24 units */
+/** lucide "activity" icon (the ECG curve of the Symoi logo), 24×24 units */
 const ECG_PATH =
   "M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2";
 
@@ -36,11 +36,11 @@ export function healthLabel(health: OverallHealth): string {
     case "red":
       return "Some servers have critical issues";
     default:
-      return "SymoAI";
+      return "Symoi";
   }
 }
 
-/** The SymoAI logo – rounded square with the ECG curve – in the color of the overall health. */
+/** The Symoi logo – rounded square with the ECG curve – in the color of the overall health. */
 export function faviconSvg(health: OverallHealth): string {
   const { background: bg, foreground: fg } = healthColors(health);
   // geometry of the sidebar logo: 28px square, 8px radius, 16px icon centered

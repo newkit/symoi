@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use symoai::{ansible::{self, Runner}, api, config::Config, db, executor::Executor, scheduler, AppState};
+use symoi::{ansible::{self, Runner}, api, config::Config, db, executor::Executor, scheduler, AppState};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -24,7 +24,7 @@ async fn main() -> anyhow::Result<()> {
     let state = AppState { pool, config: config.clone(), executor };
     let app = api::router(state);
     let listener = tokio::net::TcpListener::bind(&config.bind_addr).await?;
-    tracing::info!("SymoAI listening on http://{}", config.bind_addr);
+    tracing::info!("Symoi listening on http://{}", config.bind_addr);
     axum::serve(listener, app).with_graceful_shutdown(shutdown()).await?;
     Ok(())
 }

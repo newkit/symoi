@@ -159,7 +159,7 @@ export function LlmSettingsSection() {
         <form onSubmit={submit} className="space-y-4">
           {error && <ErrorBox error={error} />}
           <p className="text-sm text-zinc-600 dark:text-zinc-400">
-            The language model SymoAI uses for its AI-assisted tasks. The data those tasks send – up to the input size limit
+            The language model Symoi uses for its AI-assisted tasks. The data those tasks send – up to the input size limit
             below – goes to this provider. Use a local OpenAI-compatible server (e.g. LM Studio,
             Ollama) if data must not leave your network.
           </p>

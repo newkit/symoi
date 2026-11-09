@@ -111,7 +111,7 @@
     - name: Reboot
       ansible.builtin.reboot:
         reboot_timeout: 900
-        msg: "Reboot after package updates (SymoAI)"
+        msg: "Reboot after package updates (Symoi)"
       become: "{{ priv }}"
       register: reboot_result
       when: symo_reboot_needed | bool and (reboot_if_required | default(false) | bool)

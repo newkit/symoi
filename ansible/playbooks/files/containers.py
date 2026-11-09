@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SymoAI: list Docker and Podman containers with state, health and resource use.
+"""Symoi: list Docker and Podman containers with state, health and resource use.
 
 Runs on the monitored server (Python >= 3.6, standard library only) and prints
 one JSON object:

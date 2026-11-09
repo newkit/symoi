@@ -305,7 +305,7 @@ fn http_error(url: &str, timeout: Duration, e: &reqwest::Error) -> LlmError {
         if detail.contains("deadline has elapsed") || detail.contains("timed out") {
             detail = format!("no connection within {} s", CONNECT_TIMEOUT.as_secs());
         }
-        format!("cannot connect to {url} ({}) – is the server running and reachable from the SymoAI host?",
+        format!("cannot connect to {url} ({}) – is the server running and reachable from the Symoi host?",
             if detail.is_empty() { "connection failed".to_string() } else { detail })
     } else if e.is_timeout() {
         format!("no answer from {url} within {} s (connect timeout {} s)", timeout.as_secs(), CONNECT_TIMEOUT.as_secs())
@@ -753,7 +753,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("cannot connect to http://127.0.0.1:9/v1/chat/completions"), "{e}");
-        assert!(e.contains("reachable from the SymoAI host"), "{e}");
+        assert!(e.contains("reachable from the Symoi host"), "{e}");
         assert!(started.elapsed() < Duration::from_secs(5), "no retries in the test call");
         let m = list_models(&s).await.unwrap_err().to_string();
         assert!(m.contains("cannot connect to http://127.0.0.1:9/v1/models"), "{m}");

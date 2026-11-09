@@ -12,20 +12,24 @@ use serde_json::Value;
 use sqlx::PgPool;
 use std::collections::{HashMap, HashSet};
 
-pub const SERVER_COLS: &str = "id, name, hostname, port, username, auth_method, password, ssh_key_id, \
-                               use_become, enabled, description, created_at, updated_at";
-pub const TASK_COLS: &str = "id, name, kind, description, parameters, server_ids, periodic, interval_seconds, \
+/// Server rows including their group memberships.
+pub const SERVER_SELECT: &str = "SELECT s.id, s.name, s.hostname, s.port, s.username, s.auth_method, s.password, \
+        s.ssh_key_id, s.use_become, s.enabled, s.description, s.created_at, s.updated_at, \
+        COALESCE((SELECT array_agg(m.group_id ORDER BY m.group_id) FROM server_group_members m \
+                  WHERE m.server_id = s.id), '{}'::bigint[]) AS group_ids \
+     FROM servers s";
+pub const TASK_COLS: &str = "id, name, kind, description, parameters, server_ids, group_ids, periodic, interval_seconds, \
                              enabled, created_at, updated_at";
 
 pub async fn server_row(pool: &PgPool, id: i64) -> sqlx::Result<Option<ServerRow>> {
-    sqlx::query_as(&format!("SELECT {SERVER_COLS} FROM servers WHERE id = $1"))
+    sqlx::query_as(&format!("{SERVER_SELECT} WHERE s.id = $1"))
         .bind(id)
         .fetch_optional(pool)
         .await
 }
 
 pub async fn server_rows(pool: &PgPool) -> sqlx::Result<Vec<ServerRow>> {
-    sqlx::query_as(&format!("SELECT {SERVER_COLS} FROM servers ORDER BY name")).fetch_all(pool).await
+    sqlx::query_as(&format!("{SERVER_SELECT} ORDER BY s.name")).fetch_all(pool).await
 }
 
 pub async fn task_row(pool: &PgPool, id: i64) -> sqlx::Result<Option<TaskRow>> {

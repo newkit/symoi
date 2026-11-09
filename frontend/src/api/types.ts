@@ -3,7 +3,10 @@
 export type TaskKind =
   | "cpu" | "memory" | "io_pressure" | "disk" | "network"   // health
   | "os_info" | "packages" | "updates" | "logs"              // status
-  | "upgrade";                                               // action: changes the server
+  | "upgrade" | "reboot"                                     // maintenance: changes the server
+  | "log_analysis";                                          // analyze: LLM, runs inside the backend
+
+export type TaskGroup = "monitoring" | "maintenance" | "analyze";
 
 export type StatusColor = "green" | "yellow" | "red" | "unknown";
 
@@ -39,6 +42,7 @@ export interface Server {
   use_become: boolean;     // run privileged steps with sudo (become password = login password if set)
   enabled: boolean;        // disabled servers are not polled
   description: string;
+  group_ids: number[];     // server groups this server belongs to
   created_at: string;
   updated_at: string;
 }
@@ -53,6 +57,7 @@ export interface ServerInput {
   use_become?: boolean;
   enabled?: boolean;
   description?: string;
+  group_ids?: number[];        // on PUT: omitted keeps the membership
 }
 // GET    /api/servers           -> Server[]
 // POST   /api/servers           body ServerInput -> Server (201)
@@ -73,9 +78,11 @@ export interface TaskParamSpec {
 export interface TaskKindInfo {
   kind: TaskKind;
   label: string;            // "CPU load"
-  category: "health" | "status" | "action";   // action = changes the server (never periodic by default, never in "run all")
+  group: TaskGroup;          // monitoring (default selection) | maintenance | analyze
+  category: "health" | "status" | "maintenance" | "analyze";
+  changes_server: boolean;   // maintenance: explicit selection + confirmation, never periodic by default
   description: string;
-  playbook: string;         // "cpu.yml"
+  playbook: string | null;   // "cpu.yml"; null = runs inside the backend (log_analysis)
   params: TaskParamSpec[];  // may be empty
 }
 // GET /api/task-kinds -> TaskKindInfo[]
@@ -88,7 +95,8 @@ export interface Task {
   kind: TaskKind;
   description: string;
   parameters: Record<string, unknown>;
-  server_ids: number[];              // empty array = all servers
+  server_ids: number[];              // targets: servers …
+  group_ids: number[];               // … and/or server groups; both empty = all servers
   periodic: boolean;                 // default true
   interval_seconds: number | null;   // null = use default from settings
   effective_interval_seconds: number;
@@ -103,6 +111,7 @@ export interface TaskInput {
   description?: string;
   parameters?: Record<string, unknown>;
   server_ids?: number[];
+  group_ids?: number[];
   periodic?: boolean;                // default true
   interval_seconds?: number | null;  // >= 30 or null
   enabled?: boolean;                 // default true
@@ -146,6 +155,14 @@ export interface Package { name: string; version: string; arch: string }
 export interface PackagesData { count: number; packages: Package[] }
 export interface UpdateEntry { name: string; version: string; repo: string }
 export interface UpdatesData { pkg_mgr: string; upgradable: UpdateEntry[]; removable: string[] }
+export interface RebootData { rebooted: boolean; reboot_required: boolean; boot_id_before: string; boot_id_after: string; elapsed_seconds: number | null }
+export interface LogAnalysisFinding { severity: "info" | "warning" | "critical"; title: string; description: string; evidence: string[]; recommendation: string }
+export interface LogAnalysisData {
+  period_hours: number; from: string; to: string; provider: string; model: string;
+  files: string[]; input_lines: number; input_chars: number; truncated: boolean;
+  severity: "ok" | "warning" | "critical"; summary: string; findings: LogAnalysisFinding[];
+  input_tokens: number | null; output_tokens: number | null;
+}
 // result of the "Update server" task; reboot_required = reboot needed and not performed
 export interface UpgradeData { pkg_mgr: string; upgraded: UpdateEntry[]; removed: string[]; remaining: number; reboot_required: boolean; rebooted: boolean; boot_id: string }
 export interface LogsData { files: { path: string; exists: boolean; size: number; truncated: boolean; log_file_id: number | null }[] }
@@ -177,6 +194,39 @@ export interface Issue {
   message: string;
   muted: boolean;                       // muted issues do not influence the status color
 }
+
+// ---------- Server groups ----------
+export interface Group {
+  id: number;
+  name: string;
+  description: string;
+  server_ids: number[];
+  created_at: string;
+  updated_at: string;
+}
+export interface GroupInput { name: string; description?: string; server_ids?: number[] }  // PUT: omitted server_ids keep members
+// GET/POST /api/groups, GET/PUT/DELETE /api/groups/:id (deleting removes the group from task targets)
+// POST /api/groups/:id/run  body { task_ids?: number[] } -> { queued: number; servers: number }
+//      without task_ids: all enabled monitoring tasks on every enabled member (where they apply)
+
+// ---------- LLM (log analysis) ----------
+export interface LlmSettings {
+  enabled: boolean;
+  provider: "anthropic" | "openai";   // openai = any OpenAI-compatible endpoint (Ollama, vLLM, …)
+  base_url: string;                   // "" = default_base_url
+  default_base_url: string;
+  model: string;                      // default claude-opus-5-5
+  has_api_key: boolean;               // the key itself is never returned
+  effort: string;                     // Anthropic output_config.effort: "" | low | medium | high | xhigh | max
+  max_input_chars: number;            // size limit of the log excerpt per analysis
+  max_output_tokens: number;
+  timeout_seconds: number;
+}
+export interface LlmSettingsInput extends Omit<LlmSettings, "default_base_url" | "has_api_key"> {
+  api_key?: string | null;            // omitted/null = keep, "" = remove
+}
+// GET /api/settings/llm -> LlmSettings;  PUT /api/settings/llm body LlmSettingsInput -> LlmSettings
+// POST /api/settings/llm/test  body LlmSettingsInput (optional, unsaved values) -> { success: boolean; message: string; latency_ms?: number }
 
 // ---------- Muted alarms ----------
 export type MuteCategory = TaskKind | "contact" | "*";   // "*" = all alarms of the server
@@ -212,6 +262,7 @@ export interface StatusSummary {
   removable_count: number | null;
   log_errors: number | null;
   log_warnings: number | null;
+  log_analysis: "ok" | "warning" | "critical" | null;   // latest LLM log analysis
 }
 export interface ServerStatus {
   server: Server;

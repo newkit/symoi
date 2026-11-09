@@ -65,7 +65,7 @@ async fn tick(pool: &PgPool, executor: &Executor) -> anyhow::Result<()> {
 
     for task in tasks.iter().filter(|t| t.enabled && t.periodic) {
         let interval = i64::from(task.interval_seconds.unwrap_or(settings.default_interval_seconds));
-        for server in servers.iter().filter(|s| s.enabled && task.applies_to(s.id)) {
+        for server in servers.iter().filter(|s| s.enabled && task.applies_to(s)) {
             if is_due(last.get(&(task.id, server.id)).copied(), interval, now)
                 && !executor.is_running(task.id, server.id)
             {

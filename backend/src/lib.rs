@@ -3,6 +3,7 @@
 //! Data is gathered by running one Ansible playbook per task kind
 //! (see `ansible/playbooks`), stored in PostgreSQL and exposed via a JSON API.
 
+pub mod analysis;
 pub mod ansible;
 pub mod api;
 pub mod config;
@@ -10,6 +11,7 @@ pub mod db;
 pub mod error;
 pub mod executor;
 pub mod kinds;
+pub mod llm;
 pub mod logs;
 pub mod models;
 pub mod scheduler;

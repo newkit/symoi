@@ -1,5 +1,9 @@
 import type {
   LogFile,
+  Group,
+  GroupInput,
+  LlmSettings,
+  LlmSettingsInput,
   LogFileDetail,
   Mute,
   MuteInput,
@@ -129,6 +133,16 @@ export const api = {
   // Settings
   getSettings: () => get<Settings>("/settings"),
   version: () => get<VersionInfo>("/version"),
+  getLlmSettings: () => get<LlmSettings>("/settings/llm"),
+  putLlmSettings: (b: LlmSettingsInput) => put<LlmSettings>("/settings/llm", b),
+  testLlm: (b?: LlmSettingsInput) => post<{ success: boolean; message: string; latency_ms?: number }>("/settings/llm/test", b ?? {}),
+  listGroups: () => get<Group[]>("/groups"),
+  createGroup: (b: GroupInput) => post<Group>("/groups", b),
+  updateGroup: (id: number, b: GroupInput) => put<Group>(`/groups/${id}`, b),
+  deleteGroup: (id: number) => del(`/groups/${id}`),
+  /** taskIds omitted: all enabled monitoring tasks on every enabled member. */
+  runGroup: (id: number, taskIds?: number[]) =>
+    post<{ queued: number; servers: number }>(`/groups/${id}/run`, taskIds ? { task_ids: taskIds } : {}),
   listMutes: (serverId?: number) => get<Mute[]>(`/mutes${buildQuery({ server_id: serverId })}`),
   createMute: (b: MuteInput) => post<Mute>("/mutes", b),
   deleteMute: (id: number) => del(`/mutes/${id}`),

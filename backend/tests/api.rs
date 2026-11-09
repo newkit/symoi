@@ -15,7 +15,7 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 use symoai::{ansible::Runner, api, config::Config, db, executor::Executor, AppState};
 use tower::ServiceExt;
 
-async fn setup() -> Option<(Router, PgPool)> {
+async fn setup() -> Option<(Router, PgPool, Executor)> {
     let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
         eprintln!("TEST_DATABASE_URL not set – skipping API test");
         return None;
@@ -38,8 +38,8 @@ async fn setup() -> Option<(Router, PgPool)> {
         ansible_playbook_bin: "ansible-playbook".into(),
     };
     let executor = Executor::new(pool.clone(), Runner::from_config(&config), 2);
-    let state = AppState { pool: pool.clone(), config: Arc::new(config), executor };
-    Some((api::router(state), pool))
+    let state = AppState { pool: pool.clone(), config: Arc::new(config), executor: executor.clone() };
+    Some((api::router(state), pool, executor))
 }
 
 async fn call(app: &Router, method: &str, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
@@ -60,7 +60,7 @@ async fn call(app: &Router, method: &str, uri: &str, body: Option<Value>) -> (St
 
 #[tokio::test]
 async fn api_end_to_end() {
-    let Some((app, pool)) = setup().await else { return };
+    let Some((app, pool, executor)) = setup().await else { return };
 
     // ---- meta ----
     let (s, v) = call(&app, "GET", "/api/health", None).await;
@@ -71,9 +71,16 @@ async fn api_end_to_end() {
     assert_eq!(s, StatusCode::NOT_FOUND);
     assert!(v["error"].is_string());
     let (_, kinds) = call(&app, "GET", "/api/task-kinds", None).await;
-    assert_eq!(kinds.as_array().unwrap().len(), 10);
+    assert_eq!(kinds.as_array().unwrap().len(), 12);
+    let la = kinds.as_array().unwrap().iter().find(|k| k["kind"] == "log_analysis").unwrap();
+    assert_eq!((la["group"].as_str(), la["category"].as_str(), la["playbook"].is_null()), (Some("analyze"), Some("analyze"), true));
+    let rb = kinds.as_array().unwrap().iter().find(|k| k["kind"] == "reboot").unwrap();
+    assert_eq!((rb["group"].as_str(), rb["changes_server"].as_bool()), (Some("maintenance"), Some(true)));
+    assert_eq!(call(&app, "GET", "/api/task-kinds/log_analysis/playbook", None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(call(&app, "GET", "/api/task-kinds/reboot/playbook", None).await.0, StatusCode::OK);
     let upg = kinds.as_array().unwrap().iter().find(|k| k["kind"] == "upgrade").unwrap();
-    assert_eq!(upg["category"], "action");
+    assert_eq!(upg["category"], "maintenance");
+    assert_eq!(upg["group"], "maintenance");
     assert_eq!(upg["playbook"], "upgrade.yml");
     let net = kinds.as_array().unwrap().iter().find(|k| k["kind"] == "network").unwrap();
     assert_eq!(net["category"], "health");
@@ -90,7 +97,10 @@ async fn api_end_to_end() {
     // ---- seeded tasks ----
     let (_, tasks) = call(&app, "GET", "/api/tasks", None).await;
     let tasks = tasks.as_array().unwrap().clone();
-    assert_eq!(tasks.len(), 10);
+    assert_eq!(tasks.len(), 12);
+    for k in ["reboot", "log_analysis"] {
+        assert_eq!(tasks.iter().find(|t| t["kind"] == k).unwrap()["periodic"], false, "{k} is seeded as manual task");
+    }
     let upgrade_task = tasks.iter().find(|t| t["kind"] == "upgrade").unwrap().clone();
     assert_eq!(upgrade_task["periodic"], false, "server updates are not run periodically by default");
     assert_eq!(upgrade_task["parameters"]["reboot_if_required"], false);
@@ -380,7 +390,7 @@ async fn api_end_to_end() {
     };
     // no selection: all enabled monitoring tasks, never the server update
     let enabled_monitoring = sqlx::query_as::<_, (i64,)>(
-        "SELECT count(*) FROM tasks WHERE enabled AND kind <> 'upgrade' AND (server_ids = '{}' OR $1 = ANY(server_ids))",
+        "SELECT count(*) FROM tasks WHERE enabled AND kind NOT IN ('upgrade', 'reboot', 'log_analysis') AND (server_ids = '{}' OR $1 = ANY(server_ids))",
     )
     .bind(db1_id)
     .fetch_one(&pool)
@@ -412,9 +422,151 @@ async fn api_end_to_end() {
     let n: (i64,) = sqlx::query_as("SELECT count(*) FROM tasks WHERE kind = 'upgrade'").fetch_one(&pool).await.unwrap();
     assert_eq!(n.0, 1, "seeding is idempotent");
 
+    // ---- server groups ----
+    let (s, v) = call(&app, "POST", "/api/groups", Some(json!({"name": " "}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    let (s, _) = call(&app, "POST", "/api/groups", Some(json!({"name": "x", "server_ids": [999999]}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "unknown member");
+    let (s, dbs) = call(&app, "POST", "/api/groups",
+        Some(json!({"name": "databases", "description": "all DB servers", "server_ids": [db1_id, db1_id]}))).await;
+    assert_eq!(s, StatusCode::CREATED, "{dbs}");
+    assert_eq!(dbs["server_ids"], json!([db1_id]));
+    let dbs_id = dbs["id"].as_i64().unwrap();
+    assert_eq!(call(&app, "POST", "/api/groups", Some(json!({"name": "databases"}))).await.0, StatusCode::CONFLICT);
+    let (_, web) = call(&app, "POST", "/api/groups", Some(json!({"name": "web"}))).await;
+    let web_id = web["id"].as_i64().unwrap();
+    // membership via the server
+    let (s, srv) = call(&app, "GET", &format!("/api/servers/{db1_id}"), None).await;
+    assert_eq!((s, srv["group_ids"].clone()), (StatusCode::OK, json!([dbs_id])));
+    let mut db1_input = json!({"name": "db1", "hostname": "db1.invalid", "port": 2222, "username": "admin",
+        "auth_method": "key", "ssh_key_id": key["id"], "group_ids": [dbs_id, web_id]});
+    let (s, srv) = call(&app, "PUT", &format!("/api/servers/{db1_id}"), Some(db1_input.clone())).await;
+    assert_eq!((s, srv["group_ids"].clone()), (StatusCode::OK, json!([dbs_id, web_id])), "{srv}");
+    db1_input.as_object_mut().unwrap().remove("group_ids");
+    let (_, srv) = call(&app, "PUT", &format!("/api/servers/{db1_id}"), Some(db1_input)).await;
+    assert_eq!(srv["group_ids"], json!([dbs_id, web_id]), "omitted group_ids keep the membership");
+    let (_, g) = call(&app, "GET", &format!("/api/groups/{web_id}"), None).await;
+    assert_eq!(g["server_ids"], json!([db1_id]));
+    let (s, g) = call(&app, "PUT", &format!("/api/groups/{web_id}"), Some(json!({"name": "web", "server_ids": []}))).await;
+    assert_eq!((s, g["server_ids"].clone()), (StatusCode::OK, json!([])));
+    let (_, list) = call(&app, "GET", "/api/groups", None).await;
+    assert_eq!(list.as_array().unwrap().len(), 2);
+
+    // tasks targeting groups
+    assert_eq!(call(&app, "POST", "/api/tasks", Some(json!({"name": "g?", "kind": "cpu", "group_ids": [999999]}))).await.0,
+        StatusCode::BAD_REQUEST);
+    let (s, gt) = call(&app, "POST", "/api/tasks", Some(json!({"name": "DB cpu", "kind": "cpu", "group_ids": [dbs_id]}))).await;
+    assert_eq!((s, gt["group_ids"].clone()), (StatusCode::CREATED, json!([dbs_id])), "{gt}");
+
+    // run on a group (db1.invalid never resolves)
+    let (s, v) = call(&app, "POST", &format!("/api/groups/{web_id}/run"), None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "empty group: {v}");
+    let reboot_id = tasks.iter().find(|t| t["kind"] == "reboot").unwrap()["id"].as_i64().unwrap();
+    let (s, v) = call(&app, "POST", &format!("/api/groups/{dbs_id}/run"), Some(json!({"task_ids": [reboot_id, gt["id"]]}))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!((v["servers"].as_i64(), v["queued"].as_i64()), (Some(1), Some(2)));
+    let (s, _) = call(&app, "POST", &format!("/api/groups/{dbs_id}/run"), Some(json!({"task_ids": [only_web1["id"]]}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "task not assigned to any server of the group");
+
+    // deleting a group removes it from task targets
+    assert_eq!(call(&app, "DELETE", &format!("/api/groups/{dbs_id}"), None).await.0, StatusCode::NO_CONTENT);
+    let (_, gt2) = call(&app, "GET", &format!("/api/tasks/{}", gt["id"]), None).await;
+    assert_eq!(gt2["group_ids"], json!([]));
+    let (_, srv) = call(&app, "GET", &format!("/api/servers/{db1_id}"), None).await;
+    assert_eq!(srv["group_ids"], json!([]), "deleted group and emptied group: no memberships left");
+
+    // ---- LLM settings ----
+    let (_, llm) = call(&app, "GET", "/api/settings/llm", None).await;
+    assert_eq!((llm["enabled"].as_bool(), llm["has_api_key"].as_bool(), llm["model"].as_str()), (Some(false), Some(false), Some("claude-opus-5-5")));
+    assert!(llm.get("api_key").is_none());
+    let (s, v) = call(&app, "PUT", "/api/settings/llm", Some(json!({"enabled": true, "provider": "bogus", "model": "m",
+        "max_input_chars": 10000, "max_output_tokens": 2000, "timeout_seconds": 30}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+
+    // mock LLM (Anthropic Messages API shape) – captures the request
+    let captured: Arc<std::sync::Mutex<Vec<Value>>> = Arc::default();
+    let mock = {
+        let captured = captured.clone();
+        axum::Router::new().route("/v1/messages", axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+            let captured = captured.clone();
+            async move {
+                captured.lock().unwrap().push(body);
+                axum::Json(json!({"model": "claude-opus-5-5", "stop_reason": "end_turn",
+                    "content": [{"type": "text", "text": json!({
+                        "severity": "warning",
+                        "summary": "Repeated failed SSH logins for root.",
+                        "findings": [{"severity": "warning", "title": "SSH brute force", "description": "Many failed root logins.",
+                                      "evidence": ["sshd: Failed password for root from 203.0.113.7"], "recommendation": "Block the address."}]
+                    }).to_string()}],
+                    "usage": {"input_tokens": 120, "output_tokens": 40}}))
+            }
+        }))
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+
+    let llm_input = json!({"enabled": true, "provider": "anthropic", "base_url": mock_url, "model": "claude-opus-5-5",
+        "api_key": "sk-test-secret", "effort": "low", "max_input_chars": 20000, "max_output_tokens": 4000, "timeout_seconds": 30});
+    let (s, v) = call(&app, "PUT", "/api/settings/llm", Some(llm_input.clone())).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["has_api_key"], true);
+    assert!(!v.to_string().contains("sk-test-secret"), "key never returned");
+    let mut keep = llm_input.clone();
+    keep.as_object_mut().unwrap().remove("api_key");
+    let (_, v) = call(&app, "PUT", "/api/settings/llm", Some(keep)).await;
+    assert_eq!(v["has_api_key"], true, "omitted key is kept");
+    let (_, t) = call(&app, "POST", "/api/settings/llm/test", None).await;
+    assert_eq!(t["success"], true, "{t}");
+
+    // log analysis through the executor: stored logs -> LLM -> result + status
+    for (path, ago, lines) in [
+        ("/var/log/auth.log", "2 hours", vec!["sshd: Failed password for root from 203.0.113.7", "sshd: Failed password for root from 203.0.113.7"]),
+        ("/var/log/auth.log", "1 hour", vec!["sshd: Failed password for root from 203.0.113.7", "sshd: error: maximum authentication attempts exceeded"]),
+        ("/var/log/syslog", "48 hours", vec!["old error outside the period"]),
+    ] {
+        let findings: Vec<Value> = lines.iter().enumerate().map(|(i, l)| json!({"line_no": i + 1, "severity": "error", "line": l})).collect();
+        sqlx::query(&format!(
+            "INSERT INTO log_files (server_id, path, collected_at, size_bytes, error_count, findings, content)
+             VALUES ($1, $2, now() - interval '{ago}', 10, 1, $3, $4)"))
+            .bind(db1_id).bind(path).bind(json!(findings)).bind(lines.join("\n"))
+            .execute(&pool).await.unwrap();
+    }
+    let la_task = db::task_rows(&pool).await.unwrap().into_iter().find(|t| t.kind == "log_analysis").unwrap();
+    let db1_row = db::server_row(&pool, db1_id).await.unwrap().unwrap();
+    let run_id = executor.execute(&la_task, &db1_row).await.unwrap();
+    let (_, run) = call(&app, "GET", &format!("/api/runs/{run_id}"), None).await;
+    assert_eq!(run["status"], "success", "{run}");
+    assert!(run["output"].as_str().unwrap().contains("excerpt: 2 line(s)"), "{}", run["output"]);
+
+    let req = captured.lock().unwrap().last().cloned().unwrap();
+    let prompt = req["messages"][0]["content"].as_str().unwrap();
+    assert_eq!(prompt.matches("Failed password for root").count(), 1, "repeated lines deduplicated");
+    assert!(prompt.contains("maximum authentication attempts exceeded"));
+    assert!(!prompt.contains("outside the period"), "period respected");
+    assert_eq!(req["output_config"]["format"]["type"], "json_schema");
+    assert_eq!(req["output_config"]["effort"], "low");
+
+    let (_, st) = call(&app, "GET", &format!("/api/servers/{db1_id}/status"), None).await;
+    let a = &st["latest"]["log_analysis"]["data"];
+    assert_eq!((a["severity"].as_str(), a["input_tokens"].as_i64()), (Some("warning"), Some(120)));
+    assert_eq!(a["findings"][0]["title"], "SSH brute force");
+    assert_eq!(st["summary"]["log_analysis"], "warning");
+    assert!(st["issues"].as_array().unwrap().iter().any(|i| i["category"] == "log_analysis"), "{st}");
+
+    // not configured -> clear failure
+    let mut off = llm_input.clone();
+    off["enabled"] = json!(false);
+    call(&app, "PUT", "/api/settings/llm", Some(off)).await;
+    let run_id = executor.execute(&la_task, &db1_row).await.unwrap();
+    let (_, run) = call(&app, "GET", &format!("/api/runs/{run_id}"), None).await;
+    assert_eq!(run["status"], "failed");
+    assert!(run["error"].as_str().unwrap().contains("disabled"), "{run}");
+
     // ---- delete server cascades ----
     assert_eq!(call(&app, "DELETE", &format!("/api/servers/{web1_id}"), None).await.0, StatusCode::NO_CONTENT);
-    let (n,): (i64,) = sqlx::query_as("SELECT count(*) FROM results").fetch_one(&pool).await.unwrap();
-    assert_eq!(n, 0);
+    let (n,): (i64,) = sqlx::query_as("SELECT count(*) FROM results WHERE server_id = $1")
+        .bind(web1_id).fetch_one(&pool).await.unwrap();
+    assert_eq!(n, 0, "results of the deleted server are gone");
     assert_eq!(call(&app, "GET", &format!("/api/servers/{web1_id}"), None).await.0, StatusCode::NOT_FOUND);
 }

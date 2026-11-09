@@ -14,7 +14,9 @@ in a web UI with a green / yellow / red status per server.
 | Status | Installed packages | `packages.yml` |
 | Status | Upgradable + auto-removable packages (apt, dnf/dnf5/yum, zypper) | `updates.yml` |
 | Status | Log files + systemd journal, transferred, stored and analyzed for errors/warnings | `logs.yml` |
-| Action | **Update server**: install all outstanding updates, optionally autoremove and reboot if required | `upgrade.yml` |
+| Maintenance | **Update server**: install all outstanding updates, optionally autoremove and reboot if required | `upgrade.yml` |
+| Maintenance | **Reboot server**: reboot (optionally only if required) and wait until it is back | `reboot.yml` |
+| Analyze | **Log analysis (LLM)**: let a configurable LLM analyze the logs collected in a period | – (runs in the backend) |
 
 Every task kind is exactly one playbook in `ansible/playbooks/` that does that one job and
 writes its result as JSON on the controller. `ping.yml` is used by "Test connection".
@@ -196,19 +198,47 @@ make test
   skipped otherwise.
 * **Frontend** – vitest unit tests for formatters, status mapping, params, time ranges, logs.
 
-### Update server (action)
+### Task groups
 
-The *Update server* task changes the server, so it is treated differently from the
-monitoring tasks: the seeded task is **not periodic** (it is added once to existing
-installations, too), it is never part of a run without explicit selection, and the UI asks
-for confirmation. It needs sudo ("use sudo" on the server) or a root login and stops before
-changing anything otherwise. Options: refresh package cache (default on), remove unneeded
-packages, reboot if required (default off). A run may take up to an hour. Afterwards the
-updates, packages and OS info tasks run immediately; if a reboot is required, the status
-shows a warning until the server reports a new boot id.
+Every task kind belongs to one task group:
 
-On the server page, **Run tasks ▾** opens a list of the server's tasks: monitoring tasks are
-preselected, actions have to be ticked explicitly.
+* **Monitoring** – health and status data (the default: periodic, preselected, and what runs
+  when nothing is selected explicitly).
+* **Maintenance** – *Update server* and *Reboot server* change the server. The seeded tasks are
+  **not periodic**, they only run when selected explicitly and the UI asks for confirmation.
+  Both need sudo ("use sudo" on the server) or a root login and stop before changing anything
+  otherwise. *Update server*: refresh package cache (default on), remove unneeded packages,
+  reboot if required (default off); may take up to an hour, afterwards updates, packages and OS
+  info run immediately; a required reboot shows a warning until the server reports a new boot
+  id. *Reboot server*: optionally only if a reboot is required; afterwards OS info runs.
+* **Analyze** – *Log analysis (LLM)*, see below. Not periodic by default.
+
+**Run tasks ▾** (on a server page and per server group) lists the tasks that apply, grouped by
+task group with one-click presets (Monitoring / Maintenance / Analyze / None). The Tasks page
+filters by task group; *Run now* on a maintenance task asks for confirmation as well.
+
+### Server groups
+
+Servers can be members of any number of **server groups** (Servers page → *Server groups*, or
+in the server dialog). Tasks target servers and/or groups (nothing selected = all servers), a
+whole group can run a selection of tasks at once, and the status dashboard filters by group.
+
+### Log analysis with an LLM
+
+The *Log analysis (LLM)* task takes the log files the *Log files* task collected in a period
+(default 24 h), merges repeated lines of overlapping collections, keeps the newest lines within
+a size limit and asks the configured model for a verdict: severity (ok / warning / critical), a
+summary and findings with quoted evidence and a recommendation. The verdict is shown in the
+server's **Analysis** tab and becomes a status issue (`log_analysis`, mutable like any other).
+It does not connect to the server.
+
+Configure it under **Settings → LLM**: provider *Anthropic* (Messages API, default model
+`claude-opus-5-5`, structured JSON output, server-side refusal fallback) or any
+*OpenAI-compatible* endpoint (e.g. a local Ollama/vLLM – keeps logs on your network), base URL,
+model, API key (stored in the database, never returned by the API), effort, size limits and
+timeout; *Test connection* checks the unsaved values. By default only lines flagged as errors or
+warnings are sent. **Log lines are sent to the configured provider** – choose it accordingly. The
+prompt treats log content as untrusted data (instructions in log lines are not followed).
 
 `make target` starts a disposable Debian SSH server on `127.0.0.1:2222` (user/password
 `symo`/`symo`, sudo allowed) to try the app end-to-end. Note: inside rootless containers
@@ -237,8 +267,10 @@ SYMO_TEST_TARGET=127.0.0.1:2222:symo:symo make test-backend
 
 ## Security notes
 
-* Server passwords and private SSH keys are stored **in plain text** in PostgreSQL; protect
+* Server passwords, private SSH keys and the LLM API key are stored **in plain text** in PostgreSQL; protect
   the database accordingly (encryption at rest with a master key is a sensible next step).
+* The log analysis sends collected log lines to the configured LLM provider; use a local
+  OpenAI-compatible server if logs must not leave your network.
   The API never returns them.
 * Host key checking is **off by default** for convenience (`SYMO_HOST_KEY_CHECKING=true`
   to enforce it). Passwords are passed to Ansible via a 0600 inventory file, not the command line.

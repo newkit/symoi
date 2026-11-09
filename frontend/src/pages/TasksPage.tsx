@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
-import { AlertTriangle, History, Pencil, Play, Plus, Trash2 } from "lucide-react";
+import { Link } from "react-router-dom";
+import { AlertTriangle, History, Pencil, Play, Plus, Sparkles, Trash2 } from "lucide-react";
 import { api, errorMessage } from "../api/client";
-import type { Server, Task, TaskInput, TaskKind, TaskKindInfo, TaskParamSpec } from "../api/types";
+import type { Group, Server, Task, TaskGroup, TaskInput, TaskKind, TaskKindInfo, TaskParamSpec } from "../api/types";
+import { GROUP_ORDER, groupLabel } from "../lib/runSelection";
 import { useAsync } from "../lib/useAsync";
 import { DEFAULT_SETTINGS, useThresholds } from "../lib/settings";
 import { formatDateTime, formatDuration, relativeTime } from "../lib/format";
@@ -48,6 +50,7 @@ interface FormState {
   description: string;
   params: ParamFormValues;
   server_ids: number[];
+  group_ids: number[];
   periodic: boolean;
   interval: string;
   enabled: boolean;
@@ -58,6 +61,7 @@ function TaskFormModal({
   task,
   kinds,
   servers,
+  groups,
   defaultInterval,
   onClose,
   onSaved,
@@ -66,6 +70,7 @@ function TaskFormModal({
   task: Task | null;
   kinds: TaskKindInfo[];
   servers: Server[];
+  groups: Group[];
   defaultInterval: number;
   onClose: () => void;
   onSaved: () => void;
@@ -80,6 +85,7 @@ function TaskFormModal({
       description: task?.description ?? "",
       params: info ? paramsToForm(info.params, task?.parameters) : {},
       server_ids: task?.server_ids ?? [],
+      group_ids: task?.group_ids ?? [],
       periodic: task?.periodic ?? true,
       interval: task?.interval_seconds != null ? String(task.interval_seconds) : "",
       enabled: task?.enabled ?? true,
@@ -110,13 +116,16 @@ function TaskFormModal({
       // keep existing parameters when switching back to the task's saved kind
       params: ki ? paramsToForm(ki.params, task && task.kind === kind ? task.parameters : null) : {},
       name: x.name || (ki ? ki.label : ""),
-      // new tasks: periodic by default, except actions that change the server
-      periodic: task ? x.periodic : ki?.category !== "action",
+      // new tasks: periodic by default only for monitoring (maintenance changes
+      // servers, analysis calls an LLM)
+      periodic: task ? x.periodic : (ki?.group ?? "monitoring") === "monitoring",
     }));
     setParamErrors({});
   };
 
   const toggleServer = (id: number) => set("server_ids", f.server_ids.includes(id) ? f.server_ids.filter((x) => x !== id) : [...f.server_ids, id]);
+  const toggleGroup = (id: number) => set("group_ids", f.group_ids.includes(id) ? f.group_ids.filter((x) => x !== id) : [...f.group_ids, id]);
+  const noTargets = f.server_ids.length === 0 && f.group_ids.length === 0;
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -137,6 +146,7 @@ function TaskFormModal({
       description: f.description,
       parameters: params,
       server_ids: f.server_ids,
+      group_ids: f.group_ids,
       periodic: f.periodic,
       interval_seconds: interval,
       enabled: f.enabled,
@@ -155,9 +165,12 @@ function TaskFormModal({
     }
   };
 
-  const health = kinds.filter((k) => k.category === "health");
-  const status = kinds.filter((k) => k.category === "status");
-  const actions = kinds.filter((k) => k.category === "action");
+  const kindGroups: { label: string; kinds: TaskKindInfo[] }[] = [
+    { label: "Monitoring – health", kinds: kinds.filter((k) => k.category === "health") },
+    { label: "Monitoring – status", kinds: kinds.filter((k) => k.category === "status") },
+    { label: "Maintenance (changes the server)", kinds: kinds.filter((k) => k.group === "maintenance") },
+    { label: "Analyze (LLM)", kinds: kinds.filter((k) => k.group === "analyze") },
+  ];
 
   return (
     <Modal
@@ -185,33 +198,17 @@ function TaskFormModal({
             </label>
             <select id="t-kind" className="input" value={f.kind} onChange={(e) => changeKind(e.target.value as TaskKind | "")}>
               <option value="">– select –</option>
-              {health.length > 0 && (
-                <optgroup label="Health">
-                  {health.map((k) => (
-                    <option key={k.kind} value={k.kind}>
-                      {k.label}
-                    </option>
-                  ))}
-                </optgroup>
-              )}
-              {status.length > 0 && (
-                <optgroup label="Status">
-                  {status.map((k) => (
-                    <option key={k.kind} value={k.kind}>
-                      {k.label}
-                    </option>
-                  ))}
-                </optgroup>
-              )}
-              {actions.length > 0 && (
-                <optgroup label="Actions (change the server)">
-                  {actions.map((k) => (
-                    <option key={k.kind} value={k.kind}>
-                      {k.label}
-                    </option>
-                  ))}
-                </optgroup>
-              )}
+              {kindGroups
+                .filter((g) => g.kinds.length > 0)
+                .map((g) => (
+                  <optgroup key={g.label} label={g.label}>
+                    {g.kinds.map((k) => (
+                      <option key={k.kind} value={k.kind}>
+                        {k.label}
+                      </option>
+                    ))}
+                  </optgroup>
+                ))}
             </select>
           </div>
           <div>
@@ -225,17 +222,36 @@ function TaskFormModal({
           <div className="rounded-md bg-zinc-50 p-3 text-sm dark:bg-zinc-800/50">
             <div className="text-zinc-700 dark:text-zinc-300">{info.description}</div>
             <div className="mt-1 text-xs text-zinc-500">
-              Playbook: <code className="font-mono">{info.playbook}</code> · category {info.category}
+              {info.playbook ? (
+                <>
+                  Playbook: <code className="font-mono">{info.playbook}</code>
+                </>
+              ) : (
+                "Runs inside the backend – no playbook, no connection to the server"
+              )}{" "}
+              · {groupLabel(info.group)}
             </div>
-            <PlaybookViewer kind={info.kind} playbook={info.playbook} />
+            {info.playbook && <PlaybookViewer kind={info.kind} playbook={info.playbook} />}
           </div>
         )}
-        {info?.category === "action" && (
+        {info?.group === "analyze" && (
+          <div className="flex items-start gap-2 rounded-md border border-violet-300 bg-violet-50 p-3 text-sm text-violet-900 dark:border-violet-700/60 dark:bg-violet-900/20 dark:text-violet-200">
+            <Sparkles className="mt-0.5 size-4 shrink-0" />
+            <span>
+              Uses the LLM configured under{" "}
+              <Link to="/settings" className="font-medium underline">
+                Settings → LLM
+              </Link>{" "}
+              and the log files collected by the “Log files” task. Collected log lines are sent to the LLM provider.
+            </span>
+          </div>
+        )}
+        {info?.changes_server && (
           <div className="flex items-start gap-2 rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-700/60 dark:bg-amber-900/20 dark:text-amber-200">
             <AlertTriangle className="mt-0.5 size-4 shrink-0" />
             <span>
-              This task <strong>changes the server</strong>. It is never part of “run all”; run it from the server page
-              (Run tasks) or here. Only enable “Run periodically” if unattended changes are intended.
+              This task <strong>changes the server</strong>. It only runs when selected explicitly (Run tasks on a server or
+              group, or Run now here) and asks for confirmation. Only enable “Run periodically” if unattended changes are intended.
             </span>
           </div>
         )}
@@ -256,8 +272,32 @@ function TaskFormModal({
         )}
 
         <fieldset>
-          <legend className="label">Target servers</legend>
-          <p className="help mb-2 mt-0">{f.server_ids.length === 0 ? "None selected – the task runs on all servers." : `${f.server_ids.length} selected`}</p>
+          <legend className="label">Targets</legend>
+          <p className="help mb-2 mt-0">
+            {noTargets
+              ? "Nothing selected – the task runs on all servers."
+              : `Runs on ${[f.group_ids.length ? `${f.group_ids.length} group(s)` : "", f.server_ids.length ? `${f.server_ids.length} server(s)` : ""].filter(Boolean).join(" and ")}.`}
+          </p>
+          {groups.length > 0 && (
+            <>
+              <div className="mb-1 text-xs font-medium text-zinc-500">Server groups</div>
+              <div className="mb-2 flex flex-wrap gap-1.5">
+                {groups.map((g) => (
+                  <label
+                    key={g.id}
+                    className={`flex cursor-pointer items-center gap-1.5 rounded-full border px-2.5 py-1 text-sm ${
+                      f.group_ids.includes(g.id) ? "border-blue-500 bg-blue-50 dark:bg-blue-950/40" : "border-zinc-200 dark:border-zinc-700"
+                    }`}
+                  >
+                    <input type="checkbox" className="size-3.5 accent-blue-600" checked={f.group_ids.includes(g.id)} onChange={() => toggleGroup(g.id)} />
+                    {g.name}
+                    <span className="text-xs text-zinc-500">({g.server_ids.length})</span>
+                  </label>
+                ))}
+              </div>
+            </>
+          )}
+          <div className="mb-1 text-xs font-medium text-zinc-500">Servers</div>
           {servers.length === 0 ? (
             <div className="text-sm text-zinc-500">No servers configured yet.</div>
           ) : (
@@ -271,8 +311,12 @@ function TaskFormModal({
               ))}
             </div>
           )}
-          {f.server_ids.length > 0 && (
-            <button type="button" className="mt-1 text-xs text-blue-600 hover:underline dark:text-blue-400" onClick={() => set("server_ids", [])}>
+          {!noTargets && (
+            <button
+              type="button"
+              className="mt-1 text-xs text-blue-600 hover:underline dark:text-blue-400"
+              onClick={() => setF((x) => ({ ...x, server_ids: [], group_ids: [] }))}
+            >
               Clear selection (all servers)
             </button>
           )}
@@ -311,6 +355,9 @@ export function TasksPage() {
   const tasks = useAsync(() => api.listTasks(), [], { refreshMs: 15_000 });
   const kinds = useAsync(() => api.listTaskKinds(), []);
   const servers = useAsync(() => api.listServers(), []);
+  const groups = useAsync(() => api.listGroups(), []);
+  const [filter, setFilter] = useState<TaskGroup | "all">("all");
+  const [confirmRun, setConfirmRun] = useState<Task | null>(null);
   const settings = useThresholds();
   const toast = useToast();
   const [editing, setEditing] = useState<Task | null>(null);
@@ -323,7 +370,15 @@ export function TasksPage() {
   const kindMap = useMemo(() => new Map((kinds.data ?? []).map((k) => [k.kind, k])), [kinds.data]);
   const serverMap = useMemo(() => new Map((servers.data ?? []).map((s) => [s.id, s.name])), [servers.data]);
   const serverList = useMemo(() => [...(servers.data ?? [])].sort((a, b) => a.name.localeCompare(b.name)), [servers.data]);
-  const list = useMemo(() => [...(tasks.data ?? [])].sort((a, b) => a.name.localeCompare(b.name)), [tasks.data]);
+  const groupMap = useMemo(() => new Map((groups.data ?? []).map((g) => [g.id, g.name])), [groups.data]);
+  const groupOrder = (t: Task) => GROUP_ORDER.findIndex((g) => g.id === (kindMap.get(t.kind)?.group ?? "monitoring"));
+  const list = useMemo(
+    () =>
+      [...(tasks.data ?? [])]
+        .filter((t) => filter === "all" || (kindMap.get(t.kind)?.group ?? "monitoring") === filter)
+        .sort((a, b) => groupOrder(a) - groupOrder(b) || a.name.localeCompare(b.name)),
+    [tasks.data, filter, kindMap],
+  );
 
   const runNow = async (t: Task) => {
     setRunningIds((s) => new Set(s).add(t.id));
@@ -362,13 +417,13 @@ export function TasksPage() {
     setFormOpen(true);
   };
 
-  const err = tasks.error ?? kinds.error ?? servers.error;
+  const err = tasks.error ?? kinds.error ?? servers.error ?? groups.error;
 
   return (
     <div>
       <PageHeader
         title="Tasks"
-        subtitle="Data collection jobs (Ansible playbooks) run against your servers"
+        subtitle="Monitoring, maintenance and analysis jobs for your servers and server groups"
         actions={
           <button className="btn-primary" onClick={openNew} disabled={!kinds.data}>
             <Plus className="size-4" /> Add task
@@ -387,6 +442,18 @@ export function TasksPage() {
           />
         </div>
       )}
+      <div className="mb-3 flex flex-wrap gap-1.5">
+        {([{ id: "all", label: "All" }, ...GROUP_ORDER] as { id: TaskGroup | "all"; label: string }[]).map((g) => (
+          <button
+            key={g.id}
+            type="button"
+            className={`rounded-full px-3 py-1 text-sm ${filter === g.id ? "bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900" : "bg-zinc-100 text-zinc-700 hover:bg-zinc-200 dark:bg-zinc-800 dark:text-zinc-300"}`}
+            onClick={() => setFilter(g.id)}
+          >
+            {g.label}
+          </button>
+        ))}
+      </div>
       {tasks.loading && <Spinner />}
       {tasks.data && list.length === 0 && (
         <div className="card">
@@ -412,7 +479,13 @@ export function TasksPage() {
             <tbody>
               {list.map((t) => {
                 const k = kindMap.get(t.kind);
-                const targets = t.server_ids.length === 0 ? "All servers" : t.server_ids.map((id) => serverMap.get(id) ?? `#${id}`).join(", ");
+                const targets =
+                  t.server_ids.length === 0 && t.group_ids.length === 0
+                    ? "All servers"
+                    : [
+                        ...t.group_ids.map((id) => `group ${groupMap.get(id) ?? `#${id}`}`),
+                        ...t.server_ids.map((id) => serverMap.get(id) ?? `#${id}`),
+                      ].join(", ");
                 return (
                   <tr key={t.id} className={t.enabled ? "" : "opacity-60"}>
                     <td>
@@ -421,8 +494,8 @@ export function TasksPage() {
                         {!t.enabled && <span className="rounded bg-zinc-200 px-1.5 py-0.5 text-[10px] uppercase text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400">disabled</span>}
                       </div>
                       <div className="text-xs text-zinc-500">
-                        {k?.label ?? t.kind}
-                        {k ? ` · ${k.playbook}` : ""}
+                        {k ? groupLabel(k.group) : ""} · {k?.label ?? t.kind}
+                        {k?.playbook ? ` · ${k.playbook}` : ""}
                         {t.description ? ` · ${t.description}` : ""}
                       </div>
                     </td>
@@ -453,7 +526,12 @@ export function TasksPage() {
                     </td>
                     <td>
                       <div className="flex items-center justify-end gap-1">
-                        <button className="btn-ghost px-2" onClick={() => runNow(t)} disabled={runningIds.has(t.id)} title="Run now on all target servers">
+                        <button
+                          className="btn-ghost px-2"
+                          onClick={() => (k?.changes_server ? setConfirmRun(t) : void runNow(t))}
+                          disabled={runningIds.has(t.id)}
+                          title="Run now on all target servers"
+                        >
                           <Play className="size-4" />
                           <span className="hidden lg:inline">Run now</span>
                         </button>
@@ -486,6 +564,7 @@ export function TasksPage() {
         open={formOpen}
         task={editing}
         kinds={kinds.data ?? []}
+        groups={groups.data ?? []}
         servers={serverList}
         defaultInterval={settings.default_interval_seconds ?? DEFAULT_SETTINGS.default_interval_seconds}
         onClose={() => setFormOpen(false)}
@@ -505,6 +584,21 @@ export function TasksPage() {
         busy={busy}
         onConfirm={doDelete}
         onClose={() => setDeleting(null)}
+      />
+      <ConfirmDialog
+        open={confirmRun !== null}
+        title="Change the servers?"
+        confirmLabel="Run"
+        message={
+          <>
+            <strong>{confirmRun?.name}</strong> changes the server. Run it now on all its target servers?
+          </>
+        }
+        onConfirm={() => {
+          if (confirmRun) void runNow(confirmRun);
+          setConfirmRun(null);
+        }}
+        onClose={() => setConfirmRun(null)}
       />
       <TaskRunsModal task={runsFor} onClose={() => setRunsFor(null)} />
     </div>

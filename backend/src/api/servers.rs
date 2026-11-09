@@ -1,9 +1,8 @@
 use super::ApiJson;
 use crate::{
-    db::{self, SERVER_COLS},
+    db,
     error::{AppError, AppResult},
-    kinds::TaskKind,
-    models::{Server, ServerInput, ServerRow, TaskRow},
+    models::{Server, ServerInput, ServerRow},
     AppState,
 };
 use axum::{
@@ -12,7 +11,6 @@ use axum::{
     http::StatusCode,
     Json,
 };
-use serde::Deserialize;
 use serde_json::{json, Value};
 
 pub async fn list(State(st): State<AppState>) -> AppResult<Json<Vec<Server>>> {
@@ -39,6 +37,34 @@ async fn check_key(st: &AppState, input: &ServerInput) -> AppResult<()> {
     Ok(())
 }
 
+/// Validate group ids (deduplicated); `None` = leave membership unchanged.
+async fn check_groups(st: &AppState, ids: Option<&[i64]>) -> AppResult<Option<Vec<i64>>> {
+    let Some(ids) = ids else { return Ok(None) };
+    let mut ids = ids.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    if !ids.is_empty() {
+        let (n,): (i64,) = sqlx::query_as("SELECT count(*) FROM server_groups WHERE id = ANY($1)")
+            .bind(&ids)
+            .fetch_one(&st.pool)
+            .await?;
+        if n != ids.len() as i64 {
+            return Err(AppError::BadRequest("unknown group in group_ids".into()));
+        }
+    }
+    Ok(Some(ids))
+}
+
+async fn set_groups(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, server_id: i64, groups: &[i64]) -> AppResult<()> {
+    sqlx::query("DELETE FROM server_group_members WHERE server_id = $1").bind(server_id).execute(&mut **tx).await?;
+    sqlx::query("INSERT INTO server_group_members (group_id, server_id) SELECT unnest($1::bigint[]), $2")
+        .bind(groups)
+        .bind(server_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
 fn non_empty(p: &Option<String>) -> Option<String> {
     p.clone().filter(|p| !p.is_empty())
 }
@@ -52,11 +78,13 @@ pub async fn create(
     if input.auth_method == "password" && password.is_none() {
         return Err(AppError::BadRequest("password is required for password authentication".into()));
     }
-    let row: ServerRow = sqlx::query_as(&format!(
+    let groups = check_groups(&st, input.group_ids.as_deref()).await?;
+    let mut tx = st.pool.begin().await?;
+    let (id,): (i64,) = sqlx::query_as(
         "INSERT INTO servers (name, hostname, port, username, auth_method, password, ssh_key_id,
                               use_become, enabled, description)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING {SERVER_COLS}"
-    ))
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id",
+    )
     .bind(input.name.trim())
     .bind(input.hostname.trim())
     .bind(input.port.unwrap_or(22))
@@ -67,9 +95,13 @@ pub async fn create(
     .bind(input.use_become.unwrap_or(false))
     .bind(input.enabled.unwrap_or(true))
     .bind(input.description.clone().unwrap_or_default())
-    .fetch_one(&st.pool)
+    .fetch_one(&mut *tx)
     .await?;
-    Ok((StatusCode::CREATED, Json(row.into())))
+    if let Some(g) = groups {
+        set_groups(&mut tx, id, &g).await?;
+    }
+    tx.commit().await?;
+    Ok((StatusCode::CREATED, Json(load(&st, id).await?.into())))
 }
 
 pub async fn update(
@@ -84,12 +116,14 @@ pub async fn update(
     if input.auth_method == "password" && password.is_none() {
         return Err(AppError::BadRequest("password is required for password authentication".into()));
     }
-    let row: ServerRow = sqlx::query_as(&format!(
+    let groups = check_groups(&st, input.group_ids.as_deref()).await?;
+    let mut tx = st.pool.begin().await?;
+    sqlx::query(
         "UPDATE servers SET name = $2, hostname = $3, port = $4, username = $5, auth_method = $6,
                 password = $7, ssh_key_id = $8, use_become = $9, enabled = $10, description = $11,
                 updated_at = now()
-         WHERE id = $1 RETURNING {SERVER_COLS}"
-    ))
+         WHERE id = $1",
+    )
     .bind(id)
     .bind(input.name.trim())
     .bind(input.hostname.trim())
@@ -101,9 +135,13 @@ pub async fn update(
     .bind(input.use_become.unwrap_or(false))
     .bind(input.enabled.unwrap_or(true))
     .bind(input.description.clone().unwrap_or_default())
-    .fetch_one(&st.pool)
+    .execute(&mut *tx)
     .await?;
-    Ok(Json(row.into()))
+    if let Some(g) = groups {
+        set_groups(&mut tx, id, &g).await?;
+    }
+    tx.commit().await?;
+    Ok(Json(load(&st, id).await?.into()))
 }
 
 pub async fn delete(State(st): State<AppState>, Path(id): Path<i64>) -> AppResult<StatusCode> {
@@ -126,47 +164,14 @@ pub async fn test(State(st): State<AppState>, Path(id): Path<i64>) -> AppResult<
     Ok(Json(json!({ "success": success, "message": message })))
 }
 
-#[derive(Deserialize, Default)]
-struct RunBody {
-    /// Tasks to run; omitted = all enabled monitoring tasks of the server
-    /// (tasks that change the server, like updates, only run when selected).
-    task_ids: Option<Vec<i64>>,
-}
-
+/// Run tasks on this server: the selection in `task_ids`, or all enabled
+/// monitoring tasks (maintenance and analysis only run when selected).
 pub async fn run_all(State(st): State<AppState>, Path(id): Path<i64>, body: Bytes) -> AppResult<Json<Value>> {
-    let body: RunBody = if body.iter().all(u8::is_ascii_whitespace) {
-        RunBody::default()
-    } else {
-        serde_json::from_slice(&body).map_err(|e| AppError::BadRequest(format!("invalid body: {e}")))?
-    };
+    let body = super::groups::parse_run_body(&body)?;
     let server = load(&st, id).await?;
     let tasks = db::task_rows(&st.pool).await?;
-    let selected: Vec<TaskRow> = match body.task_ids {
-        None => tasks
-            .into_iter()
-            .filter(|t| t.enabled && t.applies_to(server.id))
-            .filter(|t| !t.kind.parse::<TaskKind>().is_ok_and(|k| k.is_action()))
-            .collect(),
-        Some(ids) => {
-            if ids.is_empty() {
-                return Err(AppError::BadRequest("no tasks selected".into()));
-            }
-            let mut out = Vec::new();
-            for tid in ids {
-                let t = tasks
-                    .iter()
-                    .find(|t| t.id == tid)
-                    .ok_or_else(|| AppError::NotFound(format!("task {tid} not found")))?;
-                if !t.applies_to(server.id) {
-                    return Err(AppError::BadRequest(format!("task '{}' is not assigned to this server", t.name)));
-                }
-                if !out.iter().any(|o: &TaskRow| o.id == t.id) {
-                    out.push(t.clone());
-                }
-            }
-            out
-        }
-    };
-    let queued = selected.into_iter().filter(|t| st.executor.spawn(t.clone(), server.clone())).count();
+    let servers = [server];
+    let selected = super::groups::select_tasks(&tasks, body.task_ids.as_deref(), &servers)?;
+    let queued = super::groups::queue(&st, &selected, &servers);
     Ok(Json(json!({ "queued": queued })))
 }

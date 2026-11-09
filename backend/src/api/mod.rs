@@ -1,6 +1,7 @@
 //! HTTP API (see docs/API.md).
 
 mod data;
+mod groups;
 mod keys;
 mod mutes;
 mod servers;
@@ -59,6 +60,10 @@ pub fn api_router() -> Router<AppState> {
         .route("/servers", get(servers::list).post(servers::create))
         .route("/servers/{id}", get(servers::get).put(servers::update).delete(servers::delete))
         .route("/servers/{id}/test", post(servers::test))
+        // server groups
+        .route("/groups", get(groups::list).post(groups::create))
+        .route("/groups/{id}", get(groups::get).put(groups::update).delete(groups::delete))
+        .route("/groups/{id}/run", post(groups::run))
         .route("/servers/{id}/run", post(servers::run_all))
         .route("/servers/{id}/status", get(data::server_status))
         .route("/servers/{id}/results", get(data::results))
@@ -76,6 +81,8 @@ pub fn api_router() -> Router<AppState> {
         .route("/runs/{id}", get(data::run))
         .route("/status", get(data::status_all))
         .route("/settings", get(settings::get).put(settings::put))
+        .route("/settings/llm", get(settings::get_llm).put(settings::put_llm))
+        .route("/settings/llm/test", post(settings::test_llm))
         .fallback(api_not_found)
 }
 

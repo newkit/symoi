@@ -1,19 +1,38 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, ChevronDown, Play } from "lucide-react";
+import { AlertTriangle, ChevronDown, Play, Sparkles } from "lucide-react";
 import { api, errorMessage } from "../api/client";
-import type { Task, TaskKindInfo } from "../api/types";
+import type { Group, Server, Task, TaskKindInfo } from "../api/types";
 import { formatDuration } from "../lib/format";
-import { CATEGORY_ORDER, applicableTasks, defaultSelection, selectedActions, taskCategory } from "../lib/runSelection";
+import { GROUP_ORDER, applicableTasks, defaultSelection, kindInfo, selectGroup, selectedActions, taskGroup } from "../lib/runSelection";
 import { ConfirmDialog } from "./Modal";
 import { useToast } from "./Toast";
 import { ErrorBox, Spinner } from "./ui";
 
+export type RunTarget =
+  | { type: "server"; server: Server }
+  | { type: "group"; group: Group; servers: Server[] };
+
+function targetName(t: RunTarget): string {
+  return t.type === "server" ? t.server.name : `group ${t.group.name}`;
+}
+
+/** What a task that changes the server will do (for the confirmation). */
+function actionDescription(t: Task): string {
+  if (t.kind === "upgrade") {
+    return `installs all outstanding package updates${t.parameters.autoremove === true ? ", removes unneeded packages" : ""}${
+      t.parameters.reboot_if_required === true ? " and reboots if required" : ""
+    }`;
+  }
+  if (t.kind === "reboot") return t.parameters.only_if_required === true ? "reboots the server if a reboot is required" : "reboots the server";
+  return "changes the server";
+}
+
 /**
- * "Run tasks" dropdown on the server page: choose which tasks to run now.
- * Monitoring tasks are preselected; tasks that change the server (e.g. the
- * server update) must be selected explicitly and are confirmed first.
+ * "Run tasks" dropdown for a server or a server group. Monitoring tasks are
+ * preselected; maintenance (changes the server) and analysis tasks must be
+ * selected explicitly – maintenance is confirmed first.
  */
-export function RunTasksMenu({ serverId, serverName, onQueued }: { serverId: number; serverName: string; onQueued: () => void }) {
+export function RunTasksMenu({ target, onQueued, compact = false }: { target: RunTarget; onQueued?: () => void; compact?: boolean }) {
   const toast = useToast();
   const ref = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
@@ -24,6 +43,9 @@ export function RunTasksMenu({ serverId, serverName, onQueued }: { serverId: num
   const [confirming, setConfirming] = useState(false);
   const [running, setRunning] = useState(false);
 
+  const servers = target.type === "server" ? [target.server] : target.servers.filter((s) => target.group.server_ids.includes(s.id));
+  const serversKey = servers.map((s) => `${s.id}:${s.group_ids.join(",")}`).join("|");
+
   // (re)load tasks whenever the menu is opened
   useEffect(() => {
     if (!open) return;
@@ -32,7 +54,7 @@ export function RunTasksMenu({ serverId, serverName, onQueued }: { serverId: num
     Promise.all([api.listTasks(), api.listTaskKinds()])
       .then(([all, k]) => {
         if (cancelled) return;
-        const mine = applicableTasks(all, serverId);
+        const mine = applicableTasks(all, servers);
         setTasks(mine);
         setKinds(k);
         setSelected(defaultSelection(mine, k));
@@ -41,7 +63,7 @@ export function RunTasksMenu({ serverId, serverName, onQueued }: { serverId: num
     return () => {
       cancelled = true;
     };
-  }, [open, serverId]);
+  }, [open, serversKey]);
 
   useEffect(() => {
     if (!open || confirming) return;
@@ -57,10 +79,11 @@ export function RunTasksMenu({ serverId, serverName, onQueued }: { serverId: num
   }, [open, confirming]);
 
   const groups = useMemo(
-    () => CATEGORY_ORDER.map((c) => ({ ...c, tasks: (tasks ?? []).filter((t) => taskCategory(t, kinds) === c.id) })).filter((g) => g.tasks.length > 0),
+    () => GROUP_ORDER.map((g) => ({ ...g, tasks: (tasks ?? []).filter((t) => taskGroup(t, kinds) === g.id) })).filter((g) => g.tasks.length > 0),
     [tasks, kinds],
   );
   const actions = tasks ? selectedActions(tasks, kinds, selected) : [];
+  const analyzing = (tasks ?? []).some((t) => selected.has(t.id) && taskGroup(t, kinds) === "analyze");
 
   const toggle = (id: number) =>
     setSelected((s) => {
@@ -73,11 +96,17 @@ export function RunTasksMenu({ serverId, serverName, onQueued }: { serverId: num
   const run = async () => {
     setRunning(true);
     try {
-      const r = await api.runServer(serverId, [...selected]);
-      toast.success(`Queued ${r.queued} task run${r.queued === 1 ? "" : "s"}${r.queued < selected.size ? " (others are already running)" : ""}`);
+      const ids = [...selected];
+      if (target.type === "server") {
+        const r = await api.runServer(target.server.id, ids);
+        toast.success(`Queued ${r.queued} task run${r.queued === 1 ? "" : "s"}${r.queued < ids.length ? " (others are already running)" : ""}`);
+      } else {
+        const r = await api.runGroup(target.group.id, ids);
+        toast.success(`Queued ${r.queued} task run${r.queued === 1 ? "" : "s"} on ${r.servers} server${r.servers === 1 ? "" : "s"}`);
+      }
       setConfirming(false);
       setOpen(false);
-      onQueued();
+      onQueued?.();
     } catch (e) {
       toast.error(errorMessage(e));
     } finally {
@@ -86,14 +115,23 @@ export function RunTasksMenu({ serverId, serverName, onQueued }: { serverId: num
   };
 
   const start = () => (actions.length > 0 ? setConfirming(true) : void run());
+  const empty = target.type === "group" && servers.length === 0;
 
   return (
     <div ref={ref} className="relative inline-block">
-      <button type="button" className="btn-primary" onClick={() => setOpen((o) => !o)} aria-haspopup="dialog" aria-expanded={open}>
-        <Play className="size-4" /> Run tasks <ChevronDown className="size-3.5" />
+      <button
+        type="button"
+        className={compact ? "btn-secondary px-2 py-1 text-xs" : "btn-primary"}
+        onClick={() => setOpen((o) => !o)}
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        disabled={empty}
+        title={empty ? "The group has no servers" : undefined}
+      >
+        <Play className={compact ? "size-3.5" : "size-4"} /> Run tasks <ChevronDown className="size-3.5" />
       </button>
       {open && (
-        <div role="dialog" aria-label="Select tasks to run" className="absolute right-0 z-30 mt-1 w-80 rounded-md border border-zinc-200 bg-white text-sm shadow-lg dark:border-zinc-700 dark:bg-zinc-900">
+        <div role="dialog" aria-label="Select tasks to run" className="absolute right-0 z-30 mt-1 w-80 rounded-md border border-zinc-200 bg-white text-left text-sm shadow-lg dark:border-zinc-700 dark:bg-zinc-900">
           {error && (
             <div className="p-3">
               <ErrorBox error={error} />
@@ -104,30 +142,38 @@ export function RunTasksMenu({ serverId, serverName, onQueued }: { serverId: num
               <Spinner label="Loading tasks…" />
             </div>
           )}
-          {tasks && tasks.length === 0 && <div className="p-3 text-zinc-500">No tasks are assigned to this server.</div>}
+          {tasks && tasks.length === 0 && <div className="p-3 text-zinc-500">No tasks apply to {targetName(target)}.</div>}
           {tasks && tasks.length > 0 && (
             <>
-              <div className="flex items-center justify-between gap-2 border-b border-zinc-200 px-3 py-2 text-xs dark:border-zinc-700">
-                <span className="font-medium text-zinc-600 dark:text-zinc-300">Run on {serverName}</span>
-                <span className="flex gap-2">
-                  <button type="button" className="text-sky-700 hover:underline dark:text-sky-300" onClick={() => setSelected(defaultSelection(tasks, kinds))}>
-                    Monitoring
-                  </button>
+              <div className="space-y-1.5 border-b border-zinc-200 px-3 py-2 text-xs dark:border-zinc-700">
+                <div className="font-medium text-zinc-600 dark:text-zinc-300">
+                  Run on {targetName(target)}
+                  {target.type === "group" && ` (${servers.length} server${servers.length === 1 ? "" : "s"})`}
+                </div>
+                <div className="flex flex-wrap gap-x-3 gap-y-1">
+                  {groups.map((g) => (
+                    <button key={g.id} type="button" className="text-sky-700 hover:underline dark:text-sky-300" onClick={() => setSelected(selectGroup(tasks, kinds, g.id))} title={`Select all enabled ${g.label.toLowerCase()} tasks`}>
+                      {g.label}
+                    </button>
+                  ))}
                   <button type="button" className="text-sky-700 hover:underline dark:text-sky-300" onClick={() => setSelected(new Set())}>
                     None
                   </button>
-                </span>
+                </div>
               </div>
               <div className="max-h-80 overflow-y-auto py-1">
                 {groups.map((g) => (
                   <fieldset key={g.id} className="px-3 py-1">
-                    <legend className="py-1 text-[11px] font-semibold uppercase tracking-wide text-zinc-400">{g.label}</legend>
+                    <legend className="py-1 text-[11px] font-semibold uppercase tracking-wide text-zinc-400">
+                      {g.label} <span className="font-normal normal-case tracking-normal">– {g.hint}</span>
+                    </legend>
                     {g.tasks.map((t) => (
                       <label key={t.id} className="flex cursor-pointer items-start gap-2 rounded px-1 py-1 hover:bg-zinc-50 dark:hover:bg-zinc-800/60">
                         <input type="checkbox" className="mt-0.5" checked={selected.has(t.id)} onChange={() => toggle(t.id)} />
                         <span className="min-w-0 flex-1">
                           <span className="flex items-center gap-1">
-                            {g.id === "action" && <AlertTriangle className="size-3.5 shrink-0 text-amber-500" aria-label="changes the server" />}
+                            {kindInfo(t, kinds)?.changes_server && <AlertTriangle className="size-3.5 shrink-0 text-amber-500" aria-label="changes the server" />}
+                            {g.id === "analyze" && <Sparkles className="size-3.5 shrink-0 text-violet-500" aria-label="LLM analysis" />}
                             <span className="truncate">{t.name}</span>
                             {!t.enabled && <span className="rounded bg-zinc-200 px-1 text-[10px] uppercase text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400">disabled</span>}
                           </span>
@@ -138,6 +184,11 @@ export function RunTasksMenu({ serverId, serverName, onQueued }: { serverId: num
                   </fieldset>
                 ))}
               </div>
+              {analyzing && (
+                <p className="border-t border-zinc-200 px-3 py-2 text-xs text-zinc-500 dark:border-zinc-700">
+                  Log analysis sends collected log lines to the LLM provider configured in Settings.
+                </p>
+              )}
               <div className="flex items-center justify-end gap-2 border-t border-zinc-200 px-3 py-2 dark:border-zinc-700">
                 <button type="button" className="btn-secondary" onClick={() => setOpen(false)}>
                   Cancel
@@ -158,20 +209,13 @@ export function RunTasksMenu({ serverId, serverName, onQueued }: { serverId: num
         message={
           <div className="space-y-2">
             <p>
-              The selection contains task{actions.length === 1 ? "" : "s"} that change <strong>{serverName}</strong>:
+              The selection contains task{actions.length === 1 ? "" : "s"} that change{" "}
+              <strong>{target.type === "server" ? target.server.name : `${servers.length} server${servers.length === 1 ? "" : "s"} of group ${target.group.name}`}</strong>:
             </p>
             <ul className="list-disc pl-5">
               {actions.map((t) => (
                 <li key={t.id}>
-                  <strong>{t.name}</strong>
-                  {t.kind === "upgrade" && (
-                    <>
-                      {" "}
-                      – installs all outstanding package updates
-                      {t.parameters.autoremove === true ? ", removes unneeded packages" : ""}
-                      {t.parameters.reboot_if_required === true ? " and reboots the server if required" : ""}
-                    </>
-                  )}
+                  <strong>{t.name}</strong> – {actionDescription(t)}
                 </li>
               ))}
             </ul>

@@ -1,30 +1,44 @@
-import type { Task, TaskKindInfo } from "../api/types";
+import type { Server, Task, TaskGroup, TaskKindInfo } from "../api/types";
 
-export type TaskCategory = TaskKindInfo["category"];
-
-export function taskCategory(task: Task, kinds: TaskKindInfo[]): TaskCategory {
-  return kinds.find((k) => k.kind === task.kind)?.category ?? "status";
+export function kindInfo(task: Task, kinds: TaskKindInfo[]): TaskKindInfo | undefined {
+  return kinds.find((k) => k.kind === task.kind);
 }
 
-/** Tasks assigned to the server (no explicit servers = all servers), sorted by name. */
-export function applicableTasks(tasks: Task[], serverId: number): Task[] {
-  return tasks
-    .filter((t) => t.server_ids.length === 0 || t.server_ids.includes(serverId))
-    .sort((a, b) => a.name.localeCompare(b.name));
+export function taskGroup(task: Task, kinds: TaskKindInfo[]): TaskGroup {
+  return kindInfo(task, kinds)?.group ?? "monitoring";
 }
 
-/** Default selection: enabled monitoring tasks – never actions that change the server. */
+/** Does the task apply to the server? No targets = all servers; else listed servers or members of listed groups. */
+export function taskAppliesTo(task: Task, server: Pick<Server, "id" | "group_ids">): boolean {
+  if (task.server_ids.length === 0 && task.group_ids.length === 0) return true;
+  return task.server_ids.includes(server.id) || task.group_ids.some((g) => server.group_ids.includes(g));
+}
+
+/** Tasks that apply to at least one of the servers, sorted by name. */
+export function applicableTasks(tasks: Task[], servers: Pick<Server, "id" | "group_ids">[]): Task[] {
+  return tasks.filter((t) => servers.some((s) => taskAppliesTo(t, s))).sort((a, b) => a.name.localeCompare(b.name));
+}
+
+/** Enabled tasks of one task group (the "Monitoring" preset is the default selection). */
+export function selectGroup(tasks: Task[], kinds: TaskKindInfo[], group: TaskGroup): Set<number> {
+  return new Set(tasks.filter((t) => t.enabled && taskGroup(t, kinds) === group).map((t) => t.id));
+}
+
 export function defaultSelection(tasks: Task[], kinds: TaskKindInfo[]): Set<number> {
-  return new Set(tasks.filter((t) => t.enabled && taskCategory(t, kinds) !== "action").map((t) => t.id));
+  return selectGroup(tasks, kinds, "monitoring");
 }
 
 /** Selected tasks that change the server (need a confirmation). */
 export function selectedActions(tasks: Task[], kinds: TaskKindInfo[], selected: Set<number>): Task[] {
-  return tasks.filter((t) => selected.has(t.id) && taskCategory(t, kinds) === "action");
+  return tasks.filter((t) => selected.has(t.id) && (kindInfo(t, kinds)?.changes_server ?? false));
 }
 
-export const CATEGORY_ORDER: { id: TaskCategory; label: string }[] = [
-  { id: "health", label: "Health" },
-  { id: "status", label: "Status" },
-  { id: "action", label: "Actions (change the server)" },
+export const GROUP_ORDER: { id: TaskGroup; label: string; hint: string }[] = [
+  { id: "monitoring", label: "Monitoring", hint: "collects health and status data" },
+  { id: "maintenance", label: "Maintenance", hint: "changes the server" },
+  { id: "analyze", label: "Analyze", hint: "evaluates collected data with an LLM" },
 ];
+
+export function groupLabel(g: TaskGroup): string {
+  return GROUP_ORDER.find((x) => x.id === g)?.label ?? g;
+}

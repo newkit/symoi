@@ -16,8 +16,9 @@ import { CpuTab, DiskTab, IoTab, MemoryTab, NetworkTab } from "./HealthTabs";
 import { OsTab, PackagesTab, UpdatesTab } from "./InfoTabs";
 import { LogsTab } from "./LogsTab";
 import { RunsTab } from "./RunsTab";
+import { AnalysisTab } from "./AnalysisTab";
 
-export type TabId = "overview" | "cpu" | "memory" | "io" | "disk" | "network" | "os" | "packages" | "updates" | "logs" | "runs";
+export type TabId = "overview" | "cpu" | "memory" | "io" | "disk" | "network" | "os" | "packages" | "updates" | "logs" | "analysis" | "runs";
 
 const TABS: { id: TabId; label: string }[] = [
   { id: "overview", label: "Overview" },
@@ -30,6 +31,7 @@ const TABS: { id: TabId; label: string }[] = [
   { id: "packages", label: "Packages" },
   { id: "updates", label: "Updates" },
   { id: "logs", label: "Logs" },
+  { id: "analysis", label: "Analysis" },
   { id: "runs", label: "Task runs" },
 ];
 
@@ -193,7 +195,7 @@ export function ServerDetailPage() {
             {!d.mutes.some((m) => m.category === MUTE_ALL) && (
               <MuteMenu label="Mute all alarms" durations={t.mute_durations_seconds} onMute={(s) => void mute(MUTE_ALL, s)} disabled={muting} />
             )}
-            <RunTasksMenu serverId={serverId} serverName={d.server.name} onQueued={() => window.setTimeout(() => void res.reload(), 3000)} />
+            <RunTasksMenu target={{ type: "server", server: d.server }} onQueued={() => window.setTimeout(() => void res.reload(), 3000)} />
           </div>
         </div>
         {(d.issues.length > 0 || d.mutes.length > 0) && (
@@ -236,6 +238,7 @@ export function ServerDetailPage() {
       {tab === "packages" && <PackagesTab {...props} />}
       {tab === "updates" && <UpdatesTab {...props} />}
       {tab === "logs" && <LogsTab {...props} />}
+      {tab === "analysis" && <AnalysisTab {...props} />}
       {tab === "runs" && <RunsTab {...props} />}
     </div>
   );

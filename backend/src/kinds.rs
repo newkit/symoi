@@ -17,10 +17,24 @@ pub enum TaskKind {
     Updates,
     Logs,
     Upgrade,
+    Reboot,
+    LogAnalysis,
+}
+
+/// Task groups: what a task is for (shown and selectable as a group in the UI).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskGroup {
+    /// Collects data (health + status); the default selection.
+    Monitoring,
+    /// Changes the server (update, reboot); always explicit, with confirmation.
+    Maintenance,
+    /// Evaluates collected data (log analysis with an LLM).
+    Analyze,
 }
 
 impl TaskKind {
-    pub const ALL: [TaskKind; 10] = [
+    pub const ALL: [TaskKind; 12] = [
         TaskKind::Cpu,
         TaskKind::Memory,
         TaskKind::IoPressure,
@@ -31,6 +45,8 @@ impl TaskKind {
         TaskKind::Updates,
         TaskKind::Logs,
         TaskKind::Upgrade,
+        TaskKind::Reboot,
+        TaskKind::LogAnalysis,
     ];
 
     pub fn as_str(&self) -> &'static str {
@@ -45,26 +61,46 @@ impl TaskKind {
             TaskKind::Updates => "updates",
             TaskKind::Logs => "logs",
             TaskKind::Upgrade => "upgrade",
+            TaskKind::Reboot => "reboot",
+            TaskKind::LogAnalysis => "log_analysis",
         }
     }
 
+    /// Playbook file; `None` for kinds that run inside the backend.
+    pub fn playbook_file(&self) -> Option<String> {
+        (!self.is_internal()).then(|| format!("{}.yml", self.as_str()))
+    }
+
     pub fn playbook(&self) -> String {
-        format!("{}.yml", self.as_str())
+        self.playbook_file().unwrap_or_default()
+    }
+
+    /// Runs inside the backend (no ansible, no connection to the server).
+    pub fn is_internal(&self) -> bool {
+        matches!(self, TaskKind::LogAnalysis)
+    }
+
+    pub fn group(&self) -> TaskGroup {
+        match self {
+            TaskKind::Upgrade | TaskKind::Reboot => TaskGroup::Maintenance,
+            TaskKind::LogAnalysis => TaskGroup::Analyze,
+            _ => TaskGroup::Monitoring,
+        }
     }
 
     /// Tasks that change the server (instead of only collecting data). They
     /// are never part of "run all" and the seeded task is not periodic.
     pub fn is_action(&self) -> bool {
-        matches!(self, TaskKind::Upgrade)
+        self.group() == TaskGroup::Maintenance
     }
 
+    /// Finer classification: health / status (monitoring), maintenance, analyze.
     pub fn category(&self) -> &'static str {
-        if self.is_action() {
-            "action"
-        } else if self.is_health() {
-            "health"
-        } else {
-            "status"
+        match self.group() {
+            TaskGroup::Maintenance => "maintenance",
+            TaskGroup::Analyze => "analyze",
+            TaskGroup::Monitoring if self.is_health() => "health",
+            TaskGroup::Monitoring => "status",
         }
     }
 
@@ -72,6 +108,8 @@ impl TaskKind {
     pub fn timeout(&self) -> Option<std::time::Duration> {
         match self {
             TaskKind::Upgrade => Some(std::time::Duration::from_secs(3600)),
+            // waits for the server to come back (reboot_timeout_seconds <= 1800)
+            TaskKind::Reboot => Some(std::time::Duration::from_secs(2100)),
             _ => None,
         }
     }
@@ -95,6 +133,8 @@ impl TaskKind {
             TaskKind::Updates => "Outstanding updates",
             TaskKind::Logs => "Log files",
             TaskKind::Upgrade => "Update server",
+            TaskKind::Reboot => "Reboot server",
+            TaskKind::LogAnalysis => "Log analysis (LLM)",
         }
     }
 
@@ -109,14 +149,17 @@ impl TaskKind {
             TaskKind::Packages => "List of installed packages (ansible package_facts).",
             TaskKind::Updates => "Upgradable packages and packages that can be auto-removed (apt/dnf/yum/zypper).",
             TaskKind::Logs => "Transfer log files and the systemd journal, store and analyze them for errors and warnings.",
+            TaskKind::Reboot => "Reboot the server and wait until it is back. Changes the server! Needs sudo/become or root. Optionally only if a reboot is required (e.g. after a kernel update).",
+            TaskKind::LogAnalysis => "Let the configured LLM (Settings) analyze the log files collected in a period for suspicious or erroneous behavior. Uses already collected logs – no connection to the server; log lines are sent to the LLM provider.",
             TaskKind::Upgrade => "Install all outstanding package updates (apt/dnf/yum/zypper). Changes the server! Needs sudo/become or root. Optionally removes unneeded packages and reboots if required.",
         }
     }
 
     /// Default interval for seeded tasks (`None` = global default).
-    /// Whether the seeded default task runs periodically.
+    /// Whether the seeded default task runs periodically: monitoring only
+    /// (maintenance changes servers, analysis needs a configured LLM).
     pub fn seed_periodic(&self) -> bool {
-        !self.is_action()
+        self.group() == TaskGroup::Monitoring
     }
 
     pub fn seed_interval(&self) -> Option<i32> {
@@ -149,6 +192,20 @@ impl TaskKind {
                     "Also collect journal entries with priority warning or higher."),
                 ParamSpec::new("journal_lines", "Journal lines", ParamType::Number, json!(2000),
                     "Number of most recent journal entries to collect."),
+            ],
+            TaskKind::Reboot => vec![
+                ParamSpec::new("only_if_required", "Only if required", ParamType::Boolean, json!(false),
+                    "Reboot only when the system reports that a reboot is required (e.g. after a kernel update)."),
+                ParamSpec::new("reboot_timeout_seconds", "Wait for the server (seconds)", ParamType::Number, json!(900),
+                    "How long to wait for the server to come back (60–1800)."),
+            ],
+            TaskKind::LogAnalysis => vec![
+                ParamSpec::new("period_hours", "Period (hours)", ParamType::Number, json!(24),
+                    "Analyze the log files collected in the last N hours (1–720)."),
+                ParamSpec::new("only_flagged", "Only flagged lines", ParamType::Boolean, json!(true),
+                    "Send only lines the built-in analyzer flagged as error/warning (smaller, cheaper). Off = all lines (within the size limit from Settings)."),
+                ParamSpec::new("log_paths", "Log files", ParamType::StringList, json!([]),
+                    "Restrict to these collected log paths (e.g. /var/log/syslog, journalctl); empty = all."),
             ],
             TaskKind::Upgrade => vec![
                 ParamSpec::new("refresh_cache", "Refresh package cache", ParamType::Boolean, json!(true),
@@ -203,6 +260,8 @@ impl TaskKind {
             TaskKind::Updates => norm::<UpdatesData>(v),
             TaskKind::Logs => norm::<LogsPlaybookOutput>(v),
             TaskKind::Upgrade => norm::<UpgradeData>(v),
+            TaskKind::Reboot => norm::<RebootData>(v),
+            TaskKind::LogAnalysis => norm::<LogAnalysisData>(v),
         }
     }
 }
@@ -232,6 +291,24 @@ fn validate_value(key: &str, v: &Value) -> Result<(), String> {
         "max_bytes" => {
             if !(1024..=50 * 1024 * 1024).contains(&v.as_i64().unwrap_or(0)) {
                 return Err("max_bytes must be between 1024 and 52428800".into());
+            }
+        }
+        "reboot_timeout_seconds" => {
+            if !(60..=1800).contains(&v.as_i64().unwrap_or(0)) {
+                return Err("reboot_timeout_seconds must be between 60 and 1800".into());
+            }
+        }
+        "period_hours" => {
+            if !(1..=720).contains(&v.as_i64().unwrap_or(0)) {
+                return Err("period_hours must be between 1 and 720".into());
+            }
+        }
+        "log_paths" => {
+            for p in v.as_array().into_iter().flatten() {
+                let s = p.as_str().unwrap_or_default();
+                if !(s.starts_with('/') || s == "journalctl") || s.contains('\0') || s.contains('\n') {
+                    return Err(format!("log path '{s}' must be an absolute path or 'journalctl'"));
+                }
             }
         }
         "journal_lines" => {
@@ -330,9 +407,13 @@ impl ParamSpec {
 pub struct TaskKindInfo {
     pub kind: TaskKind,
     pub label: &'static str,
+    pub group: TaskGroup,
     pub category: &'static str,
+    /// Changes the server – needs an explicit selection and confirmation.
+    pub changes_server: bool,
     pub description: &'static str,
-    pub playbook: String,
+    /// `None` for kinds that run inside the backend (log analysis).
+    pub playbook: Option<String>,
     pub params: Vec<ParamSpec>,
 }
 
@@ -342,9 +423,11 @@ pub fn kind_infos() -> Vec<TaskKindInfo> {
         .map(|k| TaskKindInfo {
             kind: *k,
             label: k.label(),
+            group: k.group(),
             category: k.category(),
+            changes_server: k.is_action(),
             description: k.description(),
-            playbook: k.playbook(),
+            playbook: k.playbook_file(),
             params: k.params(),
         })
         .collect()
@@ -481,6 +564,50 @@ pub struct UpgradeData {
     pub boot_id: String,
 }
 
+/// Output of reboot.yml.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RebootData {
+    pub rebooted: bool,
+    /// The system reported that a reboot is required (before rebooting).
+    pub reboot_required: bool,
+    pub boot_id_before: String,
+    pub boot_id_after: String,
+    /// Seconds until the server was reachable again.
+    pub elapsed_seconds: Option<u64>,
+}
+
+/// Result of the log analysis (produced by the backend, not a playbook).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LogAnalysisData {
+    pub period_hours: u32,
+    pub from: String,
+    pub to: String,
+    pub provider: String,
+    pub model: String,
+    /// Log files (paths) included in the analysis.
+    pub files: Vec<String>,
+    pub input_lines: usize,
+    pub input_chars: usize,
+    /// The input was cut to the configured size limit (newest lines kept).
+    pub truncated: bool,
+    /// ok | warning | critical
+    pub severity: String,
+    pub summary: String,
+    pub findings: Vec<LogAnalysisFinding>,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LogAnalysisFinding {
+    /// info | warning | critical
+    pub severity: String,
+    pub title: String,
+    pub description: String,
+    pub evidence: Vec<String>,
+    pub recommendation: String,
+}
+
 /// Raw output of logs.yml (before the backend stores the files).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LogsPlaybookOutput {
@@ -534,16 +661,21 @@ mod tests {
     fn every_kind_has_a_playbook_file() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../ansible/playbooks");
         for k in TaskKind::ALL {
-            assert!(dir.join(k.playbook()).is_file(), "missing playbook {}", k.playbook());
+            match k.playbook_file() {
+                Some(f) => assert!(dir.join(&f).is_file(), "missing playbook {f}"),
+                None => assert!(k.is_internal()),
+            }
         }
     }
 
     #[test]
     fn upgrade_is_an_action_with_safe_defaults() {
         assert!(TaskKind::Upgrade.is_action());
-        assert_eq!(TaskKind::Upgrade.category(), "action");
+        assert_eq!(TaskKind::Upgrade.category(), "maintenance");
         assert!(!TaskKind::Upgrade.seed_periodic());
-        assert!(TaskKind::ALL.iter().filter(|k| **k != TaskKind::Upgrade).all(|k| !k.is_action() && k.seed_periodic()));
+        let maintenance = [TaskKind::Upgrade, TaskKind::Reboot];
+        assert!(maintenance.iter().all(|k| k.is_action() && !k.seed_periodic()));
+        assert!(TaskKind::ALL.iter().filter(|k| !maintenance.contains(k)).all(|k| !k.is_action()));
         assert_eq!(
             TaskKind::Upgrade.sanitize_params(&Value::Null).unwrap(),
             json!({"refresh_cache": true, "autoremove": false, "reboot_if_required": false})
@@ -552,6 +684,34 @@ mod tests {
         let out = json!({"pkg_mgr": "apt", "upgraded": [{"name": "bash", "version": "5.2", "repo": "x"}],
                          "removed": [], "remaining": 0, "reboot_required": true, "rebooted": false, "boot_id": "b"});
         assert!(TaskKind::Upgrade.normalize_output(out).is_ok());
+    }
+
+    #[test]
+    fn groups_and_categories() {
+        assert_eq!(TaskKind::Cpu.group(), TaskGroup::Monitoring);
+        assert_eq!(TaskKind::Cpu.category(), "health");
+        assert_eq!(TaskKind::Logs.category(), "status");
+        assert_eq!(TaskKind::Reboot.category(), "maintenance");
+        assert_eq!(TaskKind::LogAnalysis.group(), TaskGroup::Analyze);
+        assert_eq!(TaskKind::LogAnalysis.category(), "analyze");
+        assert!(TaskKind::LogAnalysis.is_internal());
+        assert_eq!(TaskKind::LogAnalysis.playbook_file(), None);
+        assert!(!TaskKind::LogAnalysis.seed_periodic(), "needs a configured LLM first");
+        assert!(!TaskKind::LogAnalysis.is_action());
+    }
+
+    #[test]
+    fn new_kind_params() {
+        assert_eq!(
+            TaskKind::Reboot.sanitize_params(&Value::Null).unwrap(),
+            json!({"only_if_required": false, "reboot_timeout_seconds": 900})
+        );
+        assert!(TaskKind::Reboot.sanitize_params(&json!({"reboot_timeout_seconds": 10})).is_err());
+        let p = TaskKind::LogAnalysis.sanitize_params(&json!({"log_paths": "/var/log/syslog\njournalctl"})).unwrap();
+        assert_eq!(p["log_paths"], json!(["/var/log/syslog", "journalctl"]));
+        assert_eq!(p["period_hours"], json!(24));
+        assert!(TaskKind::LogAnalysis.sanitize_params(&json!({"log_paths": ["relative"]})).is_err());
+        assert!(TaskKind::LogAnalysis.sanitize_params(&json!({"period_hours": 0})).is_err());
     }
 
     #[test]

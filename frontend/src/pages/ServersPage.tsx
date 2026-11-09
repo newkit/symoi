@@ -2,7 +2,8 @@ import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { CheckCircle2, KeyRound, Loader2, Lock, Pencil, Plug, Plus, Trash2, XCircle } from "lucide-react";
 import { api, errorMessage } from "../api/client";
-import type { AuthMethod, Server, ServerInput, SshKey } from "../api/types";
+import type { AuthMethod, Group, Server, ServerInput, SshKey } from "../api/types";
+import { GroupsSection } from "../components/GroupsSection";
 import { useAsync } from "../lib/useAsync";
 import { ConfirmDialog, Modal } from "../components/Modal";
 import { useToast } from "../components/Toast";
@@ -43,6 +44,7 @@ interface FormState {
   use_become: boolean;
   enabled: boolean;
   description: string;
+  group_ids: number[];
 }
 
 function toForm(s: Server | null): FormState {
@@ -57,10 +59,25 @@ function toForm(s: Server | null): FormState {
     use_become: s?.use_become ?? false,
     enabled: s?.enabled ?? true,
     description: s?.description ?? "",
+    group_ids: s?.group_ids ?? [],
   };
 }
 
-function ServerFormModal({ server, open, keys, onClose, onSaved }: { server: Server | null; open: boolean; keys: SshKey[]; onClose: () => void; onSaved: (s: Server) => void }) {
+function ServerFormModal({
+  server,
+  open,
+  keys,
+  groups,
+  onClose,
+  onSaved,
+}: {
+  server: Server | null;
+  open: boolean;
+  keys: SshKey[];
+  groups: Group[];
+  onClose: () => void;
+  onSaved: (s: Server) => void;
+}) {
   const [f, setF] = useState<FormState>(() => toForm(server));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -108,6 +125,7 @@ function ServerFormModal({ server, open, keys, onClose, onSaved }: { server: Ser
       use_become: f.use_become,
       enabled: f.enabled,
       description: f.description,
+      group_ids: f.group_ids,
     };
     setSaving(true);
     setError(null);
@@ -254,6 +272,30 @@ function ServerFormModal({ server, open, keys, onClose, onSaved }: { server: Ser
           </label>
           <textarea id="s-desc" className="input" rows={2} value={f.description} onChange={(e) => set("description", e.target.value)} />
         </div>
+        {groups.length > 0 && (
+          <fieldset className="sm:col-span-6">
+            <legend className="label">Groups</legend>
+            <div className="flex flex-wrap gap-1.5">
+              {groups.map((g) => {
+                const on = f.group_ids.includes(g.id);
+                return (
+                  <label
+                    key={g.id}
+                    className={`flex cursor-pointer items-center gap-1.5 rounded-full border px-2.5 py-1 text-sm ${on ? "border-blue-500 bg-blue-50 dark:bg-blue-950/40" : "border-zinc-200 dark:border-zinc-700"}`}
+                  >
+                    <input
+                      type="checkbox"
+                      className="size-3.5 accent-blue-600"
+                      checked={on}
+                      onChange={() => set("group_ids", on ? f.group_ids.filter((x) => x !== g.id) : [...f.group_ids, g.id])}
+                    />
+                    {g.name}
+                  </label>
+                );
+              })}
+            </div>
+          </fieldset>
+        )}
         {server && (
           <div className="sm:col-span-6">
             <TestResultView r={test} />
@@ -268,6 +310,7 @@ function ServerFormModal({ server, open, keys, onClose, onSaved }: { server: Ser
 export function ServersPage() {
   const servers = useAsync(() => api.listServers(), []);
   const keys = useAsync(() => api.listSshKeys(), []);
+  const groups = useAsync(() => api.listGroups(), []);
   const toast = useToast();
   const [params, setParams] = useSearchParams();
   const [editing, setEditing] = useState<Server | null>(null);
@@ -277,6 +320,7 @@ export function ServersPage() {
   const [tests, setTests] = useState<Record<number, TestResult>>({});
 
   const keyName = useMemo(() => new Map((keys.data ?? []).map((k) => [k.id, k.name])), [keys.data]);
+  const groupName = useMemo(() => new Map((groups.data ?? []).map((g) => [g.id, g.name])), [groups.data]);
   const list = useMemo(() => [...(servers.data ?? [])].sort((a, b) => a.name.localeCompare(b.name)), [servers.data]);
 
   // deep link: /servers?edit=<id>
@@ -305,6 +349,7 @@ export function ServersPage() {
       setDeleting(null);
       void servers.reload();
       void keys.reload();
+      void groups.reload();
     } catch (e) {
       toast.error(errorMessage(e));
     } finally {
@@ -329,7 +374,7 @@ export function ServersPage() {
     <div>
       <PageHeader
         title="Servers"
-        subtitle="Machines monitored via SSH / Ansible"
+        subtitle="Machines monitored via SSH / Ansible, and server groups"
         actions={
           <button className="btn-primary" onClick={openNew}>
             <Plus className="size-4" /> Add server
@@ -354,6 +399,7 @@ export function ServersPage() {
               <tr>
                 <th>Name</th>
                 <th>Address</th>
+                <th>Groups</th>
                 <th>Auth</th>
                 <th>Sudo</th>
                 <th>Enabled</th>
@@ -374,6 +420,19 @@ export function ServersPage() {
                     <td className="font-mono text-xs">
                       {s.username}@{s.hostname}
                       {s.port !== 22 ? `:${s.port}` : ""}
+                    </td>
+                    <td className="text-xs">
+                      {s.group_ids.length === 0 ? (
+                        <span className="text-zinc-400">–</span>
+                      ) : (
+                        <div className="flex flex-wrap gap-1">
+                          {s.group_ids.map((id) => (
+                            <span key={id} className="rounded bg-zinc-100 px-1.5 py-0.5 dark:bg-zinc-800">
+                              {groupName.get(id) ?? `#${id}`}
+                            </span>
+                          ))}
+                        </div>
+                      )}
                     </td>
                     <td className="text-xs">
                       {s.auth_method === "key" ? (
@@ -426,13 +485,26 @@ export function ServersPage() {
         open={formOpen}
         server={editing}
         keys={keys.data ?? []}
+        groups={groups.data ?? []}
         onClose={() => setFormOpen(false)}
         onSaved={() => {
           setFormOpen(false);
           void servers.reload();
           void keys.reload();
+          void groups.reload();
         }}
       />
+      <div className="mt-6">
+        <GroupsSection
+          groups={groups.data ?? null}
+          servers={servers.data ?? []}
+          error={groups.error}
+          onChanged={() => {
+            void groups.reload();
+            void servers.reload();
+          }}
+        />
+      </div>
       <ConfirmDialog
         open={deleting !== null}
         title="Delete server"

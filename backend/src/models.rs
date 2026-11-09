@@ -51,6 +51,8 @@ pub struct ServerRow {
     pub description: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// server groups this server belongs to
+    pub group_ids: Vec<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -66,6 +68,7 @@ pub struct Server {
     pub use_become: bool,
     pub enabled: bool,
     pub description: String,
+    pub group_ids: Vec<i64>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -84,6 +87,7 @@ impl From<ServerRow> for Server {
             use_become: r.use_become,
             enabled: r.enabled,
             description: r.description,
+            group_ids: r.group_ids,
             created_at: r.created_at,
             updated_at: r.updated_at,
         }
@@ -102,6 +106,8 @@ pub struct ServerInput {
     pub use_become: Option<bool>,
     pub enabled: Option<bool>,
     pub description: Option<String>,
+    /// group membership; omitted = unchanged (on update)
+    pub group_ids: Option<Vec<i64>>,
 }
 
 impl ServerInput {
@@ -148,6 +154,7 @@ pub struct TaskRow {
     pub description: String,
     pub parameters: Value,
     pub server_ids: Vec<i64>,
+    pub group_ids: Vec<i64>,
     pub periodic: bool,
     pub interval_seconds: Option<i32>,
     pub enabled: bool,
@@ -156,8 +163,12 @@ pub struct TaskRow {
 }
 
 impl TaskRow {
-    pub fn applies_to(&self, server_id: i64) -> bool {
-        self.server_ids.is_empty() || self.server_ids.contains(&server_id)
+    /// No targets = all servers; otherwise listed servers and members of
+    /// listed groups.
+    pub fn applies_to(&self, server: &ServerRow) -> bool {
+        (self.server_ids.is_empty() && self.group_ids.is_empty())
+            || self.server_ids.contains(&server.id)
+            || self.group_ids.iter().any(|g| server.group_ids.contains(g))
     }
 }
 
@@ -175,6 +186,7 @@ pub struct Task {
     pub description: String,
     pub parameters: Value,
     pub server_ids: Vec<i64>,
+    pub group_ids: Vec<i64>,
     pub periodic: bool,
     pub interval_seconds: Option<i32>,
     pub effective_interval_seconds: i32,
@@ -191,6 +203,7 @@ pub struct TaskInput {
     pub description: Option<String>,
     pub parameters: Option<Value>,
     pub server_ids: Option<Vec<i64>>,
+    pub group_ids: Option<Vec<i64>>,
     pub periodic: Option<bool>,
     pub interval_seconds: Option<i32>,
     pub enabled: Option<bool>,
@@ -274,4 +287,59 @@ pub struct MuteInput {
     /// `None` or 0 = indefinitely.
     pub duration_seconds: Option<i64>,
     pub reason: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Server groups
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct Group {
+    pub id: i64,
+    pub name: String,
+    pub description: String,
+    pub server_ids: Vec<i64>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GroupInput {
+    pub name: String,
+    pub description: Option<String>,
+    /// members; omitted = unchanged (on update)
+    pub server_ids: Option<Vec<i64>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+
+    fn server(id: i64, groups: &[i64]) -> ServerRow {
+        ServerRow {
+            id, name: format!("s{id}"), hostname: "h".into(), port: 22, username: "u".into(),
+            auth_method: "password".into(), password: None, ssh_key_id: None, use_become: false,
+            enabled: true, description: String::new(), created_at: Utc::now(), updated_at: Utc::now(),
+            group_ids: groups.to_vec(),
+        }
+    }
+
+    fn task(servers: &[i64], groups: &[i64]) -> TaskRow {
+        TaskRow {
+            id: 1, name: "t".into(), kind: "cpu".into(), description: String::new(), parameters: serde_json::json!({}),
+            server_ids: servers.to_vec(), group_ids: groups.to_vec(), periodic: true, interval_seconds: None,
+            enabled: true, created_at: Utc::now(), updated_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn task_targeting() {
+        assert!(task(&[], &[]).applies_to(&server(1, &[])), "no targets = all servers");
+        assert!(task(&[1], &[]).applies_to(&server(1, &[])));
+        assert!(!task(&[2], &[]).applies_to(&server(1, &[])));
+        assert!(task(&[], &[10]).applies_to(&server(1, &[10, 11])), "member of a target group");
+        assert!(!task(&[], &[10]).applies_to(&server(1, &[11])));
+        assert!(task(&[2], &[10]).applies_to(&server(1, &[10])), "servers or groups");
+    }
 }

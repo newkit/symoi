@@ -33,12 +33,15 @@ pub struct PlaybookSource {
 /// parsed into the enum first, so only the known playbook files can be read.
 pub async fn playbook(State(st): State<AppState>, Path(kind): Path<String>) -> AppResult<Json<PlaybookSource>> {
     let kind: TaskKind = kind.parse().map_err(AppError::NotFound)?;
-    let file = st.config.playbook_dir.join(kind.playbook());
+    let Some(playbook) = kind.playbook_file() else {
+        return Err(AppError::NotFound(format!("{} runs inside the backend – there is no playbook", kind.label())));
+    };
+    let file = st.config.playbook_dir.join(&playbook);
     let content = tokio::fs::read_to_string(&file)
         .await
         .map_err(|e| anyhow::anyhow!("cannot read playbook {}: {e}", file.display()))?;
     let path = file.canonicalize().unwrap_or(file).to_string_lossy().into_owned();
-    Ok(Json(PlaybookSource { kind, playbook: kind.playbook(), path, content }))
+    Ok(Json(PlaybookSource { kind, playbook, path, content }))
 }
 
 async fn to_api(st: &AppState, rows: Vec<TaskRow>) -> AppResult<Vec<Task>> {
@@ -61,6 +64,7 @@ async fn to_api(st: &AppState, rows: Vec<TaskRow>) -> AppResult<Vec<Task>> {
             description: r.description,
             parameters: r.parameters,
             server_ids: r.server_ids,
+            group_ids: r.group_ids,
             periodic: r.periodic,
             interval_seconds: r.interval_seconds,
             enabled: r.enabled,
@@ -88,6 +92,7 @@ struct Validated {
     kind: TaskKind,
     params: Value,
     server_ids: Vec<i64>,
+    group_ids: Vec<i64>,
 }
 
 fn validate(input: &TaskInput) -> AppResult<Validated> {
@@ -102,10 +107,25 @@ fn validate(input: &TaskInput) -> AppResult<Validated> {
             return Err(AppError::BadRequest("interval_seconds must be at least 30".into()));
         }
     }
-    let mut server_ids = input.server_ids.clone().unwrap_or_default();
-    server_ids.sort_unstable();
-    server_ids.dedup();
-    Ok(Validated { kind, params, server_ids })
+    let dedup = |v: &Option<Vec<i64>>| {
+        let mut v = v.clone().unwrap_or_default();
+        v.sort_unstable();
+        v.dedup();
+        v
+    };
+    Ok(Validated { kind, params, server_ids: dedup(&input.server_ids), group_ids: dedup(&input.group_ids) })
+}
+
+async fn check_group_ids(st: &AppState, ids: &[i64]) -> AppResult<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let (n,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM server_groups WHERE id = ANY($1)").bind(ids).fetch_one(&st.pool).await?;
+    if n != ids.len() as i64 {
+        return Err(AppError::BadRequest("unknown group in group_ids".into()));
+    }
+    Ok(())
 }
 
 pub async fn create(
@@ -113,9 +133,10 @@ pub async fn create(
     ApiJson(input): ApiJson<TaskInput>,
 ) -> AppResult<(StatusCode, Json<Task>)> {
     let v = validate(&input)?;
+    check_group_ids(&st, &v.group_ids).await?;
     let (id,): (i64,) = sqlx::query_as(
-        "INSERT INTO tasks (name, kind, description, parameters, server_ids, periodic, interval_seconds, enabled)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id",
+        "INSERT INTO tasks (name, kind, description, parameters, server_ids, periodic, interval_seconds, enabled, group_ids)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id",
     )
     .bind(input.name.trim())
     .bind(v.kind.as_str())
@@ -125,6 +146,7 @@ pub async fn create(
     .bind(input.periodic.unwrap_or(true))
     .bind(input.interval_seconds)
     .bind(input.enabled.unwrap_or(true))
+    .bind(v.group_ids)
     .fetch_one(&st.pool)
     .await?;
     Ok((StatusCode::CREATED, Json(one(&st, id).await?)))
@@ -136,9 +158,10 @@ pub async fn update(
     ApiJson(input): ApiJson<TaskInput>,
 ) -> AppResult<Json<Task>> {
     let v = validate(&input)?;
+    check_group_ids(&st, &v.group_ids).await?;
     let r = sqlx::query(
         "UPDATE tasks SET name = $2, kind = $3, description = $4, parameters = $5, server_ids = $6,
-                periodic = $7, interval_seconds = $8, enabled = $9, updated_at = now()
+                periodic = $7, interval_seconds = $8, enabled = $9, group_ids = $10, updated_at = now()
          WHERE id = $1",
     )
     .bind(id)
@@ -150,6 +173,7 @@ pub async fn update(
     .bind(input.periodic.unwrap_or(true))
     .bind(input.interval_seconds)
     .bind(input.enabled.unwrap_or(true))
+    .bind(v.group_ids)
     .execute(&st.pool)
     .await?;
     if r.rows_affected() == 0 {
@@ -185,12 +209,12 @@ pub async fn run(State(st): State<AppState>, Path(id): Path<i64>, body: Bytes) -
                 .into_iter()
                 .find(|s| s.id == sid)
                 .ok_or_else(|| AppError::NotFound("server not found".into()))?;
-            if !task.applies_to(sid) {
+            if !task.applies_to(&s) {
                 return Err(AppError::BadRequest("task is not assigned to this server".into()));
             }
             vec![s]
         }
-        None => servers.into_iter().filter(|s| s.enabled && task.applies_to(s.id)).collect(),
+        None => servers.into_iter().filter(|s| s.enabled && task.applies_to(s)).collect(),
     };
     let queued = targets.into_iter().filter(|s| st.executor.spawn(task.clone(), s.clone())).count();
     Ok(Json(json!({ "queued": queued })))

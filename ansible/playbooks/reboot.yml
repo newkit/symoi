@@ -1,0 +1,80 @@
+---
+# Maintenance: reboot the server and wait until it is reachable again.
+# CHANGES THE SERVER. The seeded task is not periodic; it only runs when it
+# is selected explicitly. Needs root or sudo (enable "use sudo" on the server).
+# Parameters: only_if_required (bool), reboot_timeout_seconds (int)
+# Output: {rebooted, reboot_required, boot_id_before, boot_id_after, elapsed_seconds}
+- name: Reboot the server
+  hosts: all
+  gather_facts: true
+  gather_subset: [min]
+  vars:
+    mgr: "{{ ansible_facts.pkg_mgr | default('unknown') }}"
+    rpm_cmd: "{{ 'yum' if mgr == 'yum' else 'dnf' }}"
+    priv: "{{ use_become | default(false) | bool }}"
+  tasks:
+    # nothing is changed before this check
+    - name: Require root or sudo
+      ansible.builtin.fail:
+        msg: "Rebooting the server needs root privileges – enable 'use sudo' for this server (or log in as root)"
+      when: not (priv | bool) and (ansible_facts.user_uid | default(1) | int) != 0
+
+    - name: Read boot id (before)
+      ansible.builtin.command: cat /proc/sys/kernel/random/boot_id
+      register: boot_before
+      changed_when: false
+
+    # same detection as upgrade.yml: Debian/Ubuntu flag file, needs-restarting -r
+    # (rc 1 = reboot needed), zypper needs-rebooting (rc 102)
+    - name: Check for required reboot (apt)
+      ansible.builtin.stat:
+        path: /var/run/reboot-required
+      register: reboot_flag
+      when: mgr == 'apt'
+
+    - name: Check for required reboot (dnf/yum/zypper)
+      ansible.builtin.shell: >-
+        if [ "{{ mgr }}" = zypper ]; then zypper needs-rebooting >/dev/null 2>&1; rc=$?; [ $rc -eq 102 ] && exit 1 || exit 0;
+        elif command -v needs-restarting >/dev/null 2>&1; then needs-restarting -r >/dev/null 2>&1;
+        else {{ rpm_cmd }} needs-restarting -r >/dev/null 2>&1; fi
+      register: reboot_check
+      changed_when: false
+      failed_when: false
+      timeout: 120
+      when: mgr != 'apt'
+
+    - name: Determine whether a reboot is required
+      ansible.builtin.set_fact:
+        symo_reboot_needed: >-
+          {{ (reboot_flag.stat.exists | default(false)) if mgr == 'apt'
+             else ((reboot_check.rc | default(0)) == 1) }}
+
+    - name: Reboot and wait for the server
+      ansible.builtin.reboot:
+        reboot_timeout: "{{ reboot_timeout_seconds | default(900) | int }}"
+        msg: "Reboot requested by SymoAI"
+      become: "{{ priv }}"
+      register: reboot_result
+      when: not (only_if_required | default(false) | bool) or (symo_reboot_needed | bool)
+
+    - name: Read boot id (after)
+      ansible.builtin.command: cat /proc/sys/kernel/random/boot_id
+      register: boot_after
+      changed_when: false
+
+    - name: Build result
+      ansible.builtin.set_fact:
+        symo_result: >-
+          {{ {'rebooted': reboot_result.rebooted | default(false),
+              'reboot_required': symo_reboot_needed | bool,
+              'boot_id_before': boot_before.stdout | trim,
+              'boot_id_after': boot_after.stdout | trim,
+              'elapsed_seconds': (reboot_result.elapsed | int) if reboot_result.elapsed is defined else none} }}
+
+    - name: Write result
+      ansible.builtin.copy:
+        content: "{{ symo_result | to_json }}"
+        dest: "{{ output_file }}"
+        mode: "0600"
+      delegate_to: localhost
+      become: false

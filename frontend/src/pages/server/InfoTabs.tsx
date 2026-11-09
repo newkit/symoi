@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { Search } from "lucide-react";
 import { api } from "../../api/client";
-import type { OsInfoData, ResultPoint, UpdatesData, UpgradeData } from "../../api/types";
+import type { OsInfoData, RebootData, ResultPoint, UpdatesData, UpgradeData } from "../../api/types";
 import { useAsync } from "../../lib/useAsync";
 import { formatDateTime, formatDuration, relativeTime } from "../../lib/format";
 import { EmptyState, ErrorBox, Section, Spinner } from "../../components/ui";
@@ -36,6 +36,14 @@ export function OsTab({ detail }: TabProps) {
     ["Uptime", formatDuration(d.uptime_seconds)],
     ["Package manager", d.pkg_mgr],
   ];
+  const reboot = detail.latest.reboot as ResultPoint<RebootData> | undefined;
+  if (reboot) {
+    const r = reboot.data;
+    rows.push([
+      "Last reboot task",
+      `${relativeTime(reboot.collected_at)} – ${r.rebooted ? `rebooted${r.elapsed_seconds != null ? ` (back after ${formatDuration(r.elapsed_seconds)})` : ""}` : r.reboot_required ? "reboot required, not rebooted" : "not required, skipped"}`,
+    ]);
+  }
   return (
     <Section title={`Operating system · collected ${relativeTime(p.collected_at)}`}>
       <dl className="grid gap-x-8 gap-y-3 sm:grid-cols-2 lg:grid-cols-3">

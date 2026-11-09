@@ -1,10 +1,11 @@
 //! Executes a task on a server: run the playbook, store results and logs.
 
 use crate::{
+    analysis,
     ansible::{Outcome, Runner, Target},
     db,
-    kinds::{LogsData, LogsDataFile, LogsPlaybookOutput, TaskKind},
-    logs,
+    kinds::{LogsData, LogsDataFile, LogsPlaybookOutput, OsInfoData, TaskKind},
+    llm, logs,
     models::{ServerRow, TaskRow},
 };
 use serde_json::{json, Value};
@@ -130,6 +131,9 @@ impl Executor {
         let pool = &self.inner.pool;
         let kind: TaskKind = task.kind.parse().map_err(anyhow::Error::msg)?;
         let params = kind.sanitize_params(&task.parameters).map_err(anyhow::Error::msg)?;
+        if kind.is_internal() {
+            return self.run_internal(kind, task, server, run_id, &params).await;
+        }
         let target = db::target_for(pool, server).await?;
         let runner = &self.inner.runner;
         let timeout = kind.timeout().map_or(runner.timeout, |t| t.max(runner.timeout));
@@ -145,35 +149,77 @@ impl Executor {
         };
         let data = if kind == TaskKind::Logs { self.store_logs(server.id, run_id, data, &outcome).await? } else { data };
 
-        sqlx::query("INSERT INTO results (server_id, task_id, run_id, kind, data) VALUES ($1, $2, $3, $4, $5)")
-            .bind(server.id)
-            .bind(task.id)
-            .bind(run_id)
-            .bind(kind.as_str())
-            .bind(&data)
-            .execute(pool)
-            .await?;
-        if kind == TaskKind::Upgrade {
-            self.refresh_after_upgrade(server).await;
+        self.store_result(server.id, task.id, run_id, kind, &data).await?;
+        match kind {
+            TaskKind::Upgrade => self.refresh(server, &[TaskKind::Updates, TaskKind::Packages, TaskKind::OsInfo]).await,
+            // new boot id clears the "reboot required" warning
+            TaskKind::Reboot => self.refresh(server, &[TaskKind::OsInfo]).await,
+            _ => {}
         }
         Ok((outcome.output, Ok(())))
     }
 
-    /// After a server update the collected package data is outdated: queue the
-    /// updates, packages and OS info tasks of this server right away.
-    async fn refresh_after_upgrade(&self, server: &ServerRow) {
-        let follow_up = [TaskKind::Updates, TaskKind::Packages, TaskKind::OsInfo];
+    async fn store_result(&self, server_id: i64, task_id: i64, run_id: i64, kind: TaskKind, data: &Value) -> sqlx::Result<()> {
+        sqlx::query("INSERT INTO results (server_id, task_id, run_id, kind, data) VALUES ($1, $2, $3, $4, $5)")
+            .bind(server_id)
+            .bind(task_id)
+            .bind(run_id)
+            .bind(kind.as_str())
+            .bind(data)
+            .execute(&self.inner.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Tasks that run inside the backend (no ansible): the log analysis.
+    async fn run_internal(
+        &self,
+        kind: TaskKind,
+        task: &TaskRow,
+        server: &ServerRow,
+        run_id: i64,
+        params: &Value,
+    ) -> anyhow::Result<(String, Result<(), (bool, String)>)> {
+        let pool = &self.inner.pool;
+        match kind {
+            TaskKind::LogAnalysis => {
+                let settings = llm::load(pool).await?;
+                let os: Option<OsInfoData> = sqlx::query_as::<_, (Value,)>(
+                    "SELECT data FROM results WHERE server_id = $1 AND kind = 'os_info' ORDER BY collected_at DESC LIMIT 1",
+                )
+                .bind(server.id)
+                .fetch_optional(pool)
+                .await?
+                .and_then(|(v,)| serde_json::from_value(v).ok());
+                let label = format!("{} ({})", server.name, server.hostname);
+                let p = analysis::AnalysisParams::from_value(params);
+                match analysis::run(pool, &settings, server.id, &label, os.as_ref(), &p).await {
+                    Ok((data, log)) => {
+                        let data = serde_json::to_value(data)?;
+                        self.store_result(server.id, task.id, run_id, kind, &data).await?;
+                        Ok((log, Ok(())))
+                    }
+                    Err(e) => Ok((String::new(), Err((false, e)))),
+                }
+            }
+            _ => anyhow::bail!("{kind} has no internal implementation"),
+        }
+    }
+
+    /// Queue the given kinds' tasks for this server right away (data is
+    /// outdated after an update or reboot).
+    async fn refresh(&self, server: &ServerRow, follow_up: &[TaskKind]) {
         match db::task_rows(&self.inner.pool).await {
             Ok(tasks) => {
                 for t in tasks.into_iter().filter(|t| {
                     t.enabled
-                        && t.applies_to(server.id)
+                        && t.applies_to(server)
                         && t.kind.parse::<TaskKind>().is_ok_and(|k| follow_up.contains(&k))
                 }) {
                     self.spawn(t, server.clone());
                 }
             }
-            Err(e) => tracing::warn!("could not queue follow-up tasks after upgrade: {e}"),
+            Err(e) => tracing::warn!("could not queue follow-up tasks: {e}"),
         }
     }
 

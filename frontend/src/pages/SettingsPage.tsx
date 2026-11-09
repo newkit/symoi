@@ -8,6 +8,7 @@ import { ConfirmDialog, Modal } from "../components/Modal";
 import { useToast } from "../components/Toast";
 import { EmptyState, ErrorBox, PageHeader, Section, Spinner } from "../components/ui";
 import { copyText } from "../lib/clipboard";
+import { LlmSettingsSection } from "../components/LlmSettingsSection";
 import { UNIT_SECONDS, splitDuration, type DurationUnit } from "../lib/mute";
 
 function CopyButton({ text, label = "Copy public key" }: { text: string; label?: string }) {
@@ -561,9 +562,10 @@ function GeneralSettingsSection() {
 export function SettingsPage() {
   return (
     <div className="space-y-6">
-      <PageHeader title="Settings" subtitle="SSH credentials, scheduling and status thresholds" />
+      <PageHeader title="Settings" subtitle="SSH credentials, scheduling, status thresholds and the LLM for log analysis" />
       <SshKeysSection />
       <GeneralSettingsSection />
+      <LlmSettingsSection />
     </div>
   );
 }

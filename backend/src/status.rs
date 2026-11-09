@@ -2,8 +2,8 @@
 
 use crate::{
     kinds::{
-        CpuData, DiskData, IoPressureData, LogsData, MemoryData, NetworkData, OsInfoData, TaskKind, UpdatesData,
-        UpgradeData,
+        CpuData, DiskData, IoPressureData, LogAnalysisData, LogsData, MemoryData, NetworkData, OsInfoData, TaskKind,
+        UpdatesData, UpgradeData,
     },
     settings::Settings,
 };
@@ -52,6 +52,8 @@ pub struct Summary {
     pub removable_count: Option<usize>,
     pub log_errors: Option<i64>,
     pub log_warnings: Option<i64>,
+    /// severity of the latest LLM log analysis (ok | warning | critical)
+    pub log_analysis: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -196,6 +198,19 @@ pub fn evaluate(s: &Settings, input: &StatusInput) -> Evaluation {
         if errors > 0 {
             let files = logs.files.iter().filter(|f| f.error_count > 0).count();
             push(IssueSeverity::Warning, "logs", format!("{errors} error line(s) in {files} log file(s)"));
+        }
+    }
+
+    // LLM log analysis verdict
+    if let Some(a) = get::<LogAnalysisData>(latest, TaskKind::LogAnalysis) {
+        summary.log_analysis = Some(a.severity.clone());
+        let short: String = a.summary.chars().take(200).collect();
+        let n = a.findings.iter().filter(|f| f.severity != "info").count();
+        let msg = format!("Log analysis ({n} finding{}): {short}", if n == 1 { "" } else { "s" });
+        match a.severity.as_str() {
+            "critical" => push(IssueSeverity::Critical, "log_analysis", msg),
+            "warning" => push(IssueSeverity::Warning, "log_analysis", msg),
+            _ => {}
         }
     }
 
@@ -470,5 +485,26 @@ mod tests {
         // unknown boot id (old os_info data) => still warn
         let e = eval(HashMap::from([(TaskKind::Upgrade, upgrade(true, "a")), (TaskKind::OsInfo, os_info(""))]));
         assert_eq!(e.status, StatusColor::Yellow);
+    }
+
+    fn analysis(severity: &str) -> Value {
+        json!({"period_hours": 24, "from": "a", "to": "b", "provider": "anthropic", "model": "m", "files": ["/var/log/syslog"],
+               "input_lines": 10, "input_chars": 100, "truncated": false, "severity": severity,
+               "summary": "Repeated SSH brute-force attempts from 203.0.113.7.",
+               "findings": [{"severity": severity.replace("ok", "info"), "title": "t", "description": "d", "evidence": [], "recommendation": "r"}],
+               "input_tokens": 1, "output_tokens": 1})
+    }
+
+    #[test]
+    fn log_analysis_verdict_drives_status() {
+        assert_eq!(eval(one(TaskKind::LogAnalysis, analysis("ok"))).status, StatusColor::Green);
+        let e = eval(one(TaskKind::LogAnalysis, analysis("warning")));
+        assert_eq!(e.status, StatusColor::Yellow);
+        assert_eq!(e.issues[0].category, "log_analysis");
+        assert!(e.issues[0].message.starts_with("Log analysis (1 finding): Repeated SSH"));
+        assert_eq!(e.summary.log_analysis.as_deref(), Some("warning"));
+        assert_eq!(eval(one(TaskKind::LogAnalysis, analysis("critical"))).status, StatusColor::Red);
+        // mutable like every other category
+        assert_eq!(eval_muted(one(TaskKind::LogAnalysis, analysis("critical")), &["log_analysis"], |_| {}).status, StatusColor::Green);
     }
 }

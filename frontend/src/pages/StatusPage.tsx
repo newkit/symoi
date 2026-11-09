@@ -90,20 +90,27 @@ function ServerCard({ s, t }: { s: ServerStatus; t: Settings }) {
 export function StatusPage() {
   const res = useAsync(() => api.status(), [], { refreshMs: 15_000 });
   const t = useThresholds();
+  const groups = useAsync(() => api.listGroups(), []);
   const [filter, setFilter] = useState<StatusColor | "all">("all");
+  const [group, setGroup] = useState<number | "all">("all");
 
+  // status counts follow the group filter
+  const inGroup = useMemo(
+    () => (res.data ?? []).filter((s) => group === "all" || s.server.group_ids.includes(group)),
+    [res.data, group],
+  );
   const counts = useMemo(() => {
     const c: Record<StatusColor, number> = { green: 0, yellow: 0, red: 0, unknown: 0 };
-    for (const s of res.data ?? []) c[s.status]++;
+    for (const s of inGroup) c[s.status]++;
     return c;
-  }, [res.data]);
+  }, [inGroup]);
 
   const list = useMemo(
     () =>
-      (res.data ?? [])
+      inGroup
         .filter((s) => filter === "all" || s.status === filter)
         .sort((a, b) => statusRank(a.status) - statusRank(b.status) || a.server.name.localeCompare(b.server.name)),
-    [res.data, filter],
+    [inGroup, filter],
   );
 
   return (
@@ -121,7 +128,7 @@ export function StatusPage() {
       {res.data && res.data.length > 0 && (
         <div className="mb-5 flex flex-wrap gap-2">
           {FILTERS.map((f) => {
-            const n = f === "all" ? res.data!.length : counts[f];
+            const n = f === "all" ? inGroup.length : counts[f];
             const active = filter === f;
             return (
               <button
@@ -140,6 +147,21 @@ export function StatusPage() {
               </button>
             );
           })}
+          {(groups.data?.length ?? 0) > 0 && (
+            <select
+              className="input ml-auto w-auto py-1 text-sm"
+              value={group}
+              onChange={(e) => setGroup(e.target.value === "all" ? "all" : Number(e.target.value))}
+              aria-label="Filter by server group"
+            >
+              <option value="all">All groups</option>
+              {groups.data!.map((g) => (
+                <option key={g.id} value={g.id}>
+                  {g.name} ({g.server_ids.length})
+                </option>
+              ))}
+            </select>
+          )}
         </div>
       )}
       {res.error && (
@@ -156,7 +178,7 @@ export function StatusPage() {
           to start monitoring.
         </EmptyState>
       )}
-      {res.data && res.data.length > 0 && list.length === 0 && <EmptyState title="No servers with this status" />}
+      {res.data && res.data.length > 0 && list.length === 0 && <EmptyState title={group === "all" ? "No servers with this status" : "No matching servers in this group"} />}
       <div className={`grid gap-4 sm:grid-cols-2 xl:grid-cols-3 ${res.refreshing && res.data ? "opacity-90" : ""}`}>
         {list.map((s) => (
           <ServerCard key={s.server.id} s={s} t={t} />

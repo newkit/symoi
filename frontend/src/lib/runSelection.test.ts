@@ -1,15 +1,17 @@
 import { describe, expect, it } from "vitest";
 import type { Task, TaskKindInfo } from "../api/types";
-import { applicableTasks, defaultSelection, selectedActions, taskCategory } from "./runSelection";
+import { applicableTasks, defaultSelection, selectGroup, selectedActions, taskAppliesTo, taskGroup } from "./runSelection";
 
 const kinds = [
-  { kind: "cpu", category: "health" },
-  { kind: "updates", category: "status" },
-  { kind: "upgrade", category: "action" },
+  { kind: "cpu", group: "monitoring", category: "health", changes_server: false },
+  { kind: "updates", group: "monitoring", category: "status", changes_server: false },
+  { kind: "upgrade", group: "maintenance", category: "maintenance", changes_server: true },
+  { kind: "reboot", group: "maintenance", category: "maintenance", changes_server: true },
+  { kind: "log_analysis", group: "analyze", category: "analyze", changes_server: false },
 ] as TaskKindInfo[];
 
 const task = (id: number, kind: Task["kind"], extra: Partial<Task> = {}): Task =>
-  ({ id, name: `t${id}`, kind, server_ids: [], enabled: true, periodic: true, ...extra }) as Task;
+  ({ id, name: `t${id}`, kind, server_ids: [], group_ids: [], enabled: true, periodic: true, ...extra }) as Task;
 
 describe("run selection", () => {
   const tasks = [
@@ -18,24 +20,40 @@ describe("run selection", () => {
     task(3, "upgrade", { periodic: false }),
     task(4, "cpu", { enabled: false }),
     task(5, "cpu", { server_ids: [7] }),
+    task(6, "log_analysis", { periodic: false }),
+    task(7, "reboot", { group_ids: [20] }),
   ];
+  const s1 = { id: 1, group_ids: [] };
+  const s7 = { id: 7, group_ids: [] };
+  const inGroup = { id: 9, group_ids: [20] };
 
-  it("filters tasks assigned to the server", () => {
-    expect(applicableTasks(tasks, 1).map((t) => t.id)).toEqual([1, 2, 3, 4]);
-    expect(applicableTasks(tasks, 7).map((t) => t.id)).toEqual([1, 2, 3, 4, 5]);
+  it("targets servers and groups", () => {
+    expect(taskAppliesTo(task(1, "cpu"), s1)).toBe(true);
+    expect(taskAppliesTo(task(1, "cpu", { server_ids: [7] }), s1)).toBe(false);
+    expect(taskAppliesTo(task(1, "cpu", { group_ids: [20] }), inGroup)).toBe(true);
+    expect(taskAppliesTo(task(1, "cpu", { group_ids: [21] }), inGroup)).toBe(false);
   });
 
-  it("preselects enabled monitoring tasks but never actions", () => {
-    expect([...defaultSelection(applicableTasks(tasks, 1), kinds)].sort()).toEqual([1, 2]);
+  it("lists tasks applying to any of the servers", () => {
+    expect(applicableTasks(tasks, [s1]).map((t) => t.id)).toEqual([1, 2, 3, 4, 6]);
+    expect(applicableTasks(tasks, [s7]).map((t) => t.id)).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(applicableTasks(tasks, [s1, inGroup]).map((t) => t.id)).toEqual([1, 2, 3, 4, 6, 7]);
   });
 
-  it("detects selected actions", () => {
-    expect(selectedActions(tasks, kinds, new Set([1, 3])).map((t) => t.id)).toEqual([3]);
-    expect(selectedActions(tasks, kinds, new Set([1, 2]))).toEqual([]);
+  it("preselects enabled monitoring tasks only", () => {
+    expect([...defaultSelection(applicableTasks(tasks, [s1]), kinds)].sort()).toEqual([1, 2]);
+    expect([...selectGroup(tasks, kinds, "maintenance")].sort()).toEqual([3, 7]);
+    expect([...selectGroup(tasks, kinds, "analyze")]).toEqual([6]);
   });
 
-  it("maps categories", () => {
-    expect(taskCategory(tasks[2], kinds)).toBe("action");
-    expect(taskCategory(task(9, "logs"), kinds)).toBe("status");
+  it("detects selected tasks that change the server", () => {
+    expect(selectedActions(tasks, kinds, new Set([1, 3, 6, 7])).map((t) => t.id)).toEqual([3, 7]);
+    expect(selectedActions(tasks, kinds, new Set([1, 6]))).toEqual([]);
+  });
+
+  it("maps task groups", () => {
+    expect(taskGroup(tasks[2], kinds)).toBe("maintenance");
+    expect(taskGroup(tasks[5], kinds)).toBe("analyze");
+    expect(taskGroup(task(9, "logs"), kinds)).toBe("monitoring");
   });
 });

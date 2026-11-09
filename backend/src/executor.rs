@@ -153,6 +153,7 @@ impl Executor {
         match kind {
             TaskKind::Upgrade => self.refresh(server, &[TaskKind::Updates, TaskKind::Packages, TaskKind::OsInfo]).await,
             TaskKind::Autoremove => self.refresh(server, &[TaskKind::Updates, TaskKind::Packages]).await,
+            TaskKind::Cleanup => self.refresh(server, &[TaskKind::Disk]).await,
             // new boot id clears the "reboot required" warning
             TaskKind::Reboot => self.refresh(server, &[TaskKind::OsInfo]).await,
             _ => {}
@@ -214,7 +215,7 @@ impl Executor {
             Ok(tasks) => {
                 for t in tasks.into_iter().filter(|t| {
                     t.enabled
-                        && t.applies_to(server)
+                        && t.runs_on(server)
                         && t.kind.parse::<TaskKind>().is_ok_and(|k| follow_up.contains(&k))
                 }) {
                     self.spawn(t, server.clone());

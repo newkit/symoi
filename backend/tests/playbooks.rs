@@ -15,6 +15,10 @@ use symoai::{
     kinds::*,
 };
 
+/// The tests against the shared test target (SYMO_TEST_TARGET) change it
+/// (upgrade, autoremove, cleanup): run them one after another.
+static TARGET_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn ansible_available() -> bool {
     let ok = Command::new("ansible-playbook").arg("--version").output().is_ok_and(|o| o.status.success());
     if !ok {
@@ -366,6 +370,7 @@ async fn upgrade_playbook_on_test_target() {
         eprintln!("SYMO_TEST_TARGET not set – skipping real upgrade test");
         return;
     };
+    let _serial = TARGET_LOCK.lock().await;
     if !ansible_available() {
         return;
     }
@@ -426,6 +431,7 @@ async fn reboot_playbook_only_if_required_on_test_target() {
         eprintln!("SYMO_TEST_TARGET not set – skipping");
         return;
     };
+    let _serial = TARGET_LOCK.lock().await;
     if !ansible_available() {
         return;
     }
@@ -476,6 +482,7 @@ async fn autoremove_playbook_on_test_target() {
         eprintln!("SYMO_TEST_TARGET not set – skipping");
         return;
     };
+    let _serial = TARGET_LOCK.lock().await;
     if !ansible_available() {
         return;
     }
@@ -586,6 +593,7 @@ async fn libvirt_playbook_test_driver_on_test_target() {
         eprintln!("SYMO_TEST_TARGET not set – skipping");
         return;
     };
+    let _serial = TARGET_LOCK.lock().await;
     if !ansible_available() {
         return;
     }
@@ -614,4 +622,250 @@ async fn libvirt_playbook_test_driver_on_test_target() {
     assert!(vm.vcpus.unwrap_or(0) >= 1 && vm.max_memory_kb.unwrap_or(0) > 0);
     assert!(d.pools.iter().any(|p| p.state == "running" && p.capacity_bytes.unwrap_or(0) > 0));
     assert!(d.networks.iter().any(|n| n.name == "default" && n.active));
+}
+
+/// The BSD branches of cpu/memory/disk (pfSense, OPNsense, FreeBSD) against
+/// stub commands with FreeBSD output (sysctl, swapinfo, mount -p); df and ps
+/// are the real ones (same columns as on BSD).
+#[tokio::test]
+async fn bsd_branches_with_stub_commands() {
+    if !ansible_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let stub = |name: &str, body: &str| {
+        let p = dir.path().join(name);
+        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    };
+    stub("sysctl", r#"case "$*" in
+  "-n vm.loadavg hw.ncpu") printf '{ 0.52 0.41 0.30 }\n4\n' ;;
+  -i*) printf 'hw.physmem: 8589934592\nhw.pagesize: 4096\nvm.stats.vm.v_free_count: 500000\nvm.stats.vm.v_inactive_count: 250000\n' ;;
+  *) exit 1 ;;
+esac"#);
+    stub("swapinfo", "printf 'Device          1K-blocks     Used    Avail Capacity\\n/dev/ada0p3       2097152    51200  2045952     2%%\\n'");
+    // root is UFS, /dev/shm (exists on Linux) is declared tmpfs and must be skipped
+    stub("mount", "df -k -l | awk 'NR>1 {t = ($6 == \"/\") ? \"ufs\" : ($6 == \"/dev/shm\" ? \"tmpfs\" : \"zfs\"); print $1, $6, t, \"rw\", 0, 0}'");
+    let path = format!("{}:{}", dir.path().display(), std::env::var("PATH").unwrap());
+    let env = json!({"symo_os": "FreeBSD", "symo_env": {"PATH": path}});
+
+    let o = runner().run("cpu.yml", &Target::local(), &env).await.unwrap();
+    assert!(o.success, "{:?}\n{}", o.error, o.output);
+    let c: CpuData = serde_json::from_value(TaskKind::Cpu.normalize_output(o.result.unwrap()).unwrap()).unwrap();
+    assert_eq!((c.load1, c.load5, c.load15, c.cpu_count), (0.52, 0.41, 0.30, 4));
+    assert!(c.total_procs > 0);
+
+    let o = runner().run("memory.yml", &Target::local(), &env).await.unwrap();
+    assert!(o.success, "{:?}\n{}", o.error, o.output);
+    let m: MemoryData = serde_json::from_value(TaskKind::Memory.normalize_output(o.result.unwrap()).unwrap()).unwrap();
+    assert_eq!((m.mem_total_kb, m.mem_available_kb), (8_388_608, 3_000_000));
+    assert_eq!(m.mem_used_percent, 64.2);
+    assert_eq!((m.swap_total_kb, m.swap_free_kb), (2_097_152, 2_045_952));
+
+    let o = runner().run("disk.yml", &Target::local(), &env).await.unwrap();
+    assert!(o.success, "{:?}\n{}", o.error, o.output);
+    let d: DiskData = serde_json::from_value(TaskKind::Disk.normalize_output(o.result.unwrap()).unwrap()).unwrap();
+    let root = d.filesystems.iter().find(|f| f.mount == "/").expect("root filesystem");
+    assert_eq!(root.fstype, "ufs");
+    assert!(d.filesystems.iter().all(|f| f.fstype != "tmpfs"), "pseudo filesystems skipped: {:?}", d.filesystems);
+}
+
+/// Directory with the stub commands of Proxmox VE, pfSense and OPNsense
+/// (testenv/stubs), prepended to PATH through the playbooks' `symo_env` hook.
+fn stub_env(extra: Value) -> Value {
+    let stubs = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../testenv/stubs");
+    let mut env = json!({"PATH": format!("{}:{}", stubs.display(), std::env::var("PATH").unwrap())});
+    env.as_object_mut().unwrap().extend(extra.as_object().cloned().unwrap_or_default());
+    json!({"symo_env": env})
+}
+
+fn test_target(use_become: bool) -> Option<Target> {
+    let spec = std::env::var("SYMO_TEST_TARGET").ok()?;
+    let parts: Vec<&str> = spec.splitn(4, ':').collect();
+    Some(Target {
+        host: parts[0].into(),
+        port: parts[1].parse().unwrap(),
+        user: parts[2].into(),
+        password: Some(parts[3].into()),
+        private_key: None,
+        use_become,
+        become_password: use_become.then(|| parts[3].into()),
+        connection: None,
+    })
+}
+
+#[tokio::test]
+async fn proxmox_playbook_with_stub_pvesh() {
+    if !ansible_available() {
+        return;
+    }
+    let o = runner().run("proxmox.yml", &Target::local(), &stub_env(json!({}))).await.unwrap();
+    assert!(o.success, "{:?}\n{}", o.error, o.output);
+    let d: ProxmoxData = serde_json::from_value(TaskKind::Proxmox.normalize_output(o.result.unwrap()).unwrap()).unwrap();
+    assert!(d.available && d.error.is_none(), "{:?}", d.error);
+    assert_eq!((d.version.as_deref(), d.node.as_deref(), d.cluster_name.as_deref(), d.quorate), (Some("8.2.4"), Some("pve1"), Some("lab"), Some(true)));
+    assert_eq!(d.nodes.len(), 2);
+    assert!(d.nodes.iter().any(|n| n.name == "pve2" && !n.online));
+    let web = d.guests.iter().find(|g| g.vmid == Some(100)).unwrap();
+    assert_eq!((web.name.as_str(), web.kind.as_str(), web.status.as_str(), web.cpu_percent), ("web", "qemu", "running", Some(12.0)));
+    assert!(d.guests.iter().any(|g| g.kind == "lxc" && g.status == "stopped"));
+    let local = d.storages.iter().find(|s| s.name == "local").unwrap();
+    assert_eq!((local.total_bytes, local.used_bytes, local.shared), (Some(100_000_000_000), Some(90_000_000_000), false));
+    assert_eq!(d.backups[0].status, "job errors", "newest first");
+}
+
+#[tokio::test]
+async fn pfsense_playbook_with_stub_commands() {
+    if !ansible_available() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("etc")).unwrap();
+    std::fs::write(root.path().join("etc/version"), "2.7.2-RELEASE\n").unwrap();
+    std::fs::write(root.path().join("etc/version.patch"), "1\n").unwrap();
+    let env = stub_env(json!({"SYMO_ROOT": root.path().display().to_string()}));
+    let o = runner().run("pfsense.yml", &Target::local(), &env).await.unwrap();
+    assert!(o.success, "{:?}\n{}", o.error, o.output);
+    let d: FirewallData = serde_json::from_value(TaskKind::Pfsense.normalize_output(o.result.unwrap()).unwrap()).unwrap();
+    assert!(d.available, "{:?}", d.errors);
+    assert_eq!((d.flavor.as_str(), d.version.as_deref()), ("pfsense", Some("2.7.2-RELEASE-p1")));
+    assert_eq!((d.pf_enabled, d.states_current, d.states_limit, d.rules), (Some(true), Some(850), Some(1000), Some(3)));
+    assert_eq!(d.state_usage_percent(), Some(85.0));
+    assert_eq!(d.carp.len(), 2);
+    assert!(d.carp.iter().any(|c| c.interface == "em1" && c.vhid == 2 && c.state == "INIT"));
+    let gws = d.gateways.expect("gateways");
+    let wan = gws.iter().find(|g| g.name == "WAN_DHCP").unwrap();
+    assert_eq!((wan.status.as_str(), wan.delay_ms, wan.loss_percent, wan.monitor.as_deref()), ("online", Some(1.234), Some(0.0), Some("8.8.8.8")));
+    assert!(gws.iter().any(|g| g.name == "VPN_GW" && g.status == "down" && g.loss_percent == Some(100.0)));
+    let svcs = d.services.expect("services");
+    assert!(svcs.iter().any(|s| s.name == "openvpn" && !s.running));
+    assert!(d.errors.is_empty(), "{:?}", d.errors);
+}
+
+#[tokio::test]
+async fn opnsense_playbook_with_stub_commands() {
+    if !ansible_available() {
+        return;
+    }
+    let o = runner().run("opnsense.yml", &Target::local(), &stub_env(json!({}))).await.unwrap();
+    assert!(o.success, "{:?}\n{}", o.error, o.output);
+    let d: FirewallData = serde_json::from_value(TaskKind::Opnsense.normalize_output(o.result.unwrap()).unwrap()).unwrap();
+    assert_eq!((d.flavor.as_str(), d.version.as_deref(), d.available), ("opnsense", Some("24.7.5"), true));
+    assert_eq!(d.states_limit, Some(1000));
+    let gws = d.gateways.expect("gateways");
+    assert!(gws.iter().any(|g| g.name == "WAN_GW" && g.status == "online" && g.delay_ms == Some(2.1)));
+    assert!(gws.iter().any(|g| g.name == "BACKUP_GW" && g.status == "delay" && g.delay_ms == Some(350.0) && g.monitor.as_deref() == Some("9.9.9.9")));
+    assert!(d.services.is_none(), "no service list on OPNsense");
+}
+
+#[tokio::test]
+async fn firewall_playbooks_on_a_non_firewall() {
+    if !ansible_available() {
+        return;
+    }
+    for (kind, file) in [(TaskKind::Pfsense, "pfsense.yml"), (TaskKind::Opnsense, "opnsense.yml")] {
+        let o = runner().run(file, &Target::local(), &json!({})).await.unwrap();
+        assert!(o.success, "{:?}\n{}", o.error, o.output);
+        let d: FirewallData = serde_json::from_value(kind.normalize_output(o.result.unwrap()).unwrap()).unwrap();
+        assert!(!d.available && d.pf_enabled.is_none(), "{d:?}");
+    }
+}
+
+#[tokio::test]
+async fn webserver_playbook() {
+    if !ansible_available() {
+        return;
+    }
+    let d: WebserverData = run_typed(TaskKind::Webserver, json!({})).await;
+    for s in &d.servers {
+        assert!(s.installed && matches!(s.software.as_str(), "apache" | "nginx"), "{s:?}");
+        assert!(s.version.is_some(), "{s:?}");
+    }
+    eprintln!("web servers here: {:?}", d.servers.iter().map(|s| &s.software).collect::<Vec<_>>());
+}
+
+#[tokio::test]
+async fn cleanup_playbook_refuses_without_privileges() {
+    if !ansible_available() {
+        return;
+    }
+    // Safety: never clear caches on the machine running the tests.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("running as root – skipping (would really delete files here)");
+        return;
+    }
+    let params = TaskKind::Cleanup.sanitize_params(&Value::Null).unwrap();
+    let o = runner().run("cleanup.yml", &Target::local(), &params).await.unwrap();
+    assert!(!o.success);
+    assert!(o.error.as_deref().unwrap_or("").contains("needs root privileges"), "{:?}", o.error);
+}
+
+/// Web server, cleanup and capability detection against the disposable test
+/// target, prepared with testenv/prepare-test-target.sh (nginx with a TLS
+/// certificate valid for 10 days, Apache on 8081, old temp files, a fake
+/// package in the apt cache, Proxmox/pfSense/OPNsense stubs).
+#[tokio::test]
+async fn webserver_cleanup_and_detection_on_prepared_test_target() {
+    let Some(target) = test_target(true) else {
+        eprintln!("SYMO_TEST_TARGET not set – skipping");
+        return;
+    };
+    let _serial = TARGET_LOCK.lock().await;
+    if !ansible_available() || std::env::var("SYMO_TEST_TARGET_PREPARED").is_err() {
+        eprintln!("SYMO_TEST_TARGET_PREPARED not set (run testenv/prepare-test-target.sh on the target) – skipping");
+        return;
+    }
+    let r = runner();
+
+    let o = r.run("os_info.yml", &target, &json!({})).await.unwrap();
+    assert!(o.success, "{:?}\n{}", o.error, o.output);
+    let os: OsInfoData = serde_json::from_value(TaskKind::OsInfo.normalize_output(o.result.unwrap()).unwrap()).unwrap();
+    for c in ["linux", "nginx", "apache", "proxmox", "pfsense", "opnsense"] {
+        assert!(os.capabilities.iter().any(|x| x == c), "{c} missing in {:?}", os.capabilities);
+    }
+
+    let o = r.run("webserver.yml", &target, &json!({})).await.unwrap();
+    assert!(o.success, "{:?}\n{}", o.error, o.output);
+    let w: WebserverData = serde_json::from_value(TaskKind::Webserver.normalize_output(o.result.unwrap()).unwrap()).unwrap();
+    let nginx = w.servers.iter().find(|s| s.software == "nginx").expect("nginx");
+    assert!(nginx.running && nginx.config_ok == Some(true), "{nginx:?}");
+    assert!(nginx.listen.iter().any(|l| l.contains("8443")), "{:?}", nginx.listen);
+    assert!(nginx.vhosts.iter().any(|v| v == "test.example"), "{:?}", nginx.vhosts);
+    let cert = nginx.certificates.iter().find(|c| c.path == "/etc/ssl/symo/test.crt").expect("certificate");
+    assert!(matches!(cert.days_left, Some(9..=10)), "{cert:?}");
+    let apache = w.servers.iter().find(|s| s.software == "apache").expect("apache");
+    assert!(apache.running && apache.config_ok == Some(true), "{apache:?}");
+    assert!(apache.listen.iter().any(|l| l.contains("8081")), "{:?}", apache.listen);
+
+    // dry run first: reports, deletes nothing
+    let dry = TaskKind::Cleanup.sanitize_params(&json!({"dry_run": true})).unwrap();
+    let o = r.run("cleanup.yml", &target, &dry).await.unwrap();
+    assert!(o.success, "{:?}\n{}", o.error, o.output);
+    let d: CleanupData = serde_json::from_value(TaskKind::Cleanup.normalize_output(o.result.unwrap()).unwrap()).unwrap();
+    assert!(d.dry_run);
+    // the fake package may already be gone (the upgrade test cleans the apt cache)
+    let dry_pkg = d.steps.iter().find(|s| s.name == "package cache").unwrap().freed_bytes;
+    let tmp = d.steps.iter().find(|s| s.name == "temp files").unwrap();
+    assert!(tmp.freed_bytes >= 400_000, "{tmp:?}");
+    let o = r.run("cleanup.yml", &target, &dry).await.unwrap();
+    let d2: CleanupData = serde_json::from_value(o.result.unwrap()).unwrap();
+    assert_eq!(d2.steps.iter().find(|s| s.name == "temp files").unwrap().freed_bytes, tmp.freed_bytes, "dry run changed nothing");
+
+    let params = TaskKind::Cleanup.sanitize_params(&Value::Null).unwrap();
+    let o = r.run("cleanup.yml", &target, &params).await.unwrap();
+    assert!(o.success, "{:?}\n{}", o.error, o.output);
+    let d: CleanupData = serde_json::from_value(TaskKind::Cleanup.normalize_output(o.result.unwrap()).unwrap()).unwrap();
+    assert!(!d.dry_run);
+    let pkg = d.steps.iter().find(|s| s.name == "package cache").unwrap();
+    assert_eq!(pkg.detail, "apt-get clean", "{pkg:?}");
+    assert!(pkg.freed_bytes + 64 * 1024 >= dry_pkg, "freed about what the dry run estimated ({dry_pkg}): {pkg:?}");
+    let tmp = d.steps.iter().find(|s| s.name == "temp files").unwrap();
+    assert!(tmp.freed_bytes >= 400_000, "{tmp:?}");
+    assert_eq!(d.freed_bytes, d.steps.iter().map(|s| s.freed_bytes).sum::<u64>());
+    // a second run finds nothing left in the cache and temp dirs
+    let o = r.run("cleanup.yml", &target, &params).await.unwrap();
+    let d: CleanupData = serde_json::from_value(o.result.unwrap()).unwrap();
+    for name in ["package cache", "temp files"] {
+        assert_eq!(d.steps.iter().find(|s| s.name == name).unwrap().freed_bytes, 0, "{name}: {d:?}");
+    }
 }

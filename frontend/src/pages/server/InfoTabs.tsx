@@ -1,9 +1,11 @@
 import { useMemo, useState } from "react";
 import { Search } from "lucide-react";
 import { api } from "../../api/client";
-import type { AutoremoveData, OsInfoData, RebootData, ResultPoint, UpdatesData, UpgradeData } from "../../api/types";
+import type { AutoremoveData, CleanupData, OsInfoData, RebootData, ResultPoint, UpdatesData, UpgradeData } from "../../api/types";
 import { useAsync } from "../../lib/useAsync";
-import { formatDateTime, formatDuration, relativeTime } from "../../lib/format";
+import { formatBytes, formatDateTime, formatDuration, relativeTime } from "../../lib/format";
+import { useSort } from "../../lib/sort";
+import { SortTh } from "../../components/SortTh";
 import { EmptyState, ErrorBox, Section, Spinner } from "../../components/ui";
 import type { TabProps } from "./ServerDetailPage";
 
@@ -35,6 +37,7 @@ export function OsTab({ detail }: TabProps) {
     ["Hostname", d.hostname],
     ["Uptime", formatDuration(d.uptime_seconds)],
     ["Package manager", d.pkg_mgr],
+    ["Detected capabilities", d.capabilities?.length ? d.capabilities.join(", ") : "–"],
   ];
   const reboot = detail.latest.reboot as ResultPoint<RebootData> | undefined;
   if (reboot) {
@@ -70,9 +73,9 @@ export function PackagesTab({ serverId, detail }: TabProps) {
   const filtered = useMemo(() => {
     const needle = q.trim().toLowerCase();
     return (pkgs ?? [])
-      .filter((p) => (!arch || p.arch === arch) && (!needle || p.name.toLowerCase().includes(needle) || p.version.toLowerCase().includes(needle)))
-      .sort((a, b) => a.name.localeCompare(b.name));
+      .filter((p) => (!arch || p.arch === arch) && (!needle || p.name.toLowerCase().includes(needle) || p.version.toLowerCase().includes(needle)));
   }, [pkgs, q, arch]);
+  const [sorted, sort] = useSort(filtered, { name: (p) => p.name, version: (p) => p.version, arch: (p) => p.arch }, { key: "name", dir: "asc" });
 
   if (res.loading) return <Spinner />;
   if (res.error) return <ErrorBox error={res.error} onRetry={() => void res.reload()} />;
@@ -111,13 +114,13 @@ export function PackagesTab({ serverId, detail }: TabProps) {
         <table className="table-base">
           <thead>
             <tr>
-              <th>Name</th>
-              <th>Version</th>
-              <th>Arch</th>
+              <SortTh sort={sort} k="name">Name</SortTh>
+              <SortTh sort={sort} k="version">Version</SortTh>
+              <SortTh sort={sort} k="arch">Arch</SortTh>
             </tr>
           </thead>
           <tbody>
-            {filtered.slice(0, shown).map((p, i) => (
+            {sorted.slice(0, shown).map((p, i) => (
               <tr key={`${p.name}-${p.arch}-${i}`}>
                 <td className="font-medium">{p.name}</td>
                 <td className="tabular break-all text-zinc-600 dark:text-zinc-300">{p.version}</td>
@@ -219,14 +222,42 @@ function LastAutoremove({ detail }: TabProps) {
   );
 }
 
+/** Result of the last "Clear cache and temp files" run. */
+function LastCleanup({ detail }: TabProps) {
+  const c = detail.latest.cleanup as ResultPoint<CleanupData> | undefined;
+  if (!c) return null;
+  const d = c.data;
+  return (
+    <Section title={`Last cache and temp file cleanup${d.dry_run ? " (dry run)" : ""} · ${relativeTime(c.collected_at)}`}>
+      <div className="text-sm" title={formatDateTime(c.collected_at)}>
+        <strong>{formatBytes(d.freed_bytes)}</strong> {d.dry_run ? "could be freed" : "freed"}
+      </div>
+      {d.steps.length > 0 && (
+        <table className="table-base mt-2">
+          <tbody>
+            {d.steps.map((s) => (
+              <tr key={s.name}>
+                <td className="w-40 font-medium">{s.name}</td>
+                <td className="tabular w-28 text-right">{formatBytes(s.freed_bytes)}</td>
+                <td className="text-xs text-zinc-500">{s.detail}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </Section>
+  );
+}
+
 export function UpdatesTab(props: TabProps) {
   const { detail } = props;
   const p = detail.latest.updates as ResultPoint<UpdatesData> | undefined;
   const [q, setQ] = useState("");
   const list = useMemo(() => {
     const n = q.trim().toLowerCase();
-    return (p?.data.upgradable ?? []).filter((u) => !n || u.name.toLowerCase().includes(n) || u.repo.toLowerCase().includes(n)).sort((a, b) => a.name.localeCompare(b.name));
+    return (p?.data.upgradable ?? []).filter((u) => !n || u.name.toLowerCase().includes(n) || u.repo.toLowerCase().includes(n));
   }, [p, q]);
+  const [sortedList, sort] = useSort(list, { name: (u) => u.name, version: (u) => u.version, repo: (u) => u.repo }, { key: "name", dir: "asc" });
   if (!p)
     return (
       <div className="space-y-4">
@@ -235,13 +266,15 @@ export function UpdatesTab(props: TabProps) {
         </Section>
         <LastUpgrade {...props} />
         <LastAutoremove {...props} />
+        <LastCleanup {...props} />
       </div>
     );
   const d = p.data;
   return (
     <div className="space-y-4">
       <LastUpgrade {...props} />
-        <LastAutoremove {...props} />
+      <LastAutoremove {...props} />
+      <LastCleanup {...props} />
       <Section title={`Upgradable packages (${d.upgradable.length}) · ${d.pkg_mgr} · checked ${relativeTime(p.collected_at)}`}>
         {d.upgradable.length === 0 ? (
           <EmptyState title="System is up to date" />
@@ -254,13 +287,13 @@ export function UpdatesTab(props: TabProps) {
               <table className="table-base">
                 <thead>
                   <tr>
-                    <th>Package</th>
-                    <th>New version</th>
-                    <th>Repository</th>
+                    <SortTh sort={sort} k="name">Package</SortTh>
+                    <SortTh sort={sort} k="version">New version</SortTh>
+                    <SortTh sort={sort} k="repo">Repository</SortTh>
                   </tr>
                 </thead>
                 <tbody>
-                  {list.map((u, i) => (
+                  {sortedList.map((u, i) => (
                     <tr key={`${u.name}-${i}`}>
                       <td className="font-medium">{u.name}</td>
                       <td className="tabular break-all text-zinc-600 dark:text-zinc-300">{u.version}</td>

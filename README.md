@@ -1,6 +1,6 @@
 # SymoAI – Linux server monitoring
 
-Monitors a fleet of Linux servers over SSH using **Ansible** and shows the result
+Monitors a fleet of Linux servers (and FreeBSD-based firewalls like pfSense / OPNsense) over SSH using **Ansible** and shows the result
 in a web UI with a green / yellow / red status per server.
 
 | Area   | Collected data | Playbook |
@@ -12,14 +12,19 @@ in a web UI with a green / yellow / red status per server.
 | Health | Disk IO load per physical disk: throughput, IOPS, latency, utilization (busy time) | `disk_io.yml` |
 | Health | Network connectivity to a target host (ping, optional TCP port) | `network.yml` |
 | Health | Network interface load: rx/tx throughput, packets, errors, drops, link utilization | `net_io.yml` |
-| Status | OS vendor, version, kernel (patch level), uptime | `os_info.yml` |
+| Status | OS vendor, version, kernel (patch level), uptime, **capabilities** (see below) | `os_info.yml` |
 | Status | Installed packages | `packages.yml` |
 | Status | Upgradable + auto-removable packages (apt, dnf/dnf5/yum, zypper) | `updates.yml` |
 | Status | Docker/Podman containers: state, health check, exit code, CPU, memory | `containers.yml` |
 | Status | libvirt virtual machines (state, vCPUs, memory, autostart), storage pools, networks | `libvirt.yml` |
+| Status | Proxmox VE: quorum, nodes, VMs/containers, storages, last backup jobs (`pvesh`) | `proxmox.yml` |
+| Status | pfSense: version, pf state/state table, rules, CARP, gateways, services | `pfsense.yml` |
+| Status | OPNsense: version, pf state/state table, rules, CARP, gateways | `opnsense.yml` |
+| Status | Apache / nginx: version, running/enabled, config test, ports, vhosts, TLS certificate expiry | `webserver.yml` |
 | Status | Log files + systemd journal, transferred, stored and analyzed for errors/warnings | `logs.yml` |
 | Maintenance | **Update server**: install all outstanding updates, optionally autoremove and reboot if required | `upgrade.yml` |
 | Maintenance | **Remove unneeded packages**: apt/dnf autoremove, zypper unneeded packages (optionally purge configs on apt) | `autoremove.yml` |
+| Maintenance | **Clear cache and temp files**: package manager cache, systemd journal older than N days, old files in /tmp and /var/tmp (dry run possible) | `cleanup.yml` |
 | Maintenance | **Reboot server**: reboot (optionally only if required) and wait until it is back | `reboot.yml` |
 | Analyze | **Log analysis (LLM)**: let a configurable LLM analyze the logs collected in a period | – (runs in the backend) |
 
@@ -204,6 +209,52 @@ make test
   skipped otherwise.
 * **Frontend** – vitest unit tests for formatters, status mapping, params, time ranges, logs.
 
+### Capabilities: which tasks run where
+
+The *OS information* task detects what a server offers (`ansible/playbooks/files/detect.py`):
+`linux` or `freebsd`/`openbsd`/`netbsd` + `bsd`, `proxmox`, `pfsense`, `opnsense`, `apache`,
+`nginx`, `docker`, `podman`, `libvirt`. Every task kind declares what it needs
+(`requires` in `/api/task-kinds`):
+
+* any server – CPU, memory, disk, network, OS information, packages, logs, reboot
+  (CPU, memory and disk have BSD branches: `sysctl`, `swapinfo`, `df`/`mount -p`);
+* `linux` – IO pressure, disk IO, network IO, updates, update server, remove unneeded
+  packages, clear cache and temp files (also run before the first detection);
+* a specific capability – containers (docker/podman), VMs (libvirt), Proxmox VE, pfSense,
+  OPNsense, web server (apache/nginx). They wait until *OS information* has detected the server.
+
+Tasks a server does not support are skipped by the scheduler and "Run tasks" (an explicit run
+returns a clear error), are not offered in the server's "Run tasks" menu, and their tabs are
+hidden. Run *OS information* again after installing new software to detect it right away (it
+runs hourly by default).
+
+### Proxmox VE, pfSense / OPNsense, web servers
+
+All three run a small Python script (standard library only) and need "use sudo" (or root):
+`pvesh` and `pfctl` require root, the web server config test and certificates are usually root
+only. *Proxmox VE* reports the cluster quorum, all nodes, VMs and containers (CPU, memory,
+uptime), storages and the last vzdump jobs of the node. *pfSense / OPNsense* report the packet
+filter state, state table usage, rule count, CARP VIPs, gateway status (pfSense:
+`pfSsh.php playback gatewaystatus`, OPNsense: `pluginctl -r return_gateways_status`) and on
+pfSense the service status. *Web server* checks Apache (`apachectl -t/-S/-D DUMP_INCLUDES`) and
+nginx (`nginx -t/-T`): running and enabled at boot, configuration test, `Listen`/`listen`
+ports, virtual hosts and the expiry of the configured TLS certificates (`openssl x509`).
+
+### Clear cache and temp files
+
+Maintenance task (manual, confirmation in the UI, needs sudo/root): runs `apt-get clean` /
+`dnf clean all` / `yum clean all` / `zypper clean --all`, `journalctl --vacuum-time=<N>d`
+(default 30 days, 0 = keep) and deletes files and symlinks in `/tmp` and `/var/tmp` whose
+modification **and** access time are older than N days (default 10, 0 = keep), then empty
+directories. It stays on the filesystem of the temp directory and skips sockets of running
+services (`.X11-unix`, `systemd-private-*`, …). *Dry run* only reports what would be freed.
+The result (freed bytes per step) is shown in the *Updates* tab.
+
+### Tables
+
+All tables of the server view (filesystems, disk IO, interfaces, containers, VMs, pools,
+packages, Proxmox, gateways, certificates, …) can be sorted by clicking a column header.
+
 ### Containers and virtual machines
 
 *Containers* lists Docker and Podman containers, *Virtual machines* the libvirt domains,
@@ -271,6 +322,20 @@ podman build --build-arg BASE=docker.io/library/debian:12.0-slim -t localhost/sy
 podman run -d --rm --name symoai-target -p 127.0.0.1:2222:22 localhost/symoai-testtarget:outdated
 SYMO_TEST_TARGET=127.0.0.1:2222:symo:symo make test-backend
 ```
+
+The web server, cleanup and capability detection test needs a prepared target: it installs
+nginx (TLS certificate valid for 10 days) and Apache, the Proxmox VE / pfSense / OPNsense stub
+commands from `testenv/stubs/`, old temp files and a fake package in the apt cache – only
+ever on the disposable container:
+
+```bash
+podman cp testenv symoai-target:/tmp/testenv
+podman exec symoai-target sh /tmp/testenv/prepare-test-target.sh
+SYMO_TEST_TARGET=127.0.0.1:2222:symo:symo SYMO_TEST_TARGET_PREPARED=1 make test-backend
+```
+
+The Proxmox VE, pfSense and OPNsense playbooks are additionally tested locally against the
+same stubs (put on `PATH` through the test-only `symo_env` variable).
 
 ## Troubleshooting
 

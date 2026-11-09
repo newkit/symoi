@@ -1,5 +1,7 @@
-import type { ContainersData, LibvirtData, ResultPoint } from "../../api/types";
+import type { Container, ContainersData, LibvirtData, ResultPoint, Settings, VmDomain, VmNetwork, VmPool } from "../../api/types";
 import { EmptyState, ErrorBox, Section, UsageBar } from "../../components/ui";
+import { SortTh } from "../../components/SortTh";
+import { useSort } from "../../lib/sort";
 import { formatBytes, formatKb, formatNumber, relativeTime } from "../../lib/format";
 import type { TabProps } from "./ServerDetailPage";
 
@@ -11,7 +13,7 @@ function NoData({ what }: { what: string }) {
   );
 }
 
-function StateBadge({ state, ok = ["running"], bad = ["dead", "crashed", "restarting"] }: { state: string; ok?: string[]; bad?: string[] }) {
+export function StateBadge({ state, ok = ["running"], bad = ["dead", "crashed", "restarting"] }: { state: string; ok?: string[]; bad?: string[] }) {
   const cls = ok.includes(state)
     ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-300"
     : bad.includes(state)
@@ -42,46 +44,7 @@ export function ContainersTab({ detail }: TabProps) {
             {e.error && <ErrorBox error={`${e.engine}: ${e.error}`} />}
             {!e.error && e.containers.length === 0 && <EmptyState title="No containers" />}
             {e.containers.length > 0 && (
-              <div className="overflow-x-auto">
-                <table className="table-base tabular">
-                  <thead>
-                    <tr>
-                      <th>Container</th>
-                      <th>Image</th>
-                      <th>State</th>
-                      <th>Health</th>
-                      <th>Status</th>
-                      <th className="text-right">CPU</th>
-                      <th className="text-right">Memory</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {e.containers.map((c) => (
-                      <tr key={c.id || c.name}>
-                        <td>
-                          <div className="font-medium">{c.name}</div>
-                          <div className="font-mono text-xs text-zinc-500">{c.id}</div>
-                        </td>
-                        <td className="max-w-xs truncate text-xs" title={c.image}>
-                          {c.image}
-                        </td>
-                        <td>
-                          <StateBadge state={c.state} />
-                          {c.exit_code != null && c.state === "exited" && <span className="ml-1 text-xs text-zinc-500">({c.exit_code})</span>}
-                        </td>
-                        <td className={`text-xs ${c.health === "unhealthy" ? "font-medium text-red-600 dark:text-red-400" : c.health === "healthy" ? "text-emerald-700 dark:text-emerald-400" : "text-zinc-500"}`}>
-                          {c.health ?? "–"}
-                        </td>
-                        <td className="text-xs text-zinc-500">{c.status}</td>
-                        <td className="text-right">{c.cpu_percent == null ? "–" : `${formatNumber(c.cpu_percent, 1)}%`}</td>
-                        <td className="text-right text-xs">
-                          {c.mem_usage_bytes == null ? "–" : `${formatBytes(c.mem_usage_bytes)}${c.mem_limit_bytes ? ` / ${formatBytes(c.mem_limit_bytes)}` : ""}`}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+              <ContainerTable containers={e.containers} />
             )}
           </Section>
         );
@@ -109,98 +72,186 @@ export function VmsTab({ detail, t }: TabProps) {
         {d.error && <ErrorBox error={d.error} />}
         {!d.error && d.domains.length === 0 && <EmptyState title="No virtual machines" />}
         {d.domains.length > 0 && (
-          <div className="overflow-x-auto">
-            <table className="table-base tabular">
-              <thead>
-                <tr>
-                  <th>VM</th>
-                  <th>State</th>
-                  <th className="text-right">vCPUs</th>
-                  <th className="text-right">Memory (used / max)</th>
-                  <th>Autostart</th>
-                  <th>Persistent</th>
-                </tr>
-              </thead>
-              <tbody>
-                {d.domains.map((x) => (
-                  <tr key={x.name}>
-                    <td className="font-medium">{x.name}</td>
-                    <td>
-                      <StateBadge state={x.state} />
-                      {x.autostart && x.state !== "running" && <span className="ml-1 text-xs text-amber-600 dark:text-amber-400">autostart!</span>}
-                    </td>
-                    <td className="text-right">{x.vcpus ?? "–"}</td>
-                    <td className="text-right text-xs">
-                      {x.used_memory_kb == null ? "–" : formatKb(x.used_memory_kb)} / {x.max_memory_kb == null ? "–" : formatKb(x.max_memory_kb)}
-                    </td>
-                    <td className="text-xs">{x.autostart == null ? "–" : x.autostart ? "yes" : "no"}</td>
-                    <td className="text-xs">{x.persistent == null ? "–" : x.persistent ? "yes" : "no"}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+          <DomainTable domains={d.domains} />
         )}
       </Section>
       {d.pools.length > 0 && (
         <Section title="Storage pools">
-          <table className="table-base tabular">
-            <thead>
-              <tr>
-                <th>Pool</th>
-                <th>State</th>
-                <th className="text-right">Capacity</th>
-                <th className="text-right">Allocated</th>
-                <th className="text-right">Available</th>
-                <th className="w-48">Usage</th>
-              </tr>
-            </thead>
-            <tbody>
-              {d.pools.map((x) => {
-                const used = x.capacity_bytes && x.allocation_bytes != null ? (x.allocation_bytes * 100) / x.capacity_bytes : null;
-                return (
-                  <tr key={x.name}>
-                    <td className="font-medium">{x.name}</td>
-                    <td>
-                      <StateBadge state={x.state} bad={["inactive", "inaccessible"]} />
-                    </td>
-                    <td className="text-right">{x.capacity_bytes == null ? "–" : formatBytes(x.capacity_bytes)}</td>
-                    <td className="text-right">{x.allocation_bytes == null ? "–" : formatBytes(x.allocation_bytes)}</td>
-                    <td className="text-right">{x.available_bytes == null ? "–" : formatBytes(x.available_bytes)}</td>
-                    <td>{used == null ? "–" : <UsageBar percent={used} warn={t.disk_warn} crit={t.disk_crit} />}</td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
+          <PoolTable pools={d.pools} t={t} />
         </Section>
       )}
       {d.networks.length > 0 && (
         <Section title="Networks">
-          <table className="table-base">
-            <thead>
-              <tr>
-                <th>Network</th>
-                <th>State</th>
-                <th>Bridge</th>
-                <th>Autostart</th>
-              </tr>
-            </thead>
-            <tbody>
-              {d.networks.map((n) => (
-                <tr key={n.name}>
-                  <td className="font-medium">{n.name}</td>
-                  <td>
-                    <StateBadge state={n.active ? "active" : "inactive"} ok={["active"]} bad={n.autostart ? ["inactive"] : []} />
-                  </td>
-                  <td className="font-mono text-xs">{n.bridge ?? "–"}</td>
-                  <td className="text-xs">{n.autostart ? "yes" : "no"}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+          <NetworkTable networks={d.networks} />
         </Section>
       )}
     </div>
+  );
+}
+
+const yesNo = (v: boolean | null) => (v == null ? "–" : v ? "yes" : "no");
+
+function ContainerTable({ containers }: { containers: Container[] }) {
+  const [rows, sort] = useSort(
+    containers,
+    {
+      name: (c) => c.name, image: (c) => c.image, state: (c) => c.state, health: (c) => c.health, status: (c) => c.status,
+      cpu: (c) => c.cpu_percent, mem: (c) => c.mem_usage_bytes,
+    },
+    { key: "name", dir: "asc" },
+  );
+  return (
+    <div className="overflow-x-auto">
+      <table className="table-base tabular">
+        <thead>
+          <tr>
+            <SortTh sort={sort} k="name">Container</SortTh>
+            <SortTh sort={sort} k="image">Image</SortTh>
+            <SortTh sort={sort} k="state">State</SortTh>
+            <SortTh sort={sort} k="health">Health</SortTh>
+            <SortTh sort={sort} k="status">Status</SortTh>
+            <SortTh sort={sort} k="cpu" numeric>CPU</SortTh>
+            <SortTh sort={sort} k="mem" numeric>Memory</SortTh>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((c) => (
+            <tr key={c.id || c.name}>
+              <td>
+                <div className="font-medium">{c.name}</div>
+                <div className="font-mono text-xs text-zinc-500">{c.id}</div>
+              </td>
+              <td className="max-w-xs truncate text-xs" title={c.image}>
+                {c.image}
+              </td>
+              <td>
+                <StateBadge state={c.state} />
+                {c.exit_code != null && c.state === "exited" && <span className="ml-1 text-xs text-zinc-500">({c.exit_code})</span>}
+              </td>
+              <td className={`text-xs ${c.health === "unhealthy" ? "font-medium text-red-600 dark:text-red-400" : c.health === "healthy" ? "text-emerald-700 dark:text-emerald-400" : "text-zinc-500"}`}>
+                {c.health ?? "–"}
+              </td>
+              <td className="text-xs text-zinc-500">{c.status}</td>
+              <td className="text-right">{c.cpu_percent == null ? "–" : `${formatNumber(c.cpu_percent, 1)}%`}</td>
+              <td className="text-right text-xs">
+                {c.mem_usage_bytes == null ? "–" : `${formatBytes(c.mem_usage_bytes)}${c.mem_limit_bytes ? ` / ${formatBytes(c.mem_limit_bytes)}` : ""}`}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+function DomainTable({ domains }: { domains: VmDomain[] }) {
+  const [rows, sort] = useSort(
+    domains,
+    { name: (x) => x.name, state: (x) => x.state, vcpus: (x) => x.vcpus, mem: (x) => x.max_memory_kb, autostart: (x) => x.autostart, persistent: (x) => x.persistent },
+    { key: "name", dir: "asc" },
+  );
+  return (
+    <div className="overflow-x-auto">
+      <table className="table-base tabular">
+        <thead>
+          <tr>
+            <SortTh sort={sort} k="name">VM</SortTh>
+            <SortTh sort={sort} k="state">State</SortTh>
+            <SortTh sort={sort} k="vcpus" numeric>vCPUs</SortTh>
+            <SortTh sort={sort} k="mem" numeric>Memory (used / max)</SortTh>
+            <SortTh sort={sort} k="autostart">Autostart</SortTh>
+            <SortTh sort={sort} k="persistent">Persistent</SortTh>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((x) => (
+            <tr key={x.name}>
+              <td className="font-medium">{x.name}</td>
+              <td>
+                <StateBadge state={x.state} />
+                {x.autostart && x.state !== "running" && <span className="ml-1 text-xs text-amber-600 dark:text-amber-400">autostart!</span>}
+              </td>
+              <td className="text-right">{x.vcpus ?? "–"}</td>
+              <td className="text-right text-xs">
+                {x.used_memory_kb == null ? "–" : formatKb(x.used_memory_kb)} / {x.max_memory_kb == null ? "–" : formatKb(x.max_memory_kb)}
+              </td>
+              <td className="text-xs">{yesNo(x.autostart)}</td>
+              <td className="text-xs">{yesNo(x.persistent)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+const poolUsage = (x: VmPool) => (x.capacity_bytes && x.allocation_bytes != null ? (x.allocation_bytes * 100) / x.capacity_bytes : null);
+
+function PoolTable({ pools, t }: { pools: VmPool[]; t: Settings }) {
+  const [rows, sort] = useSort(
+    pools,
+    { name: (x) => x.name, state: (x) => x.state, cap: (x) => x.capacity_bytes, alloc: (x) => x.allocation_bytes, avail: (x) => x.available_bytes, pct: poolUsage },
+    { key: "name", dir: "asc" },
+  );
+  return (
+    <div className="overflow-x-auto">
+      <table className="table-base tabular">
+        <thead>
+          <tr>
+            <SortTh sort={sort} k="name">Pool</SortTh>
+            <SortTh sort={sort} k="state">State</SortTh>
+            <SortTh sort={sort} k="cap" numeric>Capacity</SortTh>
+            <SortTh sort={sort} k="alloc" numeric>Allocated</SortTh>
+            <SortTh sort={sort} k="avail" numeric>Available</SortTh>
+            <SortTh sort={sort} k="pct" defaultDir="desc" className="w-48">Usage</SortTh>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((x) => {
+            const used = poolUsage(x);
+            return (
+              <tr key={x.name}>
+                <td className="font-medium">{x.name}</td>
+                <td>
+                  <StateBadge state={x.state} bad={["inactive", "inaccessible"]} />
+                </td>
+                <td className="text-right">{x.capacity_bytes == null ? "–" : formatBytes(x.capacity_bytes)}</td>
+                <td className="text-right">{x.allocation_bytes == null ? "–" : formatBytes(x.allocation_bytes)}</td>
+                <td className="text-right">{x.available_bytes == null ? "–" : formatBytes(x.available_bytes)}</td>
+                <td>{used == null ? "–" : <UsageBar percent={used} warn={t.disk_warn} crit={t.disk_crit} />}</td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+function NetworkTable({ networks }: { networks: VmNetwork[] }) {
+  const [rows, sort] = useSort(networks, { name: (n) => n.name, state: (n) => n.active, bridge: (n) => n.bridge, autostart: (n) => n.autostart }, { key: "name", dir: "asc" });
+  return (
+    <table className="table-base">
+      <thead>
+        <tr>
+          <SortTh sort={sort} k="name">Network</SortTh>
+          <SortTh sort={sort} k="state">State</SortTh>
+          <SortTh sort={sort} k="bridge">Bridge</SortTh>
+          <SortTh sort={sort} k="autostart">Autostart</SortTh>
+        </tr>
+      </thead>
+      <tbody>
+        {rows.map((n) => (
+          <tr key={n.name}>
+            <td className="font-medium">{n.name}</td>
+            <td>
+              <StateBadge state={n.active ? "active" : "inactive"} ok={["active"]} bad={n.autostart ? ["inactive"] : []} />
+            </td>
+            <td className="font-mono text-xs">{n.bridge ?? "–"}</td>
+            <td className="text-xs">{n.autostart ? "yes" : "no"}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
   );
 }

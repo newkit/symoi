@@ -1,10 +1,23 @@
 ---
-# Health: disk usage of local, non-pseudo filesystems.
+# Health: disk usage of local, non-pseudo filesystems (Linux and BSD).
 # Output: {filesystems: [{device, fstype, size_kb, used_kb, available_kb, used_percent, mount}]}
 - name: Collect disk usage
   hosts: all
   gather_facts: false
+  # test hook (stub commands on PATH); not settable through task parameters
+  environment: "{{ symo_env | default({}) }}"
+  vars:
+    sysname: "{{ symo_os | default(uname.stdout | default('Linux')) }}"
+    # BSD pseudo filesystems
+    bsd_skip_fstypes: [devfs, fdescfs, procfs, linprocfs, linsysfs, tmpfs, nullfs, autofs, mfs]
   tasks:
+    # Linux or BSD (pfSense/OPNsense are FreeBSD); symo_os overrides (tests only)
+    - name: Detect operating system
+      ansible.builtin.command: uname -s
+      register: uname
+      changed_when: false
+      when: symo_os is not defined
+
     - name: Run df
       ansible.builtin.command:
         argv: [df, -P, -T, -k, -l, -x, tmpfs, -x, devtmpfs, -x, squashfs, -x, efivarfs]
@@ -12,12 +25,46 @@
       changed_when: false
       # df exits 1 if a single filesystem could not be read; we still parse the rest
       failed_when: df.rc not in [0, 1] or (df.stdout_lines | length) < 2
+      when: sysname == 'Linux'
+
+    - name: Run df (BSD)
+      ansible.builtin.command: df -k -l
+      register: bsd_df
+      changed_when: false
+      failed_when: bsd_df.rc not in [0, 1] or (bsd_df.stdout_lines | length) < 2
+      when: sysname != 'Linux'
+
+    - name: Read mount table (BSD)
+      ansible.builtin.command: mount -p
+      register: bsd_mounts
+      changed_when: false
+      when: sysname != 'Linux'
 
     - name: Build result
       ansible.builtin.set_fact:
         symo_result: >-
           {%- set fs = [] -%}
-          {%- for line in df.stdout_lines[1:] -%}
+          {%- if sysname != 'Linux' -%}
+          {#-   BSD df has no type column: take it from "mount -p" (device mountpoint fstype …) -#}
+          {%-   set types = {} -%}
+          {%-   for line in bsd_mounts.stdout_lines -%}
+          {%-     set m = line.split() -%}
+          {%-     if m | length >= 3 -%}{%- set _ = types.update({m[1]: m[2]}) -%}{%- endif -%}
+          {%-   endfor -%}
+          {%-   for line in bsd_df.stdout_lines[1:] -%}
+          {%-     set f = line.split() -%}
+          {%-     set mnt = f[5:] | join(' ') -%}
+          {%-     set fstype = types.get(mnt, 'unknown') -%}
+          {%-     if f | length >= 6 and fstype not in bsd_skip_fstypes -%}
+          {%-       set used = f[2] | int -%}{%- set avail = f[3] | int -%}
+          {%-       set _ = fs.append({'device': f[0], 'fstype': fstype, 'size_kb': f[1] | int, 'used_kb': used,
+                                       'available_kb': avail,
+                                       'used_percent': ((used * 100.0 / (used + avail)) if (used + avail) > 0 else 0.0) | round(1),
+                                       'mount': mnt}) -%}
+          {%-     endif -%}
+          {%-   endfor -%}
+          {%- endif -%}
+          {%- for line in (df.stdout_lines | default([]))[1:] if sysname == 'Linux' -%}
           {%- set f = line.split() -%}
           {#- overlay mounts are container layers – only keep an overlay root (inside containers) -#}
           {%- if f | length >= 7 and (f[1] != 'overlay' or (f[6:] | join(' ')) == '/') -%}

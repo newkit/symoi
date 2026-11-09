@@ -5,7 +5,8 @@ export type TaskKind =
   | "network" | "net_io"
   | "os_info" | "packages" | "updates" | "logs"              // status
   | "containers" | "libvirt"
-  | "upgrade" | "autoremove" | "reboot"                      // maintenance: changes the server
+  | "proxmox" | "pfsense" | "opnsense" | "webserver"         // only on servers with that capability
+  | "upgrade" | "autoremove" | "cleanup" | "reboot"          // maintenance: changes the server
   | "log_analysis";                                          // analyze: LLM, runs inside the backend
 
 export type TaskGroup = "monitoring" | "maintenance" | "analyze";
@@ -45,6 +46,9 @@ export interface Server {
   enabled: boolean;        // disabled servers are not polled
   description: string;
   group_ids: number[];     // server groups this server belongs to
+  // detected by the OS information task: linux, bsd, freebsd, openbsd, netbsd, proxmox, pfsense,
+  // opnsense, apache, nginx, docker, podman, libvirt; null = not detected yet
+  capabilities: string[] | null;
   created_at: string;
   updated_at: string;
 }
@@ -86,6 +90,10 @@ export interface TaskKindInfo {
   description: string;
   playbook: string | null;   // "cpu.yml"; null = runs inside the backend (log_analysis)
   params: TaskParamSpec[];  // may be empty
+  // capabilities of which the server needs at least one: [] = any server, ["linux"],
+  // ["apache", "nginx"], … Tasks only run on servers that have them; capability specific
+  // tasks (not [] / ["linux"]) wait until the OS information task detected the server.
+  requires: string[];
 }
 // GET /api/task-kinds -> TaskKindInfo[]
 export interface PlaybookSource { kind: TaskKind; playbook: string; path: string; content: string }
@@ -174,7 +182,7 @@ export interface NetIoInterface {
 }
 export interface NetIoData { interval_seconds: number; interfaces: NetIoInterface[] }
 export interface NetworkData { target: string; transmitted: number; received: number; packet_loss_percent: number; rtt_avg_ms: number | null; reachable: boolean; port: number | null; port_open: boolean | null }
-export interface OsInfoData { distribution: string; version: string; major_version: string; release: string; os_family: string; kernel: string; architecture: string; hostname: string; uptime_seconds: number; pkg_mgr: string; boot_id?: string }
+export interface OsInfoData { distribution: string; version: string; major_version: string; release: string; os_family: string; kernel: string; architecture: string; hostname: string; uptime_seconds: number; pkg_mgr: string; boot_id?: string; capabilities?: string[] }
 export interface Package { name: string; version: string; arch: string }
 export interface PackagesData { count: number; packages: Package[] }
 export interface UpdateEntry { name: string; version: string; repo: string }
@@ -193,6 +201,47 @@ export interface VmDomain { name: string; state: string; vcpus: number | null; m
 export interface VmPool { name: string; state: string; autostart: boolean | null; capacity_bytes: number | null; allocation_bytes: number | null; available_bytes: number | null }
 export interface VmNetwork { name: string; active: boolean; autostart: boolean; bridge: string | null }
 export interface LibvirtData { available: boolean; uri: string; version: string | null; error: string | null; domains: VmDomain[]; pools: VmPool[]; networks: VmNetwork[] }
+// Proxmox VE (pvesh)
+export interface PveNode { name: string; online: boolean; cpu_percent: number | null; maxcpu: number | null; mem_bytes: number | null; maxmem_bytes: number | null; uptime_seconds: number | null }
+export interface PveGuest {
+  vmid: number | null; name: string; kind: "qemu" | "lxc"; node: string;
+  status: string;                // running | stopped | paused | …
+  template: boolean;
+  cpu_percent: number | null;    // of maxcpu
+  maxcpu: number | null; mem_bytes: number | null; maxmem_bytes: number | null; uptime_seconds: number | null;
+}
+export interface PveStorage { name: string; node: string; kind: string | null; status: string; shared: boolean; total_bytes: number | null; used_bytes: number | null }
+export interface PveBackup { starttime: number | null; endtime: number | null; status: string; id: string }   // status: OK | running | error text; unix times
+export interface ProxmoxData {
+  available: boolean; error: string | null; version: string | null;
+  node: string | null;           // node the data was collected on
+  cluster_name: string | null; quorate: boolean | null;   // null without cluster
+  nodes: PveNode[]; guests: PveGuest[]; storages: PveStorage[];
+  backups: PveBackup[];          // last vzdump jobs of this node, newest first
+}
+// pfSense / OPNsense (same structure)
+export interface CarpVip { interface: string; vhid: number; state: string }   // MASTER | BACKUP | INIT
+export interface FwGateway { name: string; monitor: string | null; delay_ms: number | null; loss_percent: number | null; status: string }  // online | down | loss | delay | …
+export interface FwService { name: string; description: string; running: boolean }
+export interface FirewallData {
+  flavor: "pfsense" | "opnsense"; available: boolean; version: string | null;
+  pf_enabled: boolean | null; states_current: number | null; states_limit: number | null; rules: number | null;
+  carp: CarpVip[];
+  gateways: FwGateway[] | null;  // null = could not be determined
+  services: FwService[] | null;  // pfSense only
+  errors: string[];              // parts that could not be collected
+}
+// Apache / nginx
+export interface WebCertificate { path: string; subject: string | null; not_after: string | null; days_left: number | null; error: string | null }
+export interface WebServerInfo {
+  software: "apache" | "nginx"; installed: boolean; version: string | null; running: boolean;
+  enabled: boolean | null;       // enabled at boot (systemd)
+  config_ok: boolean | null;     // null = config test could not run (permissions)
+  config_error: string | null; listen: string[]; vhosts: string[]; certificates: WebCertificate[];
+}
+export interface WebserverData { servers: WebServerInfo[] }   // installed web servers only
+// result of "Clear cache and temp files"
+export interface CleanupData { dry_run: boolean; freed_bytes: number; steps: { name: string; freed_bytes: number; detail: string }[] }
 export interface AutoremoveData { pkg_mgr: string; removed: string[]; remaining: number }
 export interface RebootData { rebooted: boolean; reboot_required: boolean; boot_id_before: string; boot_id_after: string; elapsed_seconds: number | null }
 export interface LogAnalysisFinding { severity: "info" | "warning" | "critical"; title: string; description: string; evidence: string[]; recommendation: string }
@@ -311,6 +360,12 @@ export interface StatusSummary {
   containers_total: number | null;
   vms_running: number | null;           // null = libvirt not available
   vms_total: number | null;
+  pve_guests_running: number | null;    // Proxmox VE VMs + containers (no templates)
+  pve_guests_total: number | null;
+  firewall_states_percent: number | null;   // pf state table usage (pfSense / OPNsense)
+  web_running: number | null;           // Apache / nginx running / installed
+  web_total: number | null;
+  cert_min_days_left: number | null;    // first web server TLS certificate to expire
 }
 export interface ServerStatus {
   server: Server;

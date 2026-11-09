@@ -73,7 +73,11 @@ async fn api_end_to_end() {
     assert_eq!(s, StatusCode::NOT_FOUND);
     assert!(v["error"].is_string());
     let (_, kinds) = call(&app, "GET", "/api/task-kinds", None).await;
-    assert_eq!(kinds.as_array().unwrap().len(), 17);
+    assert_eq!(kinds.as_array().unwrap().len(), 22);
+    let ws = kinds.as_array().unwrap().iter().find(|k| k["kind"] == "webserver").unwrap();
+    assert_eq!(ws["requires"], json!(["apache", "nginx"]));
+    let cl = kinds.as_array().unwrap().iter().find(|k| k["kind"] == "cleanup").unwrap();
+    assert_eq!((cl["group"].as_str(), cl["changes_server"].as_bool(), cl["requires"].clone()), (Some("maintenance"), Some(true), json!(["linux"])));
     let ar = kinds.as_array().unwrap().iter().find(|k| k["kind"] == "autoremove").unwrap();
     assert_eq!((ar["group"].as_str(), ar["changes_server"].as_bool(), ar["playbook"].as_str()), (Some("maintenance"), Some(true), Some("autoremove.yml")));
     let la = kinds.as_array().unwrap().iter().find(|k| k["kind"] == "log_analysis").unwrap();
@@ -101,11 +105,11 @@ async fn api_end_to_end() {
     // ---- seeded tasks ----
     let (_, tasks) = call(&app, "GET", "/api/tasks", None).await;
     let tasks = tasks.as_array().unwrap().clone();
-    assert_eq!(tasks.len(), 17);
-    for k in ["disk_io", "net_io", "containers", "libvirt"] {
+    assert_eq!(tasks.len(), 22);
+    for k in ["disk_io", "net_io", "containers", "libvirt", "proxmox", "pfsense", "opnsense", "webserver"] {
         assert_eq!(tasks.iter().find(|t| t["kind"] == k).unwrap()["periodic"], true, "{k} is a periodic monitoring task");
     }
-    for k in ["reboot", "log_analysis", "autoremove"] {
+    for k in ["reboot", "log_analysis", "autoremove", "cleanup"] {
         assert_eq!(tasks.iter().find(|t| t["kind"] == k).unwrap()["periodic"], false, "{k} is seeded as manual task");
     }
     let upgrade_task = tasks.iter().find(|t| t["kind"] == "upgrade").unwrap().clone();
@@ -395,10 +399,13 @@ async fn api_end_to_end() {
         let app = app.clone();
         async move { call(&app, "POST", &format!("/api/servers/{db1_id}/run"), body).await }
     };
-    // no selection: all enabled monitoring tasks, never the server update
-    let enabled_monitoring = sqlx::query_as::<_, (i64,)>(
-        "SELECT count(*) FROM tasks WHERE enabled AND kind NOT IN ('upgrade', 'autoremove', 'reboot', 'log_analysis') AND (server_ids = '{}' OR $1 = ANY(server_ids))",
-    )
+    // no selection: all enabled monitoring tasks, never the server update –
+    // capabilities are not detected yet, so no capability specific tasks
+    let (_, srv) = call(&app, "GET", &format!("/api/servers/{db1_id}"), None).await;
+    assert_eq!(srv["capabilities"], Value::Null, "{srv}");
+    let monitoring_sql = "SELECT count(*) FROM tasks WHERE enabled AND kind NOT IN ('upgrade', 'autoremove', 'cleanup', 'reboot', 'log_analysis', \
+        'containers', 'libvirt', 'proxmox', 'pfsense', 'opnsense', 'webserver') AND (server_ids = '{}' OR $1 = ANY(server_ids))";
+    let enabled_monitoring = sqlx::query_as::<_, (i64,)>(monitoring_sql)
     .bind(db1_id)
     .fetch_one(&pool)
     .await
@@ -416,6 +423,40 @@ async fn api_end_to_end() {
         Some(json!({"name": "web1 only", "kind": "cpu", "server_ids": [web1_id]}))).await;
     let (s, v) = run(Some(json!({"task_ids": [only_web1["id"]]}))).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+
+    // ---- capabilities (from the latest os_info result), on a fresh server ----
+    let (s, fw1) = call(&app, "POST", "/api/servers", Some(json!({
+        "name": "fw1", "hostname": "fw1.invalid", "username": "admin", "auth_method": "password", "password": "x"}))).await;
+    assert_eq!(s, StatusCode::CREATED, "{fw1}");
+    let fw1_id = fw1["id"].as_i64().unwrap();
+    assert_eq!(fw1["capabilities"], Value::Null, "not detected yet");
+    let run_fw = |body: Option<Value>| {
+        let app = app.clone();
+        async move { call(&app, "POST", &format!("/api/servers/{fw1_id}/run"), body).await }
+    };
+    let task_id = |kind: &str| tasks.iter().find(|t| t["kind"] == kind).unwrap()["id"].as_i64().unwrap();
+    let (s, v) = run_fw(Some(json!({"task_ids": [task_id("webserver")]}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "not detected yet: {v}");
+    assert!(v["error"].as_str().unwrap_or_default().contains("OS information"), "{v}");
+    let os_info = |caps: Value| json!({"distribution": "FreeBSD", "version": "14", "major_version": "14", "release": "", "os_family": "FreeBSD",
+        "kernel": "14.0", "architecture": "amd64", "hostname": "fw", "uptime_seconds": 10, "pkg_mgr": "pkg", "boot_id": "b", "capabilities": caps});
+    sqlx::query("INSERT INTO results (server_id, kind, collected_at, data) VALUES ($1, 'os_info', now() - interval '1 hour', $2)")
+        .bind(fw1_id).bind(os_info(json!(["linux", "nginx"]))).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO results (server_id, kind, collected_at, data) VALUES ($1, 'os_info', now(), $2)")
+        .bind(fw1_id).bind(os_info(json!(["freebsd", "bsd", "pfsense"]))).execute(&pool).await.unwrap();
+    let (_, srv) = call(&app, "GET", &format!("/api/servers/{fw1_id}"), None).await;
+    assert_eq!(srv["capabilities"], json!(["freebsd", "bsd", "pfsense"]), "the newest os_info counts");
+    let (s, v) = run_fw(Some(json!({"task_ids": [task_id("webserver")]}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert!(v["error"].as_str().unwrap_or_default().contains("detected: freebsd, bsd, pfsense"), "{v}");
+    let (s, v) = call(&app, "POST", &format!("/api/tasks/{}/run", task_id("disk_io")), Some(json!({"server_id": fw1_id}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "Linux only: {v}");
+    let (s, v) = run_fw(None).await;
+    let generic: (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM tasks WHERE enabled AND server_ids = '{}' AND group_ids = '{}' \
+         AND kind IN ('cpu', 'memory', 'disk', 'network', 'os_info', 'packages', 'logs', 'pfsense')")
+        .fetch_one(&pool).await.unwrap();
+    assert_eq!((s, v["queued"].as_i64()), (StatusCode::OK, Some(generic.0)), "generic tasks + pfSense on a pfSense box: {v}");
 
     // ---- seeding on upgrade from <= 0.0.8 (only the flag `seeded`, 9 kinds) ----
     // new kinds are added once, deleted tasks are not recreated

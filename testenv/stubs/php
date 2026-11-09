@@ -1,0 +1,3 @@
+#!/bin/sh
+# stub: pfSense PHP service status (openvpn stopped)
+echo '[{"name":"unbound","description":"DNS Resolver","running":true},{"name":"openvpn","description":"OpenVPN client","running":false}]'

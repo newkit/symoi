@@ -221,6 +221,12 @@ function TaskFormModal({
         {info && (
           <div className="rounded-md bg-zinc-50 p-3 text-sm dark:bg-zinc-800/50">
             <div className="text-zinc-700 dark:text-zinc-300">{info.description}</div>
+            {(info.requires ?? []).length > 0 && (
+              <div className="mt-1 text-xs text-zinc-500">
+                Runs only on servers with {info.requires.join(" or ")}
+                {info.requires.join() === "linux" ? "" : " (detected by the OS information task)"} – other servers are skipped.
+              </div>
+            )}
             <div className="mt-1 text-xs text-zinc-500">
               {info.playbook ? (
                 <>

@@ -137,8 +137,8 @@ fn is_monitoring(t: &TaskRow) -> bool {
 }
 
 /// Tasks to run on `servers`: the explicit selection (each task must apply to
-/// at least one of the servers) or, without selection, the enabled monitoring
-/// tasks.
+/// and be supported by at least one of the servers) or, without selection,
+/// the enabled monitoring tasks.
 pub fn select_tasks(tasks: &[TaskRow], task_ids: Option<&[i64]>, servers: &[ServerRow]) -> AppResult<Vec<TaskRow>> {
     match task_ids {
         None => Ok(tasks.iter().filter(|t| t.enabled && is_monitoring(t)).cloned().collect()),
@@ -150,6 +150,14 @@ pub fn select_tasks(tasks: &[TaskRow], task_ids: Option<&[i64]>, servers: &[Serv
                 if !servers.iter().any(|s| t.applies_to(s)) {
                     return Err(AppError::BadRequest(format!("task '{}' is not assigned to the selected server(s)", t.name)));
                 }
+                if !servers.iter().any(|s| t.runs_on(s)) {
+                    let s = servers.iter().find(|s| t.applies_to(s)).expect("checked above");
+                    return Err(AppError::BadRequest(if servers.len() == 1 {
+                        t.unsupported_message(s)
+                    } else {
+                        format!("none of the selected servers supports '{}'", t.name)
+                    }));
+                }
                 if !out.iter().any(|o| o.id == t.id) {
                     out.push(t.clone());
                 }
@@ -159,11 +167,12 @@ pub fn select_tasks(tasks: &[TaskRow], task_ids: Option<&[i64]>, servers: &[Serv
     }
 }
 
-/// Queue the tasks on the servers where they apply; returns the number of runs.
+/// Queue the tasks on the servers where they apply and are supported;
+/// returns the number of runs.
 pub fn queue(st: &AppState, tasks: &[TaskRow], servers: &[ServerRow]) -> usize {
     let mut queued = 0;
     for s in servers {
-        for t in tasks.iter().filter(|t| t.applies_to(s)) {
+        for t in tasks.iter().filter(|t| t.runs_on(s)) {
             if st.executor.spawn(t.clone(), s.clone()) {
                 queued += 1;
             }

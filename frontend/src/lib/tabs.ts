@@ -1,0 +1,42 @@
+import type { TaskKind } from "../api/types";
+
+/**
+ * Capabilities a server detail tab needs (one of them), mirroring the task
+ * kinds' `requires` in the backend. Tabs not listed work on every server.
+ */
+export const TAB_REQUIRES: Record<string, string[]> = {
+  io: ["linux"],
+  disk_io: ["linux"],
+  net_io: ["linux"],
+  updates: ["linux"],
+  containers: ["docker", "podman"],
+  vms: ["libvirt"],
+  proxmox: ["proxmox"],
+  firewall: ["pfsense", "opnsense"],
+  web: ["apache", "nginx"],
+};
+
+/** Task kinds whose data a tab shows (to keep tabs with data before detection). */
+export const TAB_KINDS: Record<string, TaskKind[]> = {
+  io: ["io_pressure"],
+  disk_io: ["disk_io"],
+  net_io: ["net_io"],
+  updates: ["updates", "upgrade", "autoremove", "cleanup"],
+  containers: ["containers"],
+  vms: ["libvirt"],
+  proxmox: ["proxmox"],
+  firewall: ["pfsense", "opnsense"],
+  web: ["webserver"],
+};
+
+/**
+ * Whether a tab is shown for a server: with detected capabilities only if the
+ * server has one of the required ones; before detection (null) generic and
+ * Linux tabs are shown, capability specific ones only when data exists.
+ */
+export function tabVisible(tab: string, caps: string[] | null | undefined, hasData: (k: TaskKind) => boolean): boolean {
+  const req = TAB_REQUIRES[tab];
+  if (!req) return true;
+  if (caps == null) return (req.length === 1 && req[0] === "linux") || (TAB_KINDS[tab] ?? []).some(hasData);
+  return req.some((r) => caps.includes(r));
+}

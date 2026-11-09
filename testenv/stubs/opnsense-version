@@ -1,0 +1,3 @@
+#!/bin/sh
+# stub: OPNsense version
+if [ "$1" = "-O" ]; then echo '{"product_name":"OPNsense","product_version":"24.7.5","product_arch":"amd64"}'; else echo 'OPNsense 24.7.5 (amd64)'; fi

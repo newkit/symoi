@@ -2,7 +2,7 @@
 
 use crate::{
     kinds::{
-        ContainersData, CpuData, DiskData, DiskIoData, IoPressureData, LibvirtData, NetIoData, LogAnalysisData, LogsData, MemoryData, NetworkData, OsInfoData, TaskKind,
+        ContainersData, CpuData, FirewallData, ProxmoxData, WebserverData, DiskData, DiskIoData, IoPressureData, LibvirtData, NetIoData, LogAnalysisData, LogsData, MemoryData, NetworkData, OsInfoData, TaskKind,
         UpdatesData, UpgradeData,
     },
     settings::Settings,
@@ -65,6 +65,16 @@ pub struct Summary {
     pub vms_total: Option<usize>,
     /// severity of the latest LLM log analysis (ok | warning | critical)
     pub log_analysis: Option<String>,
+    /// Proxmox VE guests (VMs + containers, without templates)
+    pub pve_guests_running: Option<usize>,
+    pub pve_guests_total: Option<usize>,
+    /// pf state table usage in % (pfSense / OPNsense)
+    pub firewall_states_percent: Option<f64>,
+    /// web servers (Apache / nginx) running / installed
+    pub web_running: Option<usize>,
+    pub web_total: Option<usize>,
+    /// days until the first web server TLS certificate expires
+    pub cert_min_days_left: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -316,6 +326,112 @@ pub fn evaluate(s: &Settings, input: &StatusInput) -> Evaluation {
         }
         for n in v.networks.iter().filter(|n| !n.active && n.autostart) {
             push(IssueSeverity::Warning, "libvirt", format!("Network {} is inactive although it is set to autostart", n.name));
+        }
+    }
+
+    // Proxmox VE
+    if let Some(p) = get::<ProxmoxData>(latest, TaskKind::Proxmox) {
+        if let Some(err) = p.error.as_ref().filter(|_| p.available) {
+            push(IssueSeverity::Warning, "proxmox", format!("Proxmox VE: {}", err.chars().take(160).collect::<String>()));
+        } else if p.available {
+            let guests: Vec<_> = p.guests.iter().filter(|g| !g.template).collect();
+            summary.pve_guests_total = Some(guests.len());
+            summary.pve_guests_running = Some(guests.iter().filter(|g| g.status == "running").count());
+        }
+        if p.quorate == Some(false) {
+            push(IssueSeverity::Critical, "proxmox", format!("Cluster {} has lost quorum", p.cluster_name.as_deref().unwrap_or("")));
+        }
+        for n in p.nodes.iter().filter(|n| !n.online) {
+            push(IssueSeverity::Critical, "proxmox", format!("Cluster node {} is offline", n.name));
+        }
+        // shared storages are listed once per node – report each storage once
+        let mut seen = HashSet::new();
+        for st in &p.storages {
+            if !seen.insert((st.name.as_str(), if st.shared { "" } else { st.node.as_str() })) {
+                continue;
+            }
+            if st.status != "available" {
+                push(IssueSeverity::Warning, "proxmox", format!("Storage {} on {} is {}", st.name, st.node, st.status));
+            } else if let (Some(total), Some(used)) = (st.total_bytes, st.used_bytes) {
+                if total > 0 {
+                    let pct = used as f64 * 100.0 / total as f64;
+                    let msg = || format!("Storage {} on {} is {pct:.1}% full", st.name, st.node);
+                    if pct >= s.disk_crit {
+                        push(IssueSeverity::Critical, "proxmox", msg());
+                    } else if pct >= s.disk_warn {
+                        push(IssueSeverity::Warning, "proxmox", msg());
+                    }
+                }
+            }
+        }
+        if let Some(b) = p.backups.iter().find(|b| b.status != "running") {
+            if b.status != "OK" {
+                push(IssueSeverity::Warning, "proxmox", format!("Last backup job failed: {}", b.status.chars().take(160).collect::<String>()));
+            }
+        }
+    }
+
+    // pfSense / OPNsense
+    for kind in [TaskKind::Pfsense, TaskKind::Opnsense] {
+        let Some(f) = get::<FirewallData>(latest, kind) else { continue };
+        let cat = kind.as_str();
+        let name = kind.label();
+        if f.pf_enabled == Some(false) {
+            push(IssueSeverity::Critical, cat, format!("{name}: packet filter is disabled"));
+        }
+        if let Some(pct) = f.state_usage_percent() {
+            summary.firewall_states_percent = Some(round1(pct));
+            let msg = || format!("{name}: state table {pct:.1}% full ({} of {})", f.states_current.unwrap_or(0), f.states_limit.unwrap_or(0));
+            if pct >= s.disk_crit {
+                push(IssueSeverity::Critical, cat, msg());
+            } else if pct >= s.disk_warn {
+                push(IssueSeverity::Warning, cat, msg());
+            }
+        }
+        for g in f.gateways.iter().flatten() {
+            match g.status.as_str() {
+                "online" => {}
+                "down" | "force_down" | "offline" => push(IssueSeverity::Critical, cat, format!("{name}: gateway {} is down", g.name)),
+                other => {
+                    let detail = match (g.loss_percent, g.delay_ms) {
+                        (Some(l), Some(d)) => format!(" ({l}% loss, {d} ms)"),
+                        _ => String::new(),
+                    };
+                    push(IssueSeverity::Warning, cat, format!("{name}: gateway {} reports {other}{detail}", g.name))
+                }
+            }
+        }
+        for v in f.carp.iter().filter(|v| v.state == "INIT") {
+            push(IssueSeverity::Warning, cat, format!("{name}: CARP vhid {} on {} is in INIT state", v.vhid, v.interface));
+        }
+        for sv in f.services.iter().flatten().filter(|sv| !sv.running) {
+            let d = if sv.description.is_empty() { String::new() } else { format!(" ({})", sv.description) };
+            push(IssueSeverity::Warning, cat, format!("{name}: service {}{d} is not running", sv.name));
+        }
+    }
+
+    // Apache / nginx
+    if let Some(w) = get::<WebserverData>(latest, TaskKind::Webserver) {
+        summary.web_total = Some(w.servers.len());
+        summary.web_running = Some(w.servers.iter().filter(|x| x.running).count());
+        summary.cert_min_days_left = w.servers.iter().flat_map(|x| &x.certificates).filter_map(|c| c.days_left).min();
+        for x in &w.servers {
+            let name = if x.software == "nginx" { "nginx" } else { "Apache" };
+            if !x.running && x.enabled == Some(true) {
+                push(IssueSeverity::Critical, "webserver", format!("{name} is not running although it is enabled"));
+            }
+            if x.config_ok == Some(false) {
+                let e = x.config_error.as_deref().unwrap_or("").chars().take(160).collect::<String>();
+                push(IssueSeverity::Warning, "webserver", format!("{name} configuration test failed: {e}"));
+            }
+            for c in &x.certificates {
+                match c.days_left {
+                    Some(d) if d < 0 => push(IssueSeverity::Critical, "webserver", format!("{name}: certificate {} expired {} day(s) ago", c.path, -d)),
+                    Some(d) if d < 7 => push(IssueSeverity::Critical, "webserver", format!("{name}: certificate {} expires in {d} day(s)", c.path)),
+                    Some(d) if d < 30 => push(IssueSeverity::Warning, "webserver", format!("{name}: certificate {} expires in {d} days", c.path)),
+                    _ => {}
+                }
+            }
         }
     }
 
@@ -727,6 +843,76 @@ mod tests {
 
     fn vm(name: &str, state: &str, autostart: bool) -> Value {
         json!({"name": name, "state": state, "vcpus": 2, "max_memory_kb": 1, "used_memory_kb": 1, "autostart": autostart, "persistent": true})
+    }
+
+    fn proxmox(quorate: Option<bool>, node_online: bool, storage: (&str, u64), backup: &str) -> Value {
+        json!({"available": true, "error": null, "version": "8.2.4", "node": "pve1", "cluster_name": "lab", "quorate": quorate,
+            "nodes": [{"name": "pve1", "online": true, "cpu_percent": 1.0, "maxcpu": 8, "mem_bytes": 1, "maxmem_bytes": 2, "uptime_seconds": 3},
+                      {"name": "pve2", "online": node_online, "cpu_percent": null, "maxcpu": null, "mem_bytes": null, "maxmem_bytes": null, "uptime_seconds": null}],
+            "guests": [{"vmid": 100, "name": "web", "kind": "qemu", "node": "pve1", "status": "running", "template": false,
+                        "cpu_percent": 1.0, "maxcpu": 2, "mem_bytes": 1, "maxmem_bytes": 2, "uptime_seconds": 1},
+                       {"vmid": 900, "name": "tpl", "kind": "qemu", "node": "pve1", "status": "stopped", "template": true,
+                        "cpu_percent": null, "maxcpu": 2, "mem_bytes": null, "maxmem_bytes": null, "uptime_seconds": null}],
+            "storages": [{"name": "local", "node": "pve1", "kind": "dir", "status": storage.0, "shared": false, "total_bytes": 100, "used_bytes": storage.1}],
+            "backups": [{"starttime": 2, "endtime": null, "status": "running", "id": ""}, {"starttime": 1, "endtime": 2, "status": backup, "id": ""}]})
+    }
+
+    #[test]
+    fn proxmox_rules() {
+        let e = eval(one(TaskKind::Proxmox, proxmox(Some(true), true, ("available", 50), "OK")));
+        assert_eq!(e.status, StatusColor::Green, "{:?}", e.issues);
+        assert_eq!((e.summary.pve_guests_running, e.summary.pve_guests_total), (Some(1), Some(1)), "templates do not count");
+        assert_eq!(eval(one(TaskKind::Proxmox, proxmox(Some(false), true, ("available", 50), "OK"))).status, StatusColor::Red);
+        assert_eq!(eval(one(TaskKind::Proxmox, proxmox(None, false, ("available", 50), "OK"))).status, StatusColor::Red);
+        assert_eq!(eval(one(TaskKind::Proxmox, proxmox(Some(true), true, ("unknown", 0), "OK"))).status, StatusColor::Yellow);
+        assert_eq!(eval(one(TaskKind::Proxmox, proxmox(Some(true), true, ("available", 85), "OK"))).status, StatusColor::Yellow);
+        assert_eq!(eval(one(TaskKind::Proxmox, proxmox(Some(true), true, ("available", 95), "OK"))).status, StatusColor::Red);
+        let e = eval(one(TaskKind::Proxmox, proxmox(Some(true), true, ("available", 50), "job errors")));
+        assert_eq!(e.status, StatusColor::Yellow);
+        assert!(e.issues[0].message.contains("job errors"), "the newest finished job counts, not the running one");
+    }
+
+    fn firewall(flavor: &str, pf: bool, states: u64, gw: &str, carp: &str, svc_running: bool) -> Value {
+        json!({"flavor": flavor, "available": true, "version": "x", "pf_enabled": pf, "states_current": states, "states_limit": 100, "rules": 3,
+            "carp": [{"interface": "em0", "vhid": 1, "state": carp}],
+            "gateways": [{"name": "WAN", "monitor": "8.8.8.8", "delay_ms": 400.0, "loss_percent": 0.0, "status": gw}],
+            "services": [{"name": "unbound", "description": "DNS Resolver", "running": svc_running}], "errors": []})
+    }
+
+    #[test]
+    fn firewall_rules() {
+        let e = eval(one(TaskKind::Pfsense, firewall("pfsense", true, 10, "online", "MASTER", true)));
+        assert_eq!(e.status, StatusColor::Green, "{:?}", e.issues);
+        assert_eq!(e.summary.firewall_states_percent, Some(10.0));
+        assert_eq!(eval(one(TaskKind::Pfsense, firewall("pfsense", false, 10, "online", "MASTER", true))).status, StatusColor::Red);
+        assert_eq!(eval(one(TaskKind::Opnsense, firewall("opnsense", true, 85, "online", "BACKUP", true))).status, StatusColor::Yellow);
+        assert_eq!(eval(one(TaskKind::Opnsense, firewall("opnsense", true, 95, "online", "BACKUP", true))).status, StatusColor::Red);
+        assert_eq!(eval(one(TaskKind::Pfsense, firewall("pfsense", true, 10, "down", "MASTER", true))).status, StatusColor::Red);
+        let e = eval(one(TaskKind::Opnsense, firewall("opnsense", true, 10, "delay", "MASTER", true)));
+        assert_eq!(e.status, StatusColor::Yellow);
+        assert!(e.issues[0].message.contains("400 ms") && e.issues[0].category == "opnsense");
+        assert_eq!(eval(one(TaskKind::Pfsense, firewall("pfsense", true, 10, "online", "INIT", true))).status, StatusColor::Yellow);
+        assert_eq!(eval(one(TaskKind::Pfsense, firewall("pfsense", true, 10, "online", "MASTER", false))).status, StatusColor::Yellow);
+    }
+
+    fn web(running: bool, enabled: Option<bool>, config_ok: Option<bool>, days: Option<i64>) -> Value {
+        json!({"servers": [{"software": "nginx", "installed": true, "version": "1.22", "running": running, "enabled": enabled,
+            "config_ok": config_ok, "config_error": if config_ok == Some(false) { json!("unknown directive") } else { json!(null) },
+            "listen": ["80"], "vhosts": [],
+            "certificates": [{"path": "/etc/ssl/a.crt", "subject": "CN=a", "not_after": null, "days_left": days, "error": null}]}]})
+    }
+
+    #[test]
+    fn webserver_rules() {
+        let e = eval(one(TaskKind::Webserver, web(true, Some(true), Some(true), Some(90))));
+        assert_eq!(e.status, StatusColor::Green, "{:?}", e.issues);
+        assert_eq!((e.summary.web_running, e.summary.web_total, e.summary.cert_min_days_left), (Some(1), Some(1), Some(90)));
+        assert_eq!(eval(one(TaskKind::Webserver, web(false, Some(true), Some(true), None))).status, StatusColor::Red);
+        assert_eq!(eval(one(TaskKind::Webserver, web(false, Some(false), Some(true), None))).status, StatusColor::Green, "disabled on purpose");
+        assert_eq!(eval(one(TaskKind::Webserver, web(true, None, Some(false), None))).status, StatusColor::Yellow);
+        assert_eq!(eval(one(TaskKind::Webserver, web(true, None, None, Some(20)))).status, StatusColor::Yellow);
+        assert_eq!(eval(one(TaskKind::Webserver, web(true, None, None, Some(3)))).status, StatusColor::Red);
+        assert!(eval(one(TaskKind::Webserver, web(true, None, None, Some(-2)))).issues[0].message.contains("expired 2 day(s) ago"));
     }
 
     #[test]

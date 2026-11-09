@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Task, TaskKindInfo } from "../api/types";
-import { applicableTasks, defaultSelection, selectGroup, selectedActions, taskAppliesTo, taskGroup } from "./runSelection";
+import { applicableTasks, defaultSelection, kindSupported, selectGroup, selectedActions, taskAppliesTo, taskGroup } from "./runSelection";
 
 const kinds = [
   { kind: "cpu", group: "monitoring", category: "health", changes_server: false },
@@ -55,5 +55,26 @@ describe("run selection", () => {
     expect(taskGroup(tasks[2], kinds)).toBe("maintenance");
     expect(taskGroup(tasks[5], kinds)).toBe("analyze");
     expect(taskGroup(task(9, "logs"), kinds)).toBe("monitoring");
+  });
+
+  it("filters by server capabilities", () => {
+    const k = [
+      { kind: "cpu", group: "monitoring", requires: [] },
+      { kind: "disk_io", group: "monitoring", requires: ["linux"] },
+      { kind: "webserver", group: "monitoring", requires: ["apache", "nginx"] },
+    ] as unknown as TaskKindInfo[];
+    expect(kindSupported(k[0], null)).toBe(true);
+    expect(kindSupported(k[1], null)).toBe(true);
+    expect(kindSupported(k[2], null)).toBe(false);
+    expect(kindSupported(k[1], ["freebsd", "bsd", "pfsense"])).toBe(false);
+    expect(kindSupported(k[2], ["linux", "nginx"])).toBe(true);
+    expect(kindSupported(undefined, null)).toBe(true);
+    const ts = [task(1, "cpu"), task(2, "disk_io"), task(3, "webserver")];
+    const ids = (caps: string[] | null) => applicableTasks(ts, [{ id: 1, group_ids: [], capabilities: caps }], k).map((t) => t.id);
+    expect(ids(null)).toEqual([1, 2]);
+    expect(ids(["linux", "apache"])).toEqual([1, 2, 3]);
+    expect(ids(["freebsd", "bsd"])).toEqual([1]);
+    // a group: the union over its servers
+    expect(applicableTasks(ts, [{ id: 1, group_ids: [], capabilities: ["bsd"] }, { id: 2, group_ids: [], capabilities: ["linux", "nginx"] }], k).length).toBe(3);
   });
 });

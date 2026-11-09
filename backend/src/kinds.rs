@@ -20,8 +20,13 @@ pub enum TaskKind {
     Logs,
     Containers,
     Libvirt,
+    Proxmox,
+    Pfsense,
+    Opnsense,
+    Webserver,
     Upgrade,
     Autoremove,
+    Cleanup,
     Reboot,
     LogAnalysis,
 }
@@ -39,7 +44,7 @@ pub enum TaskGroup {
 }
 
 impl TaskKind {
-    pub const ALL: [TaskKind; 17] = [
+    pub const ALL: [TaskKind; 22] = [
         TaskKind::Cpu,
         TaskKind::Memory,
         TaskKind::IoPressure,
@@ -53,8 +58,13 @@ impl TaskKind {
         TaskKind::Logs,
         TaskKind::Containers,
         TaskKind::Libvirt,
+        TaskKind::Proxmox,
+        TaskKind::Pfsense,
+        TaskKind::Opnsense,
+        TaskKind::Webserver,
         TaskKind::Upgrade,
         TaskKind::Autoremove,
+        TaskKind::Cleanup,
         TaskKind::Reboot,
         TaskKind::LogAnalysis,
     ];
@@ -74,6 +84,11 @@ impl TaskKind {
             TaskKind::Logs => "logs",
             TaskKind::Containers => "containers",
             TaskKind::Libvirt => "libvirt",
+            TaskKind::Proxmox => "proxmox",
+            TaskKind::Pfsense => "pfsense",
+            TaskKind::Opnsense => "opnsense",
+            TaskKind::Webserver => "webserver",
+            TaskKind::Cleanup => "cleanup",
             TaskKind::Upgrade => "upgrade",
             TaskKind::Autoremove => "autoremove",
             TaskKind::Reboot => "reboot",
@@ -97,7 +112,7 @@ impl TaskKind {
 
     pub fn group(&self) -> TaskGroup {
         match self {
-            TaskKind::Upgrade | TaskKind::Autoremove | TaskKind::Reboot => TaskGroup::Maintenance,
+            TaskKind::Upgrade | TaskKind::Autoremove | TaskKind::Cleanup | TaskKind::Reboot => TaskGroup::Maintenance,
             TaskKind::LogAnalysis => TaskGroup::Analyze,
             _ => TaskGroup::Monitoring,
         }
@@ -119,11 +134,46 @@ impl TaskKind {
         }
     }
 
+    /// What the server must provide for this kind to run (from the
+    /// capabilities os_info detects).
+    pub fn requires(&self) -> Requirement {
+        match self {
+            TaskKind::IoPressure
+            | TaskKind::DiskIo
+            | TaskKind::NetIo
+            | TaskKind::Updates
+            | TaskKind::Upgrade
+            | TaskKind::Autoremove
+            | TaskKind::Cleanup => Requirement::Linux,
+            TaskKind::Containers => Requirement::Any(&["docker", "podman"]),
+            TaskKind::Libvirt => Requirement::Any(&["libvirt"]),
+            TaskKind::Proxmox => Requirement::Any(&["proxmox"]),
+            TaskKind::Pfsense => Requirement::Any(&["pfsense"]),
+            TaskKind::Opnsense => Requirement::Any(&["opnsense"]),
+            TaskKind::Webserver => Requirement::Any(&["apache", "nginx"]),
+            _ => Requirement::None,
+        }
+    }
+
+    /// Whether this kind applies to a server with the given capabilities
+    /// (`None` = not detected yet: generic and Linux tasks run – they detect
+    /// the server on first contact –, capability specific ones wait for os_info).
+    pub fn supported_by(&self, caps: Option<&[String]>) -> bool {
+        match (self.requires(), caps) {
+            (Requirement::None, _) => true,
+            (Requirement::Linux, None) => true,
+            (Requirement::Linux, Some(c)) => c.iter().any(|x| x == "linux"),
+            (Requirement::Any(_), None) => false,
+            (Requirement::Any(need), Some(c)) => c.iter().any(|x| need.contains(&x.as_str())),
+        }
+    }
+
     /// Run timeout for this kind; `None` = the configured RUN_TIMEOUT_SECS.
     pub fn timeout(&self) -> Option<std::time::Duration> {
         match self {
             TaskKind::Upgrade => Some(std::time::Duration::from_secs(3600)),
-            TaskKind::Autoremove => Some(std::time::Duration::from_secs(1800)),
+            TaskKind::Autoremove | TaskKind::Cleanup => Some(std::time::Duration::from_secs(1800)),
+            TaskKind::Proxmox => Some(std::time::Duration::from_secs(600)),
             // waits for the server to come back (reboot_timeout_seconds <= 1800)
             TaskKind::Reboot => Some(std::time::Duration::from_secs(2100)),
             _ => None,
@@ -158,6 +208,11 @@ impl TaskKind {
             TaskKind::Logs => "Log files",
             TaskKind::Containers => "Containers (Docker/Podman)",
             TaskKind::Libvirt => "Virtual machines (libvirt)",
+            TaskKind::Proxmox => "Proxmox VE",
+            TaskKind::Pfsense => "pfSense",
+            TaskKind::Opnsense => "OPNsense",
+            TaskKind::Webserver => "Web server (Apache/nginx)",
+            TaskKind::Cleanup => "Clear cache and temp files",
             TaskKind::Upgrade => "Update server",
             TaskKind::Autoremove => "Remove unneeded packages",
             TaskKind::Reboot => "Reboot server",
@@ -179,6 +234,11 @@ impl TaskKind {
             TaskKind::Updates => "Upgradable packages and packages that can be auto-removed (apt/dnf/yum/zypper).",
             TaskKind::Containers => "Docker and Podman containers: state, health check, exit code, CPU and memory. With sudo/become root's containers, otherwise those visible to the login user.",
             TaskKind::Libvirt => "libvirt virtual machines (state, vCPUs, memory, autostart), storage pools and networks via virsh. qemu:///system needs sudo/become or the libvirt group.",
+            TaskKind::Proxmox => "Proxmox VE cluster: quorum, nodes, VMs and containers, storages and the last backup jobs (pvesh). Needs sudo/become or root. Only runs on Proxmox VE hosts.",
+            TaskKind::Pfsense => "pfSense firewall: version, packet filter state and state table usage, rules, CARP, gateways (pfSsh.php) and services. Needs sudo/become or root. Only runs on pfSense.",
+            TaskKind::Opnsense => "OPNsense firewall: version, packet filter state and state table usage, rules, CARP and gateways. Needs sudo/become or root. Only runs on OPNsense.",
+            TaskKind::Webserver => "Apache httpd and nginx: version, running/enabled, configuration test, listening ports, virtual hosts and TLS certificate expiry. Config test and certificates usually need sudo/become. Only runs where Apache or nginx is installed.",
+            TaskKind::Cleanup => "Clear the package manager cache (apt/dnf/yum/zypper), vacuum the systemd journal and delete old files in /tmp and /var/tmp. Changes the server! Needs sudo/become or root.",
             TaskKind::Logs => "Transfer log files and the systemd journal, store and analyze them for errors and warnings.",
             TaskKind::Autoremove => "Remove packages that are no longer needed (apt/dnf autoremove, zypper unneeded packages). Changes the server! Needs sudo/become or root.",
             TaskKind::Reboot => "Reboot the server and wait until it is back. Changes the server! Needs sudo/become or root. Optionally only if a reboot is required (e.g. after a kernel update).",
@@ -232,6 +292,16 @@ impl TaskKind {
                     "Also collect journal entries with priority warning or higher."),
                 ParamSpec::new("journal_lines", "Journal lines", ParamType::Number, json!(2000),
                     "Number of most recent journal entries to collect."),
+            ],
+            TaskKind::Cleanup => vec![
+                ParamSpec::new("package_cache", "Clear package cache", ParamType::Boolean, json!(true),
+                    "Remove downloaded package files (apt-get clean, dnf/yum clean all, zypper clean)."),
+                ParamSpec::new("journal_days", "Keep journal (days)", ParamType::Number, json!(30),
+                    "Vacuum systemd journal entries older than N days (0 = keep the journal)."),
+                ParamSpec::new("tmp_days", "Temp file age (days)", ParamType::Number, json!(10),
+                    "Delete files in /tmp and /var/tmp not modified or accessed for N days (0 = keep temp files)."),
+                ParamSpec::new("dry_run", "Dry run", ParamType::Boolean, json!(false),
+                    "Only report what would be freed, change nothing."),
             ],
             TaskKind::Autoremove => vec![ParamSpec::new(
                 "purge", "Also remove configuration files", ParamType::Boolean, json!(false),
@@ -307,6 +377,10 @@ impl TaskKind {
             TaskKind::Logs => norm::<LogsPlaybookOutput>(v),
             TaskKind::Containers => norm::<ContainersData>(v),
             TaskKind::Libvirt => norm::<LibvirtData>(v),
+            TaskKind::Proxmox => norm::<ProxmoxData>(v),
+            TaskKind::Pfsense | TaskKind::Opnsense => norm::<FirewallData>(v),
+            TaskKind::Webserver => norm::<WebserverData>(v),
+            TaskKind::Cleanup => norm::<CleanupData>(v),
             TaskKind::Upgrade => norm::<UpgradeData>(v),
             TaskKind::Autoremove => norm::<AutoremoveData>(v),
             TaskKind::Reboot => norm::<RebootData>(v),
@@ -350,6 +424,11 @@ fn validate_value(key: &str, v: &Value) -> Result<(), String> {
                 && s.chars().all(|c| c.is_ascii_alphanumeric() || "+:/._-?=&@".contains(c));
             if !ok {
                 return Err("libvirt_uri must be a libvirt connection URI like qemu:///system".into());
+            }
+        }
+        "journal_days" | "tmp_days" => {
+            if !(0..=3650).contains(&v.as_i64().unwrap_or(-1)) {
+                return Err(format!("{key} must be between 0 and 3650"));
             }
         }
         "sample_seconds" => {
@@ -407,6 +486,28 @@ impl FromStr for TaskKind {
             .copied()
             .find(|k| k.as_str() == s)
             .ok_or_else(|| format!("unknown task kind '{s}'"))
+    }
+}
+
+/// Capability requirement of a task kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Requirement {
+    /// runs everywhere (Linux and BSD)
+    None,
+    /// needs Linux interfaces (/proc, Linux package managers)
+    Linux,
+    /// needs one of these capabilities
+    Any(&'static [&'static str]),
+}
+
+impl Serialize for Requirement {
+    /// `[]` = none, `["linux"]`, or the alternative capabilities
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Requirement::None => Vec::<&str>::new().serialize(s),
+            Requirement::Linux => vec!["linux"].serialize(s),
+            Requirement::Any(c) => c.serialize(s),
+        }
     }
 }
 
@@ -479,6 +580,8 @@ pub struct TaskKindInfo {
     /// `None` for kinds that run inside the backend (log analysis).
     pub playbook: Option<String>,
     pub params: Vec<ParamSpec>,
+    /// Capabilities of which the server needs at least one (empty = any server).
+    pub requires: Requirement,
 }
 
 pub fn kind_infos() -> Vec<TaskKindInfo> {
@@ -493,6 +596,7 @@ pub fn kind_infos() -> Vec<TaskKindInfo> {
             description: k.description(),
             playbook: k.playbook_file(),
             params: k.params(),
+            requires: k.requires(),
         })
         .collect()
 }
@@ -643,6 +747,10 @@ pub struct OsInfoData {
     /// Changes with every boot (empty for data collected before 0.0.9).
     #[serde(default)]
     pub boot_id: String,
+    /// linux, bsd, freebsd, proxmox, pfsense, opnsense, apache, nginx, docker,
+    /// podman, libvirt (empty for data collected before 0.0.18).
+    #[serde(default)]
+    pub capabilities: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -821,6 +929,190 @@ pub struct LibvirtData {
     pub networks: Vec<VmNetwork>,
 }
 
+// ---------------- Proxmox VE ----------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PveNode {
+    #[serde(default, deserialize_with = "null_as_empty")]
+    pub name: String,
+    pub online: bool,
+    pub cpu_percent: Option<f64>,
+    pub maxcpu: Option<u32>,
+    pub mem_bytes: Option<u64>,
+    pub maxmem_bytes: Option<u64>,
+    pub uptime_seconds: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PveGuest {
+    pub vmid: Option<u64>,
+    #[serde(default, deserialize_with = "null_as_empty")]
+    pub name: String,
+    /// qemu | lxc
+    pub kind: String,
+    #[serde(default, deserialize_with = "null_as_empty")]
+    pub node: String,
+    /// running | stopped | paused | …
+    pub status: String,
+    pub template: bool,
+    pub cpu_percent: Option<f64>,
+    pub maxcpu: Option<u32>,
+    pub mem_bytes: Option<u64>,
+    pub maxmem_bytes: Option<u64>,
+    pub uptime_seconds: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PveStorage {
+    #[serde(default, deserialize_with = "null_as_empty")]
+    pub name: String,
+    #[serde(default, deserialize_with = "null_as_empty")]
+    pub node: String,
+    /// plugin type: dir, lvmthin, zfspool, nfs, …
+    pub kind: Option<String>,
+    /// available | unknown | …
+    pub status: String,
+    pub shared: bool,
+    pub total_bytes: Option<u64>,
+    pub used_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PveBackup {
+    pub starttime: Option<i64>,
+    pub endtime: Option<i64>,
+    /// OK | running | job errors | error text
+    pub status: String,
+    #[serde(default)]
+    pub id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ProxmoxData {
+    /// pvesh is installed
+    pub available: bool,
+    pub error: Option<String>,
+    pub version: Option<String>,
+    /// the node the data was collected on
+    pub node: Option<String>,
+    /// None on a single node without cluster
+    pub cluster_name: Option<String>,
+    pub quorate: Option<bool>,
+    pub nodes: Vec<PveNode>,
+    pub guests: Vec<PveGuest>,
+    pub storages: Vec<PveStorage>,
+    /// last vzdump jobs of this node, newest first
+    pub backups: Vec<PveBackup>,
+}
+
+// ---------------- pfSense / OPNsense ----------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CarpVip {
+    pub interface: String,
+    pub vhid: u32,
+    /// MASTER | BACKUP | INIT
+    pub state: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FwGateway {
+    pub name: String,
+    pub monitor: Option<String>,
+    pub delay_ms: Option<f64>,
+    pub loss_percent: Option<f64>,
+    /// online | down | loss | delay | … (lowercase)
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FwService {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub running: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FirewallData {
+    /// pfsense | opnsense
+    pub flavor: String,
+    /// pfctl is available
+    pub available: bool,
+    pub version: Option<String>,
+    pub pf_enabled: Option<bool>,
+    pub states_current: Option<u64>,
+    pub states_limit: Option<u64>,
+    pub rules: Option<u64>,
+    pub carp: Vec<CarpVip>,
+    /// None = could not be determined
+    pub gateways: Option<Vec<FwGateway>>,
+    pub services: Option<Vec<FwService>>,
+    #[serde(default)]
+    pub errors: Vec<String>,
+}
+
+impl FirewallData {
+    pub fn state_usage_percent(&self) -> Option<f64> {
+        match (self.states_current, self.states_limit) {
+            (Some(c), Some(l)) if l > 0 => Some(c as f64 * 100.0 / l as f64),
+            _ => None,
+        }
+    }
+}
+
+// ---------------- Apache / nginx ----------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WebCertificate {
+    pub path: String,
+    pub subject: Option<String>,
+    pub not_after: Option<String>,
+    pub days_left: Option<i64>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WebServerInfo {
+    /// apache | nginx
+    pub software: String,
+    pub installed: bool,
+    pub version: Option<String>,
+    pub running: bool,
+    /// enabled at boot (systemd); None without systemd
+    pub enabled: Option<bool>,
+    /// configuration test passed; None if it could not run (e.g. permissions)
+    pub config_ok: Option<bool>,
+    pub config_error: Option<String>,
+    pub listen: Vec<String>,
+    pub vhosts: Vec<String>,
+    pub certificates: Vec<WebCertificate>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WebserverData {
+    /// installed web servers only
+    pub servers: Vec<WebServerInfo>,
+}
+
+// ---------------- cleanup ----------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CleanupStep {
+    /// package cache | journal | temp files
+    pub name: String,
+    pub freed_bytes: u64,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CleanupData {
+    pub dry_run: bool,
+    /// freed (or with dry_run: would be freed)
+    pub freed_bytes: u64,
+    pub steps: Vec<CleanupStep>,
+}
+
 /// Raw output of logs.yml (before the backend stores the files).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LogsPlaybookOutput {
@@ -886,7 +1178,7 @@ mod tests {
         assert!(TaskKind::Upgrade.is_action());
         assert_eq!(TaskKind::Upgrade.category(), "maintenance");
         assert!(!TaskKind::Upgrade.seed_periodic());
-        let maintenance = [TaskKind::Upgrade, TaskKind::Autoremove, TaskKind::Reboot];
+        let maintenance = [TaskKind::Upgrade, TaskKind::Autoremove, TaskKind::Cleanup, TaskKind::Reboot];
         assert!(maintenance.iter().all(|k| k.is_action() && !k.seed_periodic()));
         assert!(TaskKind::ALL.iter().filter(|k| !maintenance.contains(k)).all(|k| !k.is_action()));
         assert_eq!(
@@ -934,6 +1226,78 @@ mod tests {
             "pools": [{"name": "p", "state": "running", "autostart": false, "capacity_bytes": 10, "allocation_bytes": 1, "available_bytes": 9}],
             "networks": [{"name": "default", "active": true, "autostart": false, "bridge": "virbr0"}]});
         assert!(TaskKind::Libvirt.normalize_output(l).is_ok());
+    }
+
+    #[test]
+    fn capability_requirements() {
+        let caps = |c: &[&str]| c.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let linux = caps(&["linux", "nginx", "docker"]);
+        let pfsense = caps(&["freebsd", "bsd", "pfsense"]);
+        let pve = caps(&["linux", "proxmox", "libvirt"]);
+        // generic tasks run everywhere, also before detection
+        for k in [TaskKind::Cpu, TaskKind::Memory, TaskKind::Disk, TaskKind::Network, TaskKind::OsInfo, TaskKind::Reboot] {
+            assert!(k.supported_by(None) && k.supported_by(Some(&linux)) && k.supported_by(Some(&pfsense)), "{k}");
+        }
+        // Linux-only tasks: run before detection, not on BSD
+        for k in [TaskKind::DiskIo, TaskKind::NetIo, TaskKind::IoPressure, TaskKind::Updates, TaskKind::Upgrade, TaskKind::Cleanup] {
+            assert!(k.supported_by(None) && k.supported_by(Some(&linux)) && !k.supported_by(Some(&pfsense)), "{k}");
+        }
+        // capability specific: only with the capability, never before detection
+        assert!(TaskKind::Webserver.supported_by(Some(&linux)) && !TaskKind::Webserver.supported_by(Some(&pve)));
+        assert!(TaskKind::Containers.supported_by(Some(&linux)) && !TaskKind::Containers.supported_by(Some(&pfsense)));
+        assert!(TaskKind::Proxmox.supported_by(Some(&pve)) && !TaskKind::Proxmox.supported_by(Some(&linux)));
+        assert!(TaskKind::Pfsense.supported_by(Some(&pfsense)) && !TaskKind::Opnsense.supported_by(Some(&pfsense)));
+        assert!(TaskKind::Libvirt.supported_by(Some(&pve)));
+        for k in [TaskKind::Webserver, TaskKind::Proxmox, TaskKind::Pfsense, TaskKind::Opnsense, TaskKind::Containers, TaskKind::Libvirt] {
+            assert!(!k.supported_by(None), "{k}");
+        }
+        assert_eq!(serde_json::to_value(TaskKind::Cpu.requires()).unwrap(), json!([]));
+        assert_eq!(serde_json::to_value(TaskKind::DiskIo.requires()).unwrap(), json!(["linux"]));
+        assert_eq!(serde_json::to_value(TaskKind::Webserver.requires()).unwrap(), json!(["apache", "nginx"]));
+        // old os_info rows without capabilities still parse
+        let old = json!({"distribution": "Debian", "version": "12", "major_version": "12", "release": "bookworm", "os_family": "Debian",
+            "kernel": "6.1", "architecture": "x86_64", "hostname": "h", "uptime_seconds": 1, "pkg_mgr": "apt", "boot_id": "b"});
+        assert_eq!(TaskKind::OsInfo.normalize_output(old).unwrap()["capabilities"], json!([]));
+    }
+
+    #[test]
+    fn cleanup_params_and_output() {
+        assert_eq!(
+            TaskKind::Cleanup.sanitize_params(&Value::Null).unwrap(),
+            json!({"package_cache": true, "journal_days": 30, "tmp_days": 10, "dry_run": false})
+        );
+        assert!(TaskKind::Cleanup.sanitize_params(&json!({"journal_days": 0, "tmp_days": "7"})).is_ok());
+        for bad in [json!({"journal_days": -1}), json!({"tmp_days": 4000}), json!({"tmp_days": "x"})] {
+            assert!(TaskKind::Cleanup.sanitize_params(&bad).is_err(), "{bad}");
+        }
+        let out = json!({"dry_run": false, "freed_bytes": 10, "steps": [{"name": "journal", "freed_bytes": 10, "detail": "journalctl --vacuum-time=30d"}]});
+        assert!(TaskKind::Cleanup.normalize_output(out).is_ok());
+    }
+
+    #[test]
+    fn proxmox_firewall_webserver_outputs() {
+        for k in [TaskKind::Proxmox, TaskKind::Pfsense, TaskKind::Opnsense, TaskKind::Webserver] {
+            assert_eq!((k.group(), k.category()), (TaskGroup::Monitoring, "status"));
+            assert!(k.seed_periodic() && !k.is_action());
+            assert_eq!(k.sanitize_params(&Value::Null).unwrap(), json!({}));
+        }
+        let p = json!({"available": true, "error": null, "version": "8.2.4", "node": "pve1", "cluster_name": null, "quorate": null,
+            "nodes": [{"name": "pve1", "online": true, "cpu_percent": 5.0, "maxcpu": 8, "mem_bytes": 1, "maxmem_bytes": 2, "uptime_seconds": 3}],
+            "guests": [{"vmid": 100, "name": "web", "kind": "qemu", "node": "pve1", "status": "running", "template": false,
+                        "cpu_percent": null, "maxcpu": 2, "mem_bytes": null, "maxmem_bytes": null, "uptime_seconds": null}],
+            "storages": [{"name": "local", "node": "pve1", "kind": "dir", "status": "available", "shared": false, "total_bytes": 10, "used_bytes": 5}],
+            "backups": [{"starttime": 1, "endtime": 2, "status": "OK", "id": "100"}]});
+        assert!(TaskKind::Proxmox.normalize_output(p).is_ok());
+        let f = json!({"flavor": "pfsense", "available": true, "version": "2.7.2", "pf_enabled": true, "states_current": 50,
+            "states_limit": 100, "rules": 3, "carp": [{"interface": "em0", "vhid": 1, "state": "MASTER"}],
+            "gateways": [{"name": "WAN", "monitor": "8.8.8.8", "delay_ms": 1.2, "loss_percent": 0.0, "status": "online"}],
+            "services": null, "errors": []});
+        let f: FirewallData = serde_json::from_value(TaskKind::Pfsense.normalize_output(f).unwrap()).unwrap();
+        assert_eq!(f.state_usage_percent(), Some(50.0));
+        let w = json!({"servers": [{"software": "nginx", "installed": true, "version": "1.22.1", "running": true, "enabled": true,
+            "config_ok": true, "config_error": null, "listen": ["80"], "vhosts": ["example.org"],
+            "certificates": [{"path": "/etc/ssl/a.crt", "subject": "CN=a", "not_after": "Jan 1 00:00:00 2027 GMT", "days_left": 50, "error": null}]}]});
+        assert!(TaskKind::Webserver.normalize_output(w).is_ok());
     }
 
     #[test]

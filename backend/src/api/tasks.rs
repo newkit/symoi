@@ -212,9 +212,12 @@ pub async fn run(State(st): State<AppState>, Path(id): Path<i64>, body: Bytes) -
             if !task.applies_to(&s) {
                 return Err(AppError::BadRequest("task is not assigned to this server".into()));
             }
+            if !task.supported_by(&s) {
+                return Err(AppError::BadRequest(task.unsupported_message(&s)));
+            }
             vec![s]
         }
-        None => servers.into_iter().filter(|s| s.enabled && task.applies_to(s)).collect(),
+        None => servers.into_iter().filter(|s| s.enabled && task.runs_on(s)).collect(),
     };
     let queued = targets.into_iter().filter(|s| st.executor.spawn(task.clone(), s.clone())).count();
     Ok(Json(json!({ "queued": queued })))

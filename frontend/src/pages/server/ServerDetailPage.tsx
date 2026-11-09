@@ -19,8 +19,10 @@ import { RunsTab } from "./RunsTab";
 import { AnalysisTab } from "./AnalysisTab";
 import { DiskIoTab, NetIoTab } from "./IoLoadTabs";
 import { ContainersTab, VmsTab } from "./VirtTabs";
+import { FirewallTab, ProxmoxTab, WebserverTab } from "./ServiceTabs";
+import { tabVisible } from "../../lib/tabs";
 
-export type TabId = "overview" | "cpu" | "memory" | "io" | "disk" | "disk_io" | "network" | "net_io" | "os" | "packages" | "updates" | "containers" | "vms" | "logs" | "analysis" | "runs";
+export type TabId = "overview" | "cpu" | "memory" | "io" | "disk" | "disk_io" | "network" | "net_io" | "os" | "packages" | "updates" | "containers" | "vms" | "proxmox" | "firewall" | "web" | "logs" | "analysis" | "runs";
 
 const TABS: { id: TabId; label: string }[] = [
   { id: "overview", label: "Overview" },
@@ -36,6 +38,9 @@ const TABS: { id: TabId; label: string }[] = [
   { id: "updates", label: "Updates" },
   { id: "containers", label: "Containers" },
   { id: "vms", label: "VMs" },
+  { id: "proxmox", label: "Proxmox VE" },
+  { id: "firewall", label: "Firewall" },
+  { id: "web", label: "Web server" },
   { id: "logs", label: "Logs" },
   { id: "analysis", label: "Analysis" },
   { id: "runs", label: "Task runs" },
@@ -52,7 +57,13 @@ function latestData<T>(d: ServerStatusDetail, kind: keyof ServerStatusDetail["la
   return p ? { data: p.data as T, at: p.collected_at } : null;
 }
 
-function Overview({ detail, t, go }: TabProps & { go: (t: TabId) => void }) {
+/** Tile color from the (unmuted) issues of these categories. */
+function issueStatus(detail: ServerStatusDetail, categories: string[]): StatusColor {
+  const own = detail.issues.filter((i) => !i.muted && categories.includes(i.category));
+  return own.some((i) => i.severity === "critical") ? "red" : own.length ? "yellow" : "green";
+}
+
+function Overview({ detail, t, go, visible }: TabProps & { go: (t: TabId) => void; visible: (t: TabId) => boolean }) {
   const s = detail.summary;
   const cpu = latestData<CpuData>(detail, "cpu");
   const mem = latestData<MemoryData>(detail, "memory");
@@ -123,6 +134,33 @@ function Overview({ detail, t, go }: TabProps & { go: (t: TabId) => void }) {
         sub={os ? `${os.data.kernel} · up ${formatDuration(os.data.uptime_seconds)}${pkgCount !== undefined ? ` · ${pkgCount} pkgs` : ""}` : at(os)}
         onClick={() => go("os")}
       />
+      {visible("proxmox") && s.pve_guests_total !== null && (
+        <StatTile
+          label="Proxmox VE guests"
+          value={`${s.pve_guests_running ?? 0} / ${s.pve_guests_total}`}
+          sub="running VMs and containers"
+          status={issueStatus(detail, ["proxmox"])}
+          onClick={() => go("proxmox")}
+        />
+      )}
+      {visible("firewall") && (detail.latest.pfsense || detail.latest.opnsense) && (
+        <StatTile
+          label="Firewall state table"
+          value={formatPercent(s.firewall_states_percent)}
+          sub={detail.latest.pfsense ? "pfSense" : "OPNsense"}
+          status={issueStatus(detail, ["pfsense", "opnsense"])}
+          onClick={() => go("firewall")}
+        />
+      )}
+      {visible("web") && s.web_total !== null && s.web_total > 0 && (
+        <StatTile
+          label="Web servers running"
+          value={`${s.web_running ?? 0} / ${s.web_total}`}
+          sub={s.cert_min_days_left === null ? "no TLS certificates found" : `first certificate expires in ${s.cert_min_days_left} d`}
+          status={issueStatus(detail, ["webserver"])}
+          onClick={() => go("web")}
+        />
+      )}
     </div>
   );
 }
@@ -131,7 +169,7 @@ export function ServerDetailPage() {
   const { id } = useParams();
   const serverId = Number(id);
   const [params, setParams] = useSearchParams();
-  const tab = (TABS.some((x) => x.id === params.get("tab")) ? params.get("tab") : "overview") as TabId;
+  const requested = (TABS.some((x) => x.id === params.get("tab")) ? params.get("tab") : "overview") as TabId;
   const go = (t: TabId) => setParams(t === "overview" ? {} : { tab: t }, { replace: false });
   const res = useAsync(() => api.serverStatus(serverId), [serverId], { refreshMs: 30_000, enabled: Number.isFinite(serverId) });
   const t = useThresholds();
@@ -167,6 +205,9 @@ export function ServerDetailPage() {
   if (!res.data) return <ErrorBox error={res.error ?? "Not found"} onRetry={() => void res.reload()} />;
   const d = res.data;
   const props: TabProps = { serverId, detail: d, t };
+  // tabs for capabilities the server does not have (e.g. Proxmox, firewall, Linux-only data on BSD) are hidden
+  const tabs = TABS.filter((x) => tabVisible(x.id, d.server.capabilities, (k) => !!d.latest[k]));
+  const tab: TabId = tabs.some((x) => x.id === requested) ? requested : "overview";
 
   return (
     <div>
@@ -225,11 +266,11 @@ export function ServerDetailPage() {
         )}
       </div>
 
-      <Tabs tabs={TABS} value={tab} onChange={go} />
+      <Tabs tabs={tabs} value={tab} onChange={go} />
 
       {tab === "overview" && (
         <div className="space-y-5">
-          <Overview {...props} go={go} />
+          <Overview {...props} go={go} visible={(id) => tabs.some((x) => x.id === id)} />
           <Section title="Recent task runs">
             <RunsTab {...props} limit={10} compact />
           </Section>
@@ -247,6 +288,9 @@ export function ServerDetailPage() {
       {tab === "updates" && <UpdatesTab {...props} />}
       {tab === "containers" && <ContainersTab {...props} />}
       {tab === "vms" && <VmsTab {...props} />}
+      {tab === "proxmox" && <ProxmoxTab {...props} />}
+      {tab === "firewall" && <FirewallTab {...props} />}
+      {tab === "web" && <WebserverTab {...props} />}
       {tab === "logs" && <LogsTab {...props} />}
       {tab === "analysis" && <AnalysisTab {...props} />}
       {tab === "runs" && <RunsTab {...props} />}

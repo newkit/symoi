@@ -1,27 +1,60 @@
 ---
-# Health: CPU load average and number of CPUs.
+# Health: CPU load average and number of CPUs (Linux and BSD).
 # Output: {load1, load5, load15, cpu_count, running_procs, total_procs}
 - name: Collect CPU load
   hosts: all
   gather_facts: false
+  # test hook (stub commands on PATH); not settable through task parameters
+  environment: "{{ symo_env | default({}) }}"
+  vars:
+    sysname: "{{ symo_os | default(uname.stdout | default('Linux')) }}"
   tasks:
+    # Linux or BSD (pfSense/OPNsense are FreeBSD); symo_os overrides (tests only)
+    - name: Detect operating system
+      ansible.builtin.command: uname -s
+      register: uname
+      changed_when: false
+      when: symo_os is not defined
+
     - name: Read /proc/loadavg
       ansible.builtin.command: cat /proc/loadavg
       register: loadavg
       changed_when: false
+      when: sysname == 'Linux'
 
     - name: Count online CPUs
       ansible.builtin.command: getconf _NPROCESSORS_ONLN
       register: ncpu
       changed_when: false
+      when: sysname == 'Linux'
+
+    - name: Read load and CPU count (BSD)
+      ansible.builtin.command: sysctl -n vm.loadavg hw.ncpu
+      register: bsd_cpu
+      changed_when: false
+      when: sysname != 'Linux'
+
+    - name: Count processes (BSD)
+      ansible.builtin.shell: "ps -ax -o stat= | awk '{n++} /^R/ {r++} END {print r+0, n+0}'"
+      register: bsd_procs
+      changed_when: false
+      when: sysname != 'Linux'
 
     - name: Build result
       ansible.builtin.set_fact:
         symo_result: >-
-          {%- set p = loadavg.stdout.split() -%}
-          {%- set procs = p[3].split('/') -%}
+          {%- if sysname == 'Linux' -%}
+          {%-   set p = loadavg.stdout.split() -%}
+          {%-   set procs = p[3].split('/') -%}
+          {%-   set cpus = ncpu.stdout | int -%}
+          {%- else -%}
+          {#-   vm.loadavg = "{ 0.10 0.20 0.30 }" -#}
+          {%-   set p = bsd_cpu.stdout_lines[0].replace('{', '').replace('}', '').split() -%}
+          {%-   set procs = bsd_procs.stdout.split() -%}
+          {%-   set cpus = bsd_cpu.stdout_lines[1] | int -%}
+          {%- endif -%}
           {{ {'load1': p[0] | float, 'load5': p[1] | float, 'load15': p[2] | float,
-              'cpu_count': ncpu.stdout | int,
+              'cpu_count': cpus,
               'running_procs': procs[0] | int, 'total_procs': procs[1] | int} }}
 
     - name: Write result

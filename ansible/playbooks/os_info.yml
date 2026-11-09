@@ -1,21 +1,22 @@
 ---
-# Status: OS vendor, version and patch level (kernel).
-# Output: {distribution, version, major_version, release, os_family, kernel, architecture, hostname, uptime_seconds, pkg_mgr, boot_id}
+# Status: OS vendor, version and patch level (kernel), plus the capabilities of
+# the server (files/detect.py) that decide which tasks run on it.
+# Output: {distribution, version, major_version, release, os_family, kernel, architecture, hostname,
+#          uptime_seconds, pkg_mgr, boot_id, capabilities}
 - name: Collect OS information
   hosts: all
   gather_facts: true
   gather_subset: [min]
   tasks:
-    - name: Read uptime
-      ansible.builtin.command: cat /proc/uptime
-      register: uptime
+    # capabilities (decide which tasks/tabs apply), uptime and boot id – works on
+    # Linux and BSD (pfSense, OPNsense)
+    - name: Detect capabilities
+      ansible.builtin.script:
+        cmd: files/detect.py
+        executable: "{{ ansible_facts.python.executable | default('python3') }}"
+      register: detect
       changed_when: false
-
-    # changes with every boot – lets the status detect a reboot after an upgrade
-    - name: Read boot id
-      ansible.builtin.command: cat /proc/sys/kernel/random/boot_id
-      register: boot_id
-      changed_when: false
+      timeout: 60
 
     - name: Build result
       ansible.builtin.set_fact:
@@ -28,9 +29,10 @@
               'kernel': ansible_facts.kernel | default(''),
               'architecture': ansible_facts.architecture | default(''),
               'hostname': ansible_facts.fqdn | default(ansible_facts.hostname | default('')),
-              'uptime_seconds': uptime.stdout.split() | first | float | int,
+              'uptime_seconds': (detect.stdout | from_json).uptime_seconds,
               'pkg_mgr': ansible_facts.pkg_mgr | default('unknown'),
-              'boot_id': boot_id.stdout | trim} }}
+              'boot_id': (detect.stdout | from_json).boot_id,
+              'capabilities': (detect.stdout | from_json).capabilities} }}
 
     - name: Write result
       ansible.builtin.copy:

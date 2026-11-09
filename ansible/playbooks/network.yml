@@ -6,14 +6,26 @@
 - name: Check network connectivity
   hosts: all
   gather_facts: false
+  # test hook (stub commands on PATH); not settable through task parameters
+  environment: "{{ symo_env | default({}) }}"
   vars:
     target: "{{ target_host | default('1.1.1.1') }}"
     count: "{{ ping_count | default(3) | int }}"
     tcp_port: "{{ check_port | default(0) | int }}"
+    sysname: "{{ symo_os | default(uname.stdout | default('Linux')) }}"
+    # Linux ping -W: seconds, FreeBSD ping -W: milliseconds
+    ping_wait: "{{ '2' if sysname == 'Linux' else '2000' }}"
   tasks:
+    # Linux or BSD (pfSense/OPNsense are FreeBSD); symo_os overrides (tests only)
+    - name: Detect operating system
+      ansible.builtin.command: uname -s
+      register: uname
+      changed_when: false
+      when: symo_os is not defined
+
     - name: Ping target
       ansible.builtin.command:
-        argv: [ping, -n, -c, "{{ count }}", -W, "2", "{{ target }}"]
+        argv: [ping, -n, -c, "{{ count }}", -W, "{{ ping_wait }}", "{{ target }}"]
       register: ping
       changed_when: false
       # rc 1 = no reply, rc 2 = other error (e.g. unknown host) – both mean "not reachable"

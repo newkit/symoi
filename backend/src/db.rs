@@ -16,7 +16,10 @@ use std::collections::{HashMap, HashSet};
 pub const SERVER_SELECT: &str = "SELECT s.id, s.name, s.hostname, s.port, s.username, s.auth_method, s.password, \
         s.ssh_key_id, s.use_become, s.enabled, s.description, s.created_at, s.updated_at, \
         COALESCE((SELECT array_agg(m.group_id ORDER BY m.group_id) FROM server_group_members m \
-                  WHERE m.server_id = s.id), '{}'::bigint[]) AS group_ids \
+                  WHERE m.server_id = s.id), '{}'::bigint[]) AS group_ids, \
+        (SELECT ARRAY(SELECT jsonb_array_elements_text(r.data->'capabilities')) FROM results r \
+          WHERE r.server_id = s.id AND r.kind = 'os_info' AND jsonb_typeof(r.data->'capabilities') = 'array' \
+          ORDER BY r.collected_at DESC LIMIT 1) AS capabilities \
      FROM servers s";
 pub const TASK_COLS: &str = "id, name, kind, description, parameters, server_ids, group_ids, periodic, interval_seconds, \
                              enabled, created_at, updated_at";
@@ -210,6 +213,9 @@ pub async fn server_status(pool: &PgPool, settings: &Settings, s: &ServerRow) ->
         .iter()
         .filter(|r| r.status == "failed" && !r.unreachable)
         .filter_map(|r| Some((r.kind.parse::<TaskKind>().ok()?, r.error.clone().unwrap_or_default())))
+        // a capability the server no longer has (e.g. nginx removed): its old
+        // failures and data do not count
+        .filter(|(k, _)| s.capabilities.is_none() || k.supported_by(s.capabilities.as_deref()))
         .collect();
 
     // Data of a kind whose most recent run failed is outdated: it is still
@@ -221,6 +227,7 @@ pub async fn server_status(pool: &PgPool, settings: &Settings, s: &ServerRow) ->
     let data: HashMap<TaskKind, Value> = latest
         .iter()
         .filter(|(k, _)| !failed_runs.iter().any(|(f, _)| f == *k))
+        .filter(|(k, _)| s.capabilities.is_none() || k.supported_by(s.capabilities.as_deref()))
         .map(|(k, v)| (*k, v.data.clone()))
         .collect();
     let evaluation = status::evaluate(

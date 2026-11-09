@@ -1,0 +1,42 @@
+---
+# Maintenance: clear package caches, old systemd journal entries and old files
+# in /tmp and /var/tmp (files/cleanup.py).
+# CHANGES THE SERVER (unless dry_run). The seeded task is not periodic; it only
+# runs when it is selected explicitly. Needs root or sudo (enable "use sudo").
+# Parameters: package_cache (bool), journal_days (int, 0 = skip),
+#             tmp_days (int, 0 = skip), dry_run (bool)
+# Output: {dry_run, freed_bytes, steps: [{name, freed_bytes, detail}]}
+- name: Clear cache and temp files
+  hosts: all
+  gather_facts: true
+  gather_subset: [min]
+  vars:
+    priv: "{{ use_become | default(false) | bool }}"
+  tasks:
+    # nothing is changed before this check
+    - name: Require root or sudo
+      ansible.builtin.fail:
+        msg: "Clearing caches needs root privileges – enable 'use sudo' for this server (or log in as root)"
+      when: not (priv | bool) and (ansible_facts.user_uid | default(1) | int) != 0
+
+    - name: Clear caches and temp files
+      ansible.builtin.script:
+        cmd: >-
+          files/cleanup.py
+          {{ 1 if (package_cache | default(true) | bool) else 0 }}
+          {{ journal_days | default(30) | int }}
+          {{ tmp_days | default(10) | int }}
+          {{ 1 if (dry_run | default(false) | bool) else 0 }}
+        executable: "{{ ansible_facts.python.executable | default('python3') }}"
+      register: out
+      changed_when: false
+      timeout: 1800
+      become: "{{ priv }}"
+
+    - name: Write result
+      ansible.builtin.copy:
+        content: "{{ out.stdout | from_json | to_json }}"
+        dest: "{{ output_file }}"
+        mode: "0600"
+      delegate_to: localhost
+      become: false

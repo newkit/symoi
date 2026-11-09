@@ -1,9 +1,11 @@
 import { useMemo, useState } from "react";
 import { CheckCircle2, XCircle } from "lucide-react";
-import type { CpuData, DiskData, IoPressureData, MemoryData, NetworkData, ResultPoint } from "../../api/types";
+import type { CpuData, DiskData, Filesystem, IoPressureData, MemoryData, NetworkData, ResultPoint } from "../../api/types";
 import { HistoryChart, MetricHistory, seriesFrom, useResults, type SeriesDef } from "../../components/MetricHistory";
 import type { ChartSeries, Threshold } from "../../components/LineChart";
 import { EmptyState, Section, StatTile, UsageBar } from "../../components/ui";
+import { SortTh } from "../../components/SortTh";
+import { useSort } from "../../lib/sort";
 import { formatKb, formatMs, formatNumber, formatPercent, relativeTime } from "../../lib/format";
 import { downsample, type RangeId } from "../../lib/timeRange";
 import { levelToStatus, metricLevel, seriesColor } from "../../lib/status";
@@ -181,6 +183,7 @@ export function IoTab({ serverId, detail, t }: TabProps) {
 }
 
 // ---------------- Disk ----------------
+const NO_FS: Filesystem[] = [];
 export function DiskTab({ serverId, detail, t }: TabProps) {
   const p = detail.latest.disk as ResultPoint<DiskData> | undefined;
   const [range, setRange] = useState<RangeId>("24h");
@@ -194,9 +197,13 @@ export function DiskTab({ serverId, detail, t }: TabProps) {
     }
     return seriesFrom(pts, [{ name: mount, color: seriesColor(0), get: (d) => d.filesystems.find((f) => f.mount === mount)?.used_percent ?? null }]);
   }, [res.data, mount]);
+  const [fss, sort] = useSort(
+    p?.data.filesystems ?? NO_FS,
+    { mount: (f) => f.mount, device: (f) => f.device, fstype: (f) => f.fstype, size: (f) => f.size_kb, used: (f) => f.used_kb, avail: (f) => f.available_kb, pct: (f) => f.used_percent },
+    { key: "mount", dir: "asc" },
+  );
 
   if (!p) return <NoData what="disk" />;
-  const fss = [...p.data.filesystems].sort((a, b) => a.mount.localeCompare(b.mount));
   return (
     <div className="space-y-4">
       <Section title={`Filesystems · updated ${relativeTime(p.collected_at)}`}>
@@ -204,13 +211,13 @@ export function DiskTab({ serverId, detail, t }: TabProps) {
           <table className="table-base tabular">
             <thead>
               <tr>
-                <th>Mount</th>
-                <th>Device</th>
-                <th>Type</th>
-                <th className="text-right">Size</th>
-                <th className="text-right">Used</th>
-                <th className="text-right">Available</th>
-                <th className="w-56">Usage</th>
+                <SortTh sort={sort} k="mount">Mount</SortTh>
+                <SortTh sort={sort} k="device">Device</SortTh>
+                <SortTh sort={sort} k="fstype">Type</SortTh>
+                <SortTh sort={sort} k="size" numeric>Size</SortTh>
+                <SortTh sort={sort} k="used" numeric>Used</SortTh>
+                <SortTh sort={sort} k="avail" numeric>Available</SortTh>
+                <SortTh sort={sort} k="pct" defaultDir="desc" className="w-56">Usage</SortTh>
               </tr>
             </thead>
             <tbody>

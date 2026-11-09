@@ -24,6 +24,15 @@ function actionDescription(t: Task): string {
     }`;
   }
   if (t.kind === "autoremove") return `removes packages that are no longer needed${t.parameters.purge === true ? " including their configuration files" : ""}`;
+  if (t.kind === "cleanup") {
+    if (t.parameters.dry_run === true) return "only reports what could be freed (dry run)";
+    const parts = [
+      t.parameters.package_cache !== false && "clears the package cache",
+      Number(t.parameters.journal_days ?? 30) > 0 && `removes journal entries older than ${t.parameters.journal_days ?? 30} days`,
+      Number(t.parameters.tmp_days ?? 10) > 0 && `deletes files in /tmp and /var/tmp unused for ${t.parameters.tmp_days ?? 10} days`,
+    ].filter(Boolean);
+    return parts.length ? parts.join(", ") : "nothing (all steps disabled)";
+  }
   if (t.kind === "reboot") return t.parameters.only_if_required === true ? "reboots the server if a reboot is required" : "reboots the server";
   return "changes the server";
 }
@@ -45,7 +54,7 @@ export function RunTasksMenu({ target, onQueued, compact = false }: { target: Ru
   const [running, setRunning] = useState(false);
 
   const servers = target.type === "server" ? [target.server] : target.servers.filter((s) => target.group.server_ids.includes(s.id));
-  const serversKey = servers.map((s) => `${s.id}:${s.group_ids.join(",")}`).join("|");
+  const serversKey = servers.map((s) => `${s.id}:${s.group_ids.join(",")}:${(s.capabilities ?? []).join(",")}`).join("|");
 
   // (re)load tasks whenever the menu is opened
   useEffect(() => {
@@ -55,7 +64,7 @@ export function RunTasksMenu({ target, onQueued, compact = false }: { target: Ru
     Promise.all([api.listTasks(), api.listTaskKinds()])
       .then(([all, k]) => {
         if (cancelled) return;
-        const mine = applicableTasks(all, servers);
+        const mine = applicableTasks(all, servers, k);
         setTasks(mine);
         setKinds(k);
         setSelected(defaultSelection(mine, k));
@@ -144,6 +153,11 @@ export function RunTasksMenu({ target, onQueued, compact = false }: { target: Ru
             </div>
           )}
           {tasks && tasks.length === 0 && <div className="p-3 text-zinc-500">No tasks apply to {targetName(target)}.</div>}
+          {tasks && tasks.length > 0 && target.type === "server" && target.server.capabilities == null && (
+            <p className="border-b border-zinc-200 px-3 py-2 text-xs text-zinc-500 dark:border-zinc-700">
+              Server capabilities not detected yet – run “OS information” to unlock tasks like web server, Proxmox or firewall monitoring.
+            </p>
+          )}
           {tasks && tasks.length > 0 && (
             <>
               <div className="space-y-1.5 border-b border-zinc-200 px-3 py-2 text-xs dark:border-zinc-700">

@@ -1,23 +1,68 @@
 ---
-# Health: RAM and swap usage from /proc/meminfo.
+# Health: RAM and swap usage (Linux: /proc/meminfo, BSD: sysctl + swapinfo).
 # Output: {mem_total_kb, mem_available_kb, mem_used_percent, swap_total_kb, swap_free_kb, swap_used_percent}
 - name: Collect memory usage
   hosts: all
   gather_facts: false
+  # test hook (stub commands on PATH); not settable through task parameters
+  environment: "{{ symo_env | default({}) }}"
+  vars:
+    sysname: "{{ symo_os | default(uname.stdout | default('Linux')) }}"
   tasks:
+    # Linux or BSD (pfSense/OPNsense are FreeBSD); symo_os overrides (tests only)
+    - name: Detect operating system
+      ansible.builtin.command: uname -s
+      register: uname
+      changed_when: false
+      when: symo_os is not defined
+
     - name: Read /proc/meminfo
       ansible.builtin.command: cat /proc/meminfo
       register: meminfo
       changed_when: false
+      when: sysname == 'Linux'
+
+    # -i: ignore sysctls that do not exist on this FreeBSD version
+    - name: Read memory counters (BSD)
+      ansible.builtin.command: >-
+        sysctl -i hw.physmem hw.pagesize vm.stats.vm.v_free_count
+        vm.stats.vm.v_inactive_count vm.stats.vm.v_cache_count
+      register: bsd_mem
+      changed_when: false
+      when: sysname != 'Linux'
+
+    - name: Read swap usage (BSD)
+      ansible.builtin.command: swapinfo -k
+      register: bsd_swap
+      changed_when: false
+      failed_when: false
+      when: sysname != 'Linux'
 
     - name: Build result
       ansible.builtin.set_fact:
         symo_result: >-
           {%- set m = {} -%}
-          {%- for line in meminfo.stdout_lines -%}
-          {%- set kv = line.split(':') -%}
-          {%- set _ = m.update({kv[0] | trim: (kv[1].split() | first | default('0')) | int}) -%}
-          {%- endfor -%}
+          {%- if sysname == 'Linux' -%}
+          {%-   for line in meminfo.stdout_lines -%}
+          {%-     set kv = line.split(':') -%}
+          {%-     set _ = m.update({kv[0] | trim: (kv[1].split() | first | default('0')) | int}) -%}
+          {%-   endfor -%}
+          {%- else -%}
+          {%-   set b = {} -%}
+          {%-   for line in bsd_mem.stdout_lines if ':' in line -%}
+          {%-     set kv = line.split(':') -%}
+          {%-     set _ = b.update({kv[0] | trim: kv[1] | trim | int}) -%}
+          {%-   endfor -%}
+          {%-   set page = b.get('hw.pagesize', 4096) -%}
+          {%-   set free_pages = b.get('vm.stats.vm.v_free_count', 0) + b.get('vm.stats.vm.v_inactive_count', 0) + b.get('vm.stats.vm.v_cache_count', 0) -%}
+          {%-   set ns = namespace(stotal=0, sused=0) -%}
+          {%-   for line in (bsd_swap.stdout_lines | default([]))[1:] -%}
+          {%-     set f = line.split() -%}
+          {%-     if f | length >= 3 and f[0] != 'Total' -%}{%- set ns.stotal = ns.stotal + (f[1] | int) -%}{%- set ns.sused = ns.sused + (f[2] | int) -%}{%- endif -%}
+          {%-   endfor -%}
+          {%-   set _ = m.update({'MemTotal': (b.get('hw.physmem', 0) / 1024) | int, 'MemAvailable': (free_pages * page / 1024) | int,
+                                  'SwapTotal': ns.stotal, 'SwapFree': ns.stotal - ns.sused}) -%}
+          {%- endif -%}
           {%- set total = m.get('MemTotal', 0) -%}
           {%- set avail = m.get('MemAvailable', m.get('MemFree', 0) + m.get('Buffers', 0) + m.get('Cached', 0)) -%}
           {%- set stotal = m.get('SwapTotal', 0) -%}

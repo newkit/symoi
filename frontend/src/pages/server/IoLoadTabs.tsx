@@ -1,14 +1,18 @@
 import { useMemo, useState } from "react";
-import type { DiskIoData, NetIoData, ResultPoint } from "../../api/types";
+import type { DiskIoData, DiskIoDevice, NetIoData, NetIoInterface, ResultPoint } from "../../api/types";
 import { HistoryChart, seriesFrom, useResults } from "../../components/MetricHistory";
 import type { Threshold } from "../../components/LineChart";
 import { EmptyState, Section, UsageBar } from "../../components/ui";
+import { SortTh } from "../../components/SortTh";
+import { useSort } from "../../lib/sort";
 import { formatBytes, formatNumber, relativeTime } from "../../lib/format";
 import type { RangeId } from "../../lib/timeRange";
 import { seriesColor } from "../../lib/status";
 import type { TabProps } from "./ServerDetailPage";
 
 const ALL = "__all";
+const NO_DEVICES: DiskIoDevice[] = [];
+const NO_IFACES: NetIoInterface[] = [];
 const rate = (v: number) => `${formatBytes(v)}/s`;
 const pct = (v: number) => `${Number.isInteger(v) ? v : v.toFixed(1)}%`;
 
@@ -51,13 +55,22 @@ export function DiskIoTab({ serverId, detail, t }: TabProps) {
     [res.data, dev],
   );
 
+  const [devices, sort] = useSort(
+    p?.data.devices ?? NO_DEVICES,
+    {
+      name: (d) => d.name, read: (d) => d.read_bytes_per_sec, write: (d) => d.write_bytes_per_sec, riops: (d) => d.read_iops,
+      wiops: (d) => d.write_iops, await: (d) => d.await_ms, util: (d) => d.utilization_percent,
+    },
+    { key: "name", dir: "asc" },
+  );
+
   if (!p) return <NoData what="disk IO" />;
-  const devices = [...p.data.devices].sort((a, b) => a.name.localeCompare(b.name));
+  const byName = [...devices].sort((a, b) => a.name.localeCompare(b.name));
   const chartProps = { range, onRangeChange: setRange, xDomain: res.data ? ([res.data.since, res.data.until] as [number, number]) : undefined, loading: res.refreshing, error: res.error, onRetry: res.reload };
   const selector = (
     <select className="input w-auto py-0.5 text-xs" value={dev} onChange={(e) => setDev(e.target.value)} aria-label="Disk">
       <option value={ALL}>All disks</option>
-      {devices.map((d) => (
+      {byName.map((d) => (
         <option key={d.name} value={d.name}>
           {d.name}
         </option>
@@ -71,13 +84,13 @@ export function DiskIoTab({ serverId, detail, t }: TabProps) {
           <table className="table-base tabular">
             <thead>
               <tr>
-                <th>Disk</th>
-                <th className="text-right">Read</th>
-                <th className="text-right">Write</th>
-                <th className="text-right">Read IOPS</th>
-                <th className="text-right">Write IOPS</th>
-                <th className="text-right">Avg. latency</th>
-                <th className="w-48">Busy</th>
+                <SortTh sort={sort} k="name">Disk</SortTh>
+                <SortTh sort={sort} k="read" numeric>Read</SortTh>
+                <SortTh sort={sort} k="write" numeric>Write</SortTh>
+                <SortTh sort={sort} k="riops" numeric>Read IOPS</SortTh>
+                <SortTh sort={sort} k="wiops" numeric>Write IOPS</SortTh>
+                <SortTh sort={sort} k="await" numeric>Avg. latency</SortTh>
+                <SortTh sort={sort} k="util" defaultDir="desc" className="w-48">Busy</SortTh>
               </tr>
             </thead>
             <tbody>
@@ -141,14 +154,24 @@ export function NetIoTab({ serverId, detail, t }: TabProps) {
     [res.data, nic],
   );
 
+  const [ifaces, sort] = useSort(
+    p?.data.interfaces ?? NO_IFACES,
+    {
+      name: (i) => i.name, state: (i) => i.operstate, speed: (i) => i.speed_mbps, rx: (i) => i.rx_bytes_per_sec, tx: (i) => i.tx_bytes_per_sec,
+      pps: (i) => i.rx_packets_per_sec + i.tx_packets_per_sec, errors: (i) => i.rx_errors + i.tx_errors, drops: (i) => i.rx_dropped + i.tx_dropped,
+      util: (i) => i.utilization_percent,
+    },
+    { key: "name", dir: "asc" },
+  );
+
   if (!p) return <NoData what="network interface" />;
-  const ifaces = [...p.data.interfaces].sort((a, b) => a.name.localeCompare(b.name));
+  const ifacesByName = [...ifaces].sort((a, b) => a.name.localeCompare(b.name));
   const anySpeed = ifaces.some((i) => i.speed_mbps != null);
   const chartProps = { range, onRangeChange: setRange, xDomain: res.data ? ([res.data.since, res.data.until] as [number, number]) : undefined, loading: res.refreshing, error: res.error, onRetry: res.reload };
   const selector = (
     <select className="input w-auto py-0.5 text-xs" value={nic} onChange={(e) => setNic(e.target.value)} aria-label="Interface">
       <option value={ALL}>All interfaces</option>
-      {ifaces.map((i) => (
+      {ifacesByName.map((i) => (
         <option key={i.name} value={i.name}>
           {i.name}
         </option>
@@ -162,15 +185,15 @@ export function NetIoTab({ serverId, detail, t }: TabProps) {
           <table className="table-base tabular">
             <thead>
               <tr>
-                <th>Interface</th>
-                <th>State</th>
-                <th className="text-right">Speed</th>
-                <th className="text-right">Receive</th>
-                <th className="text-right">Transmit</th>
-                <th className="text-right">Packets/s (rx / tx)</th>
-                <th className="text-right">Errors</th>
-                <th className="text-right">Drops</th>
-                <th className="w-40">Link load</th>
+                <SortTh sort={sort} k="name">Interface</SortTh>
+                <SortTh sort={sort} k="state">State</SortTh>
+                <SortTh sort={sort} k="speed" numeric>Speed</SortTh>
+                <SortTh sort={sort} k="rx" numeric>Receive</SortTh>
+                <SortTh sort={sort} k="tx" numeric>Transmit</SortTh>
+                <SortTh sort={sort} k="pps" numeric>Packets/s (rx / tx)</SortTh>
+                <SortTh sort={sort} k="errors" numeric>Errors</SortTh>
+                <SortTh sort={sort} k="drops" numeric>Drops</SortTh>
+                <SortTh sort={sort} k="util" defaultDir="desc" className="w-40">Link load</SortTh>
               </tr>
             </thead>
             <tbody>

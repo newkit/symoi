@@ -1,0 +1,8 @@
+#!/bin/sh
+# stub: FreeBSD pf (state table 85% full)
+case "$1" in
+  -si) printf 'Status: Enabled for 2 days 01:02:03           Debug: Urgent\n\nState Table                          Total             Rate\n  current entries                      850\n  searches                         1234567           12.3/s\n' ;;
+  -sm) printf 'states        hard limit     1000\nsrc-nodes     hard limit   100000\nfrags         hard limit     5000\n' ;;
+  -sr) printf 'pass in all flags S/SA keep state\nblock drop in on em0 all\npass out all flags S/SA keep state\n' ;;
+  *) exit 1 ;;
+esac

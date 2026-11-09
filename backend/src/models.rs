@@ -53,6 +53,8 @@ pub struct ServerRow {
     pub updated_at: DateTime<Utc>,
     /// server groups this server belongs to
     pub group_ids: Vec<i64>,
+    /// capabilities from the latest os_info result (None = not detected yet)
+    pub capabilities: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -69,6 +71,9 @@ pub struct Server {
     pub enabled: bool,
     pub description: String,
     pub group_ids: Vec<i64>,
+    /// detected capabilities (linux, bsd, proxmox, pfsense, opnsense, apache,
+    /// nginx, docker, podman, libvirt, …); null = not detected yet
+    pub capabilities: Option<Vec<String>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -88,6 +93,7 @@ impl From<ServerRow> for Server {
             enabled: r.enabled,
             description: r.description,
             group_ids: r.group_ids,
+            capabilities: r.capabilities,
             created_at: r.created_at,
             updated_at: r.updated_at,
         }
@@ -169,6 +175,23 @@ impl TaskRow {
         (self.server_ids.is_empty() && self.group_ids.is_empty())
             || self.server_ids.contains(&server.id)
             || self.group_ids.iter().any(|g| server.group_ids.contains(g))
+    }
+
+    /// The server has what the task kind needs (see `TaskKind::requires`).
+    pub fn supported_by(&self, server: &ServerRow) -> bool {
+        self.kind.parse::<crate::kinds::TaskKind>().is_ok_and(|k| k.supported_by(server.capabilities.as_deref()))
+    }
+
+    /// Targets the server and the server supports it – where it actually runs.
+    pub fn runs_on(&self, server: &ServerRow) -> bool {
+        self.applies_to(server) && self.supported_by(server)
+    }
+
+    pub fn unsupported_message(&self, server: &ServerRow) -> String {
+        match &server.capabilities {
+            None => format!("'{}' needs detected server capabilities – run the OS information task on {} first", self.name, server.name),
+            Some(c) => format!("{} does not support '{}' (detected: {}) – run the OS information task to detect again", server.name, self.name, if c.is_empty() { "nothing".to_string() } else { c.join(", ") }),
+        }
     }
 }
 
@@ -321,7 +344,7 @@ mod tests {
             id, name: format!("s{id}"), hostname: "h".into(), port: 22, username: "u".into(),
             auth_method: "password".into(), password: None, ssh_key_id: None, use_become: false,
             enabled: true, description: String::new(), created_at: Utc::now(), updated_at: Utc::now(),
-            group_ids: groups.to_vec(),
+            group_ids: groups.to_vec(), capabilities: None,
         }
     }
 
@@ -341,5 +364,24 @@ mod tests {
         assert!(task(&[], &[10]).applies_to(&server(1, &[10, 11])), "member of a target group");
         assert!(!task(&[], &[10]).applies_to(&server(1, &[11])));
         assert!(task(&[2], &[10]).applies_to(&server(1, &[10])), "servers or groups");
+    }
+
+    #[test]
+    fn capability_filter() {
+        let mut t = task(&[], &[]);
+        let mut s = server(1, &[]);
+        t.kind = "webserver".into();
+        assert!(t.applies_to(&s) && !t.runs_on(&s), "not detected yet");
+        s.capabilities = Some(vec!["linux".into(), "nginx".into()]);
+        assert!(t.runs_on(&s));
+        s.capabilities = Some(vec!["linux".into()]);
+        assert!(!t.runs_on(&s));
+        assert!(t.unsupported_message(&s).contains("detected: linux"));
+        t.kind = "disk_io".into();
+        assert!(t.runs_on(&s));
+        s.capabilities = Some(vec!["freebsd".into(), "bsd".into(), "pfsense".into()]);
+        assert!(!t.runs_on(&s), "Linux only");
+        t.kind = "cpu".into();
+        assert!(t.runs_on(&s));
     }
 }

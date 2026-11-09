@@ -14,9 +14,25 @@ export function taskAppliesTo(task: Task, server: Pick<Server, "id" | "group_ids
   return task.server_ids.includes(server.id) || task.group_ids.some((g) => server.group_ids.includes(g));
 }
 
-/** Tasks that apply to at least one of the servers, sorted by name. */
-export function applicableTasks(tasks: Task[], servers: Pick<Server, "id" | "group_ids">[]): Task[] {
-  return tasks.filter((t) => servers.some((s) => taskAppliesTo(t, s))).sort((a, b) => a.name.localeCompare(b.name));
+/**
+ * Does a server with these capabilities support the task kind? Mirrors the backend:
+ * requires [] = any server; ["linux"] also runs before detection (null); capability
+ * specific kinds need a detected capability.
+ */
+export function kindSupported(info: Pick<TaskKindInfo, "requires"> | undefined, caps: string[] | null | undefined): boolean {
+  const req = info?.requires ?? [];
+  if (req.length === 0) return true;
+  if (caps == null) return req.length === 1 && req[0] === "linux";
+  return req.some((r) => caps.includes(r));
+}
+
+type ServerLike = Pick<Server, "id" | "group_ids"> & Partial<Pick<Server, "capabilities">>;
+
+/** Tasks that apply to and are supported by at least one of the servers, sorted by name. */
+export function applicableTasks(tasks: Task[], servers: ServerLike[], kinds?: TaskKindInfo[]): Task[] {
+  return tasks
+    .filter((t) => servers.some((s) => taskAppliesTo(t, s) && (!kinds || kindSupported(kindInfo(t, kinds), s.capabilities))))
+    .sort((a, b) => a.name.localeCompare(b.name));
 }
 
 /** Enabled tasks of one task group (the "Monitoring" preset is the default selection). */

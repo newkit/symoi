@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import { AlertTriangle, History, Pencil, Play, Plus, Sparkles, Trash2 } from "lucide-react";
 import { api, errorMessage } from "../api/client";
 import type { Group, Server, Task, TaskGroup, TaskInput, TaskKind, TaskKindInfo, TaskParamSpec } from "../api/types";
-import { GROUP_ORDER, groupLabel } from "../lib/runSelection";
+import { GROUP_ORDER, groupLabel, includedImplicitly, setServerTarget, targetReason, targetsSummary, taskAppliesTo } from "../lib/runSelection";
 import { useAsync } from "../lib/useAsync";
 import { DEFAULT_SETTINGS, useThresholds } from "../lib/settings";
 import { formatDateTime, formatDuration, relativeTime } from "../lib/format";
@@ -49,8 +49,10 @@ interface FormState {
   kind: TaskKind | "";
   description: string;
   params: ParamFormValues;
+  all_servers: boolean;
   server_ids: number[];
   group_ids: number[];
+  excluded_server_ids: number[];
   periodic: boolean;
   interval: string;
   enabled: boolean;
@@ -84,8 +86,10 @@ function TaskFormModal({
       kind,
       description: task?.description ?? "",
       params: info ? paramsToForm(info.params, task?.parameters) : {},
+      all_servers: task?.all_servers ?? true,
       server_ids: task?.server_ids ?? [],
       group_ids: task?.group_ids ?? [],
+      excluded_server_ids: task?.excluded_server_ids ?? [],
       periodic: task?.periodic ?? true,
       interval: task?.interval_seconds != null ? String(task.interval_seconds) : "",
       enabled: task?.enabled ?? true,
@@ -123,9 +127,12 @@ function TaskFormModal({
     setParamErrors({});
   };
 
-  const toggleServer = (id: number) => set("server_ids", f.server_ids.includes(id) ? f.server_ids.filter((x) => x !== id) : [...f.server_ids, id]);
+  // the same logic as the task list of a server (setServerTarget): checked = the task runs there
+  const toggleServer = (s: Server) => setF((x) => setServerTarget(x, s, !taskAppliesTo(x, s)));
   const toggleGroup = (id: number) => set("group_ids", f.group_ids.includes(id) ? f.group_ids.filter((x) => x !== id) : [...f.group_ids, id]);
-  const noTargets = f.server_ids.length === 0 && f.group_ids.length === 0;
+  const groupName = (id: number) => groups.find((g) => g.id === id)?.name ?? `#${id}`;
+  const serverName = (id: number) => servers.find((s) => s.id === id)?.name ?? `#${id}`;
+  const runsOn = servers.filter((s) => taskAppliesTo(f, s)).length;
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -145,8 +152,14 @@ function TaskFormModal({
       kind: f.kind,
       description: f.description,
       parameters: params,
+      all_servers: f.all_servers,
       server_ids: f.server_ids,
       group_ids: f.group_ids,
+      // exclusions only matter for servers that are still included implicitly
+      excluded_server_ids: f.excluded_server_ids.filter((id) => {
+        const s = servers.find((x) => x.id === id);
+        return !s || includedImplicitly(f, s);
+      }),
       periodic: f.periodic,
       interval_seconds: interval,
       enabled: f.enabled,
@@ -280,10 +293,12 @@ function TaskFormModal({
         <fieldset>
           <legend className="label">Targets</legend>
           <p className="help mb-2 mt-0">
-            {noTargets
-              ? "Nothing selected – the task runs on all servers."
-              : `Runs on ${[f.group_ids.length ? `${f.group_ids.length} group(s)` : "", f.server_ids.length ? `${f.server_ids.length} server(s)` : ""].filter(Boolean).join(" and ")}.`}
+            {targetsSummary(f, groupName, serverName)} – runs on {runsOn} of {servers.length} server{servers.length === 1 ? "" : "s"}.
+            {info && (info.requires ?? []).length > 0 && " Servers without the required capability are skipped."}
           </p>
+          <div className="mb-2">
+            <Toggle checked={f.all_servers} onChange={(v) => set("all_servers", v)} label="All servers" help="Also servers added later. Single servers can still be excluded below." />
+          </div>
           {groups.length > 0 && (
             <>
               <div className="mb-1 text-xs font-medium text-zinc-500">Server groups</div>
@@ -308,24 +323,21 @@ function TaskFormModal({
             <div className="text-sm text-zinc-500">No servers configured yet.</div>
           ) : (
             <div className="grid max-h-48 gap-1 overflow-auto rounded-md border border-zinc-200 p-2 sm:grid-cols-2 dark:border-zinc-800">
-              {servers.map((s) => (
-                <label key={s.id} className="flex cursor-pointer items-center gap-2 rounded px-1.5 py-1 text-sm hover:bg-zinc-50 dark:hover:bg-zinc-800/60">
-                  <input type="checkbox" className="size-4 accent-blue-600" checked={f.server_ids.includes(s.id)} onChange={() => toggleServer(s.id)} />
-                  <span className="truncate">{s.name}</span>
-                  <span className="truncate text-xs text-zinc-500">{s.hostname}</span>
-                </label>
-              ))}
+              {servers.map((s) => {
+                const reason = targetReason(f, s, groupName);
+                return (
+                  <label key={s.id} className="flex cursor-pointer items-center gap-2 rounded px-1.5 py-1 text-sm hover:bg-zinc-50 dark:hover:bg-zinc-800/60">
+                    <input type="checkbox" className="size-4 accent-blue-600" checked={taskAppliesTo(f, s)} onChange={() => toggleServer(s)} />
+                    <span className="truncate">{s.name}</span>
+                    {reason && reason !== "selected" && (
+                      <span className={`truncate text-xs ${reason === "excluded" ? "text-amber-600 dark:text-amber-400" : "text-zinc-500"}`}>{reason === "excluded" ? "excluded" : `via ${reason}`}</span>
+                    )}
+                  </label>
+                );
+              })}
             </div>
           )}
-          {!noTargets && (
-            <button
-              type="button"
-              className="mt-1 text-xs text-blue-600 hover:underline dark:text-blue-400"
-              onClick={() => setF((x) => ({ ...x, server_ids: [], group_ids: [] }))}
-            >
-              Clear selection (all servers)
-            </button>
-          )}
+          <p className="help">Unchecking a server that is included via “All servers” or a group excludes it. The same selection can be changed per server in its Tasks tab.</p>
         </fieldset>
 
         <div className="grid gap-4 sm:grid-cols-2">
@@ -372,6 +384,19 @@ export function TasksPage() {
   const [busy, setBusy] = useState(false);
   const [runsFor, setRunsFor] = useState<Task | null>(null);
   const [runningIds, setRunningIds] = useState<Set<number>>(new Set());
+  const [params, setParams] = useSearchParams();
+
+  // deep link: /tasks?edit=<id> (e.g. from a server's Tasks tab)
+  useEffect(() => {
+    const id = Number(params.get("edit"));
+    if (!id || !tasks.data) return;
+    const t = tasks.data.find((x) => x.id === id);
+    if (t) {
+      setEditing(t);
+      setFormOpen(true);
+    }
+    setParams({}, { replace: true });
+  }, [params, tasks.data, setParams]);
 
   const kindMap = useMemo(() => new Map((kinds.data ?? []).map((k) => [k.kind, k])), [kinds.data]);
   const serverMap = useMemo(() => new Map((servers.data ?? []).map((s) => [s.id, s.name])), [servers.data]);
@@ -485,13 +510,11 @@ export function TasksPage() {
             <tbody>
               {list.map((t) => {
                 const k = kindMap.get(t.kind);
-                const targets =
-                  t.server_ids.length === 0 && t.group_ids.length === 0
-                    ? "All servers"
-                    : [
-                        ...t.group_ids.map((id) => `group ${groupMap.get(id) ?? `#${id}`}`),
-                        ...t.server_ids.map((id) => serverMap.get(id) ?? `#${id}`),
-                      ].join(", ");
+                const targets = targetsSummary(
+                  t,
+                  (id) => groupMap.get(id) ?? `#${id}`,
+                  (id) => serverMap.get(id) ?? `#${id}`,
+                );
                 return (
                   <tr key={t.id} className={t.enabled ? "" : "opacity-60"}>
                     <td>

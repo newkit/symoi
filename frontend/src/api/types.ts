@@ -105,8 +105,12 @@ export interface Task {
   kind: TaskKind;
   description: string;
   parameters: Record<string, unknown>;
-  server_ids: number[];              // targets: servers …
-  group_ids: number[];               // … and/or server groups; both empty = all servers
+  // targets: (all servers OR listed servers OR members of listed groups) minus excluded servers;
+  // no targets at all = runs nowhere
+  all_servers: boolean;
+  server_ids: number[];
+  group_ids: number[];
+  excluded_server_ids: number[];
   periodic: boolean;                 // default true
   interval_seconds: number | null;   // null = use default from settings
   effective_interval_seconds: number;
@@ -120,8 +124,10 @@ export interface TaskInput {
   kind: TaskKind;
   description?: string;
   parameters?: Record<string, unknown>;
+  all_servers?: boolean;             // omitted: true if neither server_ids nor group_ids are given
   server_ids?: number[];
   group_ids?: number[];
+  excluded_server_ids?: number[];
   periodic?: boolean;                // default true
   interval_seconds?: number | null;  // >= 30 or null
   enabled?: boolean;                 // default true
@@ -132,6 +138,9 @@ export interface TaskInput {
 // PUT    /api/tasks/:id      body TaskInput -> Task
 // DELETE /api/tasks/:id      -> 204
 // POST   /api/tasks/:id/run  body { server_id?: number | null } -> { queued: number }
+// PUT    /api/servers/:server_id/tasks/:task_id  body { runs: boolean } -> Task
+//        make a task run / not run on one server: adds/removes the server in server_ids, or (when it is
+//        included via all_servers or a group) adds/removes it in excluded_server_ids
 
 // ---------- Runs ----------
 export type RunStatus = "running" | "success" | "failed";

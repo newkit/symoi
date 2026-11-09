@@ -20,9 +20,10 @@ import { AnalysisTab } from "./AnalysisTab";
 import { DiskIoTab, NetIoTab } from "./IoLoadTabs";
 import { ContainersTab, VmsTab } from "./VirtTabs";
 import { FirewallTab, ProxmoxTab, WebserverTab } from "./ServiceTabs";
+import { TasksTab } from "./TasksTab";
 import { tabVisible } from "../../lib/tabs";
 
-export type TabId = "overview" | "cpu" | "memory" | "io" | "disk" | "disk_io" | "network" | "net_io" | "os" | "packages" | "updates" | "containers" | "vms" | "proxmox" | "firewall" | "web" | "logs" | "analysis" | "runs";
+export type TabId = "overview" | "cpu" | "memory" | "io" | "disk" | "disk_io" | "network" | "net_io" | "os" | "packages" | "updates" | "containers" | "vms" | "proxmox" | "firewall" | "web" | "logs" | "analysis" | "tasks" | "runs";
 
 const TABS: { id: TabId; label: string }[] = [
   { id: "overview", label: "Overview" },
@@ -43,6 +44,7 @@ const TABS: { id: TabId; label: string }[] = [
   { id: "web", label: "Web server" },
   { id: "logs", label: "Logs" },
   { id: "analysis", label: "Analysis" },
+  { id: "tasks", label: "Tasks" },
   { id: "runs", label: "Task runs" },
 ];
 
@@ -293,6 +295,7 @@ export function ServerDetailPage() {
       {tab === "web" && <WebserverTab {...props} />}
       {tab === "logs" && <LogsTab {...props} />}
       {tab === "analysis" && <AnalysisTab {...props} />}
+      {tab === "tasks" && <TasksTab {...props} />}
       {tab === "runs" && <RunsTab {...props} />}
     </div>
   );

@@ -109,6 +109,7 @@ export const api = {
   getTask: (id: number) => get<Task>(`/tasks/${id}`),
   createTask: (b: TaskInput) => post<Task>("/tasks", b),
   updateTask: (id: number, b: TaskInput) => put<Task>(`/tasks/${id}`, b),
+  setServerTask: (serverId: number, taskId: number, runs: boolean) => put<Task>(`/servers/${serverId}/tasks/${taskId}`, { runs }),
   deleteTask: (id: number) => del(`/tasks/${id}`),
   runTask: (id: number, serverId: number | null = null) =>
     post<{ queued: number }>(`/tasks/${id}/run`, { server_id: serverId }),

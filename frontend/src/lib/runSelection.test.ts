@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Task, TaskKindInfo } from "../api/types";
-import { applicableTasks, defaultSelection, kindSupported, selectGroup, selectedActions, taskAppliesTo, taskGroup } from "./runSelection";
+import { applicableTasks, defaultSelection, kindSupported, setServerTarget, targetReason, targetsSummary, selectGroup, selectedActions, taskAppliesTo, taskGroup } from "./runSelection";
 
 const kinds = [
   { kind: "cpu", group: "monitoring", category: "health", changes_server: false },
@@ -11,7 +11,11 @@ const kinds = [
 ] as TaskKindInfo[];
 
 const task = (id: number, kind: Task["kind"], extra: Partial<Task> = {}): Task =>
-  ({ id, name: `t${id}`, kind, server_ids: [], group_ids: [], enabled: true, periodic: true, ...extra }) as Task;
+  ({
+    id, name: `t${id}`, kind, server_ids: [], group_ids: [], excluded_server_ids: [], enabled: true, periodic: true,
+    all_servers: !(extra.server_ids?.length || extra.group_ids?.length),
+    ...extra,
+  }) as Task;
 
 describe("run selection", () => {
   const tasks = [
@@ -76,5 +80,32 @@ describe("run selection", () => {
     expect(ids(["freebsd", "bsd"])).toEqual([1]);
     // a group: the union over its servers
     expect(applicableTasks(ts, [{ id: 1, group_ids: [], capabilities: ["bsd"] }, { id: 2, group_ids: [], capabilities: ["linux", "nginx"] }], k).length).toBe(3);
+  });
+
+  it("targets: all servers, exclusions, nowhere", () => {
+    const t = (all: boolean, servers: number[], groups: number[], excluded: number[]) =>
+      ({ all_servers: all, server_ids: servers, group_ids: groups, excluded_server_ids: excluded });
+    const s1 = { id: 1, group_ids: [10] };
+    const s2 = { id: 2, group_ids: [] };
+    expect(taskAppliesTo(t(false, [], [], []), s1)).toBe(false);
+    expect(taskAppliesTo(t(true, [], [], [1]), s1)).toBe(false);
+    expect(taskAppliesTo(t(true, [], [], [1]), s2)).toBe(true);
+    expect(taskAppliesTo(t(false, [], [10], []), s1)).toBe(true);
+    // toggling changes as little as possible and always gives the requested state
+    expect(setServerTarget(t(false, [2], [], []), s1, true)).toEqual(t(false, [1, 2], [], []));
+    expect(setServerTarget(t(false, [1], [], []), s1, false)).toEqual(t(false, [], [], []));
+    expect(setServerTarget(t(true, [], [], []), s1, false)).toEqual(t(true, [], [], [1]));
+    expect(setServerTarget(t(true, [], [], [1]), s1, true)).toEqual(t(true, [], [], []));
+    expect(setServerTarget(t(false, [], [10], []), s1, false)).toEqual(t(false, [], [10], [1]));
+    for (const start of [t(true, [1], [10], []), t(false, [], [], [1]), t(false, [1], [10], [1])]) {
+      for (const run of [true, false]) expect(taskAppliesTo(setServerTarget(start, s1, run), s1)).toBe(run);
+    }
+    const g = (id: number) => (id === 10 ? "web" : `#${id}`);
+    const n = (id: number) => `s${id}`;
+    expect(targetReason(t(false, [], [10], []), s1, g)).toBe("group web");
+    expect(targetReason(t(true, [], [], [1]), s1, g)).toBe("excluded");
+    expect(targetsSummary(t(true, [], [], [1, 2]), g, n)).toBe("All servers except s1, s2");
+    expect(targetsSummary(t(false, [2], [10], []), g, n)).toBe("group web, s2");
+    expect(targetsSummary(t(false, [], [], []), g, n)).toBe("No servers");
   });
 });

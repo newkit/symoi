@@ -149,8 +149,11 @@ pub async fn delete(State(st): State<AppState>, Path(id): Path<i64>) -> AppResul
     if r.rows_affected() == 0 {
         return Err(AppError::NotFound("server not found".into()));
     }
-    // drop the server from explicit task target lists
-    sqlx::query("UPDATE tasks SET server_ids = array_remove(server_ids, $1) WHERE $1 = ANY(server_ids)")
+    // drop the server from explicit task target and exclusion lists
+    sqlx::query(
+        "UPDATE tasks SET server_ids = array_remove(server_ids, $1), excluded_server_ids = array_remove(excluded_server_ids, $1)
+         WHERE $1 = ANY(server_ids) OR $1 = ANY(excluded_server_ids)",
+    )
         .bind(id)
         .execute(&st.pool)
         .await?;

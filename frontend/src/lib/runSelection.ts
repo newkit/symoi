@@ -8,10 +8,48 @@ export function taskGroup(task: Task, kinds: TaskKindInfo[]): TaskGroup {
   return kindInfo(task, kinds)?.group ?? "monitoring";
 }
 
-/** Does the task apply to the server? No targets = all servers; else listed servers or members of listed groups. */
-export function taskAppliesTo(task: Task, server: Pick<Server, "id" | "group_ids">): boolean {
-  if (task.server_ids.length === 0 && task.group_ids.length === 0) return true;
-  return task.server_ids.includes(server.id) || task.group_ids.some((g) => server.group_ids.includes(g));
+/** Task targets (the same in the task dialog and the per-server task list; mirrors the backend). */
+export type Targets = Pick<Task, "all_servers" | "server_ids" | "group_ids" | "excluded_server_ids">;
+type ServerRef = Pick<Server, "id" | "group_ids">;
+
+/** Included through "all servers" or one of its groups (not through its own entry). */
+export function includedImplicitly(t: Targets, server: ServerRef): boolean {
+  return t.all_servers || t.group_ids.some((g) => server.group_ids.includes(g));
+}
+
+/** Does the task apply to the server? (all servers OR listed OR in a listed group) and not excluded. */
+export function taskAppliesTo(t: Targets, server: ServerRef): boolean {
+  return !(t.excluded_server_ids ?? []).includes(server.id) && (t.server_ids.includes(server.id) || includedImplicitly(t, server));
+}
+
+/** Why a task applies (or not) to a server – for hints next to the checkboxes. */
+export function targetReason(t: Targets, server: ServerRef, groupName: (id: number) => string): string {
+  if ((t.excluded_server_ids ?? []).includes(server.id)) return "excluded";
+  if (t.server_ids.includes(server.id)) return "selected";
+  if (t.all_servers) return "all servers";
+  const g = t.group_ids.find((id) => server.group_ids.includes(id));
+  return g === undefined ? "" : `group ${groupName(g)}`;
+}
+
+/**
+ * Make the task run (or not run) on one server, changing as little as possible: an own entry is
+ * added/removed; a server included via "all servers" or a group is excluded / no longer excluded.
+ */
+export function setServerTarget<T extends Targets>(t: T, server: ServerRef, run: boolean): T {
+  const without = (xs: number[]) => xs.filter((x) => x !== server.id);
+  const next = { ...t, server_ids: without(t.server_ids), excluded_server_ids: without(t.excluded_server_ids ?? []) };
+  const implicit = includedImplicitly(next, server);
+  if (run && !implicit) next.server_ids = [...next.server_ids, server.id].sort((a, b) => a - b);
+  if (!run && implicit) next.excluded_server_ids = [...next.excluded_server_ids, server.id].sort((a, b) => a - b);
+  return next;
+}
+
+/** Short description of the targets, e.g. "All servers except 2", "group web, db1". */
+export function targetsSummary(t: Targets, groupName: (id: number) => string, serverName: (id: number) => string): string {
+  const parts = [...(t.all_servers ? ["All servers"] : []), ...t.group_ids.map((g) => `group ${groupName(g)}`), ...t.server_ids.map(serverName)];
+  if (parts.length === 0) return "No servers";
+  const ex = t.excluded_server_ids ?? [];
+  return parts.join(", ") + (ex.length ? ` except ${ex.map(serverName).join(", ")}` : "");
 }
 
 /**

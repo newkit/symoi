@@ -13,7 +13,7 @@ use axum::{
     extract::{rejection::JsonRejection, FromRequest},
     http::StatusCode,
     response::IntoResponse,
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
     Json, Router,
 };
 use serde_json::json;
@@ -65,6 +65,7 @@ pub fn api_router() -> Router<AppState> {
         .route("/groups/{id}", get(groups::get).put(groups::update).delete(groups::delete))
         .route("/groups/{id}/run", post(groups::run))
         .route("/servers/{id}/run", post(servers::run_all))
+        .route("/servers/{id}/tasks/{task_id}", put(tasks::set_server))
         .route("/servers/{id}/status", get(data::server_status))
         .route("/servers/{id}/results", get(data::results))
         .route("/servers/{id}/packages", get(data::packages))

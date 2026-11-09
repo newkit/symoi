@@ -22,7 +22,7 @@ pub const SERVER_SELECT: &str = "SELECT s.id, s.name, s.hostname, s.port, s.user
           ORDER BY r.collected_at DESC LIMIT 1) AS capabilities \
      FROM servers s";
 pub const TASK_COLS: &str = "id, name, kind, description, parameters, server_ids, group_ids, periodic, interval_seconds, \
-                             enabled, created_at, updated_at";
+                             enabled, created_at, updated_at, all_servers, excluded_server_ids";
 
 pub async fn server_row(pool: &PgPool, id: i64) -> sqlx::Result<Option<ServerRow>> {
     sqlx::query_as(&format!("{SERVER_SELECT} WHERE s.id = $1"))
@@ -105,8 +105,8 @@ pub async fn seed_default_tasks(pool: &PgPool) -> anyhow::Result<()> {
     for kind in &todo {
         let params = kind.sanitize_params(&Value::Null).map_err(anyhow::Error::msg)?;
         sqlx::query(
-            "INSERT INTO tasks (name, kind, description, parameters, interval_seconds, periodic)
-             VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (name) DO NOTHING",
+            "INSERT INTO tasks (name, kind, description, parameters, interval_seconds, periodic, all_servers)
+             VALUES ($1, $2, $3, $4, $5, $6, true) ON CONFLICT (name) DO NOTHING",
         )
         .bind(kind.label())
         .bind(kind.as_str())

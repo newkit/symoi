@@ -166,15 +166,62 @@ pub struct TaskRow {
     pub enabled: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// runs on every server (except the excluded ones)
+    pub all_servers: bool,
+    pub excluded_server_ids: Vec<i64>,
+}
+
+/// Task targets: all servers / listed servers / members of listed groups,
+/// minus excluded servers. Shared by the task API and the per-server view.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Targets {
+    pub all_servers: bool,
+    pub server_ids: Vec<i64>,
+    pub group_ids: Vec<i64>,
+    pub excluded_server_ids: Vec<i64>,
+}
+
+impl Targets {
+    /// Included by "all servers" or one of the groups (not by its own entry).
+    pub fn includes_implicitly(&self, server_groups: &[i64]) -> bool {
+        self.all_servers || self.group_ids.iter().any(|g| server_groups.contains(g))
+    }
+
+    pub fn applies_to(&self, server_id: i64, server_groups: &[i64]) -> bool {
+        !self.excluded_server_ids.contains(&server_id)
+            && (self.server_ids.contains(&server_id) || self.includes_implicitly(server_groups))
+    }
+
+    /// Make the task run (or not run) on one server, changing as little as
+    /// possible: an explicit entry is added/removed; a server that is
+    /// included via "all servers" or a group is excluded / no longer excluded.
+    pub fn set_server(&mut self, server_id: i64, server_groups: &[i64], run: bool) {
+        self.excluded_server_ids.retain(|&s| s != server_id);
+        self.server_ids.retain(|&s| s != server_id);
+        let implicit = self.includes_implicitly(server_groups);
+        if run && !implicit {
+            self.server_ids.push(server_id);
+            self.server_ids.sort_unstable();
+        } else if !run && implicit {
+            self.excluded_server_ids.push(server_id);
+            self.excluded_server_ids.sort_unstable();
+        }
+    }
 }
 
 impl TaskRow {
-    /// No targets = all servers; otherwise listed servers and members of
-    /// listed groups.
+    pub fn targets(&self) -> Targets {
+        Targets {
+            all_servers: self.all_servers,
+            server_ids: self.server_ids.clone(),
+            group_ids: self.group_ids.clone(),
+            excluded_server_ids: self.excluded_server_ids.clone(),
+        }
+    }
+
+    /// See [`Targets::applies_to`].
     pub fn applies_to(&self, server: &ServerRow) -> bool {
-        (self.server_ids.is_empty() && self.group_ids.is_empty())
-            || self.server_ids.contains(&server.id)
-            || self.group_ids.iter().any(|g| server.group_ids.contains(g))
+        self.targets().applies_to(server.id, &server.group_ids)
     }
 
     /// The server has what the task kind needs (see `TaskKind::requires`).
@@ -208,8 +255,10 @@ pub struct Task {
     pub kind: String,
     pub description: String,
     pub parameters: Value,
+    pub all_servers: bool,
     pub server_ids: Vec<i64>,
     pub group_ids: Vec<i64>,
+    pub excluded_server_ids: Vec<i64>,
     pub periodic: bool,
     pub interval_seconds: Option<i32>,
     pub effective_interval_seconds: i32,
@@ -225,8 +274,12 @@ pub struct TaskInput {
     pub kind: String,
     pub description: Option<String>,
     pub parameters: Option<Value>,
+    /// omitted: true when neither servers nor groups are given (compatible
+    /// with clients from before 0.0.20, where "no targets" meant all servers)
+    pub all_servers: Option<bool>,
     pub server_ids: Option<Vec<i64>>,
     pub group_ids: Option<Vec<i64>>,
+    pub excluded_server_ids: Option<Vec<i64>>,
     pub periodic: Option<bool>,
     pub interval_seconds: Option<i32>,
     pub enabled: Option<bool>,
@@ -353,6 +406,7 @@ mod tests {
             id: 1, name: "t".into(), kind: "cpu".into(), description: String::new(), parameters: serde_json::json!({}),
             server_ids: servers.to_vec(), group_ids: groups.to_vec(), periodic: true, interval_seconds: None,
             enabled: true, created_at: Utc::now(), updated_at: Utc::now(),
+            all_servers: servers.is_empty() && groups.is_empty(), excluded_server_ids: vec![],
         }
     }
 
@@ -364,6 +418,47 @@ mod tests {
         assert!(task(&[], &[10]).applies_to(&server(1, &[10, 11])), "member of a target group");
         assert!(!task(&[], &[10]).applies_to(&server(1, &[11])));
         assert!(task(&[2], &[10]).applies_to(&server(1, &[10])), "servers or groups");
+        let mut none = task(&[], &[]);
+        none.all_servers = false;
+        assert!(!none.applies_to(&server(1, &[])), "no targets and not all servers = nowhere");
+        let mut excl = task(&[], &[10]);
+        excl.excluded_server_ids = vec![1];
+        assert!(!excl.applies_to(&server(1, &[10])) && excl.applies_to(&server(2, &[10])), "excluded from the group");
+    }
+
+    #[test]
+    fn set_server_changes_as_little_as_possible() {
+        let t = |all, s: &[i64], g: &[i64], x: &[i64]| Targets {
+            all_servers: all, server_ids: s.to_vec(), group_ids: g.to_vec(), excluded_server_ids: x.to_vec(),
+        };
+        // explicit entries are added and removed
+        let mut a = t(false, &[2], &[], &[]);
+        a.set_server(1, &[], true);
+        assert_eq!(a, t(false, &[1, 2], &[], &[]));
+        a.set_server(1, &[], false);
+        assert_eq!(a, t(false, &[2], &[], &[]));
+        a.set_server(2, &[], false);
+        assert_eq!(a, t(false, &[], &[], &[]), "last server removed: runs nowhere, not everywhere");
+        // all servers / groups: exclude and re-include
+        let mut b = t(true, &[], &[], &[]);
+        b.set_server(1, &[], false);
+        assert_eq!(b, t(true, &[], &[], &[1]));
+        assert!(!b.applies_to(1, &[]) && b.applies_to(2, &[]));
+        b.set_server(1, &[], true);
+        assert_eq!(b, t(true, &[], &[], &[]));
+        let mut c = t(false, &[], &[10], &[]);
+        c.set_server(1, &[10], false);
+        assert_eq!(c, t(false, &[], &[10], &[1]));
+        c.set_server(3, &[11], true);
+        assert_eq!(c, t(false, &[3], &[10], &[1]), "not in the group: explicit entry");
+        // the result always matches the request
+        for run in [true, false] {
+            for start in [t(true, &[1], &[10], &[]), t(false, &[], &[], &[1]), t(false, &[1], &[10], &[1])] {
+                let mut x = start.clone();
+                x.set_server(1, &[10], run);
+                assert_eq!(x.applies_to(1, &[10]), run, "{start:?} -> {run}");
+            }
+        }
     }
 
     #[test]

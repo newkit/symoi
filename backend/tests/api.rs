@@ -202,6 +202,7 @@ async fn api_end_to_end() {
     assert_eq!(t["periodic"], true, "periodic by default");
     assert_eq!(t["parameters"], json!({"target_host": "10.0.0.1", "ping_count": 3, "check_port": 443}));
     assert_eq!(t["server_ids"], json!([web1_id]));
+    assert_eq!((t["all_servers"].as_bool(), t["excluded_server_ids"].clone()), (Some(false), json!([])));
     let tid = t["id"].as_i64().unwrap();
     let (s, t2) = call(&app, "PUT", &format!("/api/tasks/{tid}"), Some(json!({
         "name": "Ping gateway", "kind": "network", "parameters": {"target_host": "10.0.0.254"},
@@ -210,6 +211,35 @@ async fn api_end_to_end() {
     assert_eq!(t2["periodic"], false);
     assert_eq!(t2["effective_interval_seconds"], 120);
     assert_eq!(t2["server_ids"], json!([]));
+    assert_eq!(t2["all_servers"], true, "no targets given (old clients): all servers");
+    let db1_id = db1["id"].as_i64().unwrap();
+    let body = |all: bool, servers: Value, excluded: Value| json!({"name": "Ping gateway", "kind": "network",
+        "all_servers": all, "server_ids": servers, "excluded_server_ids": excluded});
+    let (s, t3) = call(&app, "PUT", &format!("/api/tasks/{tid}"), Some(body(false, json!([]), json!([])))).await;
+    assert_eq!((s, t3["all_servers"].as_bool()), (StatusCode::OK, Some(false)), "explicitly nowhere");
+    let (s, t3) = call(&app, "PUT", &format!("/api/tasks/{tid}"), Some(body(true, json!([]), json!([db1_id])))).await;
+    assert_eq!((s, t3["excluded_server_ids"].clone()), (StatusCode::OK, json!([db1_id])));
+    let (s, v) = call(&app, "PUT", &format!("/api/tasks/{tid}"), Some(body(false, json!([999999]), json!([])))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    let (s, _) = call(&app, "PUT", &format!("/api/tasks/{tid}"), Some(body(true, json!([]), json!([999999])))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    // ---- per-server task selection (same targets as the task dialog) ----
+    let set = |server: i64, runs: bool| {
+        let app = app.clone();
+        async move { call(&app, "PUT", &format!("/api/servers/{server}/tasks/{tid}"), Some(json!({"runs": runs}))).await }
+    };
+    let (s, v) = set(web1_id, false).await; // all servers except db1 -> also except web1
+    assert_eq!((s, v["all_servers"].as_bool(), v["excluded_server_ids"].clone()), (StatusCode::OK, Some(true), json!([web1_id, db1_id])), "{v}");
+    let (_, v) = set(db1_id, true).await;
+    assert_eq!(v["excluded_server_ids"], json!([web1_id]), "re-included: exclusion removed");
+    call(&app, "PUT", &format!("/api/tasks/{tid}"), Some(body(false, json!([]), json!([])))).await;
+    let (_, v) = set(web1_id, true).await;
+    assert_eq!((v["server_ids"].clone(), v["all_servers"].as_bool()), (json!([web1_id]), Some(false)), "explicit entry");
+    let (_, v) = set(web1_id, false).await;
+    assert_eq!((v["server_ids"].clone(), v["excluded_server_ids"].clone()), (json!([]), json!([])), "back to nowhere");
+    assert_eq!(set(999999, true).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(call(&app, "PUT", &format!("/api/servers/{web1_id}/tasks/999999"), Some(json!({"runs": true}))).await.0, StatusCode::NOT_FOUND);
     assert_eq!(call(&app, "DELETE", &format!("/api/tasks/{tid}"), None).await.0, StatusCode::NO_CONTENT);
     assert_eq!(call(&app, "GET", &format!("/api/tasks/{tid}"), None).await.0, StatusCode::NOT_FOUND);
 
@@ -404,7 +434,7 @@ async fn api_end_to_end() {
     let (_, srv) = call(&app, "GET", &format!("/api/servers/{db1_id}"), None).await;
     assert_eq!(srv["capabilities"], Value::Null, "{srv}");
     let monitoring_sql = "SELECT count(*) FROM tasks WHERE enabled AND kind NOT IN ('upgrade', 'autoremove', 'cleanup', 'reboot', 'log_analysis', \
-        'containers', 'libvirt', 'proxmox', 'pfsense', 'opnsense', 'webserver') AND (server_ids = '{}' OR $1 = ANY(server_ids))";
+        'containers', 'libvirt', 'proxmox', 'pfsense', 'opnsense', 'webserver') AND (all_servers OR $1 = ANY(server_ids)) AND NOT $1 = ANY(excluded_server_ids)";
     let enabled_monitoring = sqlx::query_as::<_, (i64,)>(monitoring_sql)
     .bind(db1_id)
     .fetch_one(&pool)
@@ -453,7 +483,7 @@ async fn api_end_to_end() {
     assert_eq!(s, StatusCode::BAD_REQUEST, "Linux only: {v}");
     let (s, v) = run_fw(None).await;
     let generic: (i64,) = sqlx::query_as(
-        "SELECT count(*) FROM tasks WHERE enabled AND server_ids = '{}' AND group_ids = '{}' \
+        "SELECT count(*) FROM tasks WHERE enabled AND all_servers AND excluded_server_ids = '{}' \
          AND kind IN ('cpu', 'memory', 'disk', 'network', 'os_info', 'packages', 'logs', 'pfsense')")
         .fetch_one(&pool).await.unwrap();
     assert_eq!((s, v["queued"].as_i64()), (StatusCode::OK, Some(generic.0)), "generic tasks + pfSense on a pfSense box: {v}");
@@ -630,5 +660,7 @@ async fn api_end_to_end() {
     let (n,): (i64,) = sqlx::query_as("SELECT count(*) FROM results WHERE server_id = $1")
         .bind(web1_id).fetch_one(&pool).await.unwrap();
     assert_eq!(n, 0, "results of the deleted server are gone");
+    let (_, t) = call(&app, "GET", &format!("/api/tasks/{}", only_web1["id"]), None).await;
+    assert_eq!((t["server_ids"].clone(), t["all_servers"].as_bool()), (json!([]), Some(false)), "the only target deleted: runs nowhere, not everywhere");
     assert_eq!(call(&app, "GET", &format!("/api/servers/{web1_id}"), None).await.0, StatusCode::NOT_FOUND);
 }

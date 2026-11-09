@@ -3,7 +3,7 @@ use crate::{
     db,
     error::{AppError, AppResult},
     kinds::{self, TaskKind, TaskKindInfo},
-    models::{LastRun, Task, TaskInput, TaskRow},
+    models::{LastRun, Targets, Task, TaskInput, TaskRow},
     settings, AppState,
 };
 use axum::{
@@ -63,8 +63,10 @@ async fn to_api(st: &AppState, rows: Vec<TaskRow>) -> AppResult<Vec<Task>> {
             kind: r.kind,
             description: r.description,
             parameters: r.parameters,
+            all_servers: r.all_servers,
             server_ids: r.server_ids,
             group_ids: r.group_ids,
+            excluded_server_ids: r.excluded_server_ids,
             periodic: r.periodic,
             interval_seconds: r.interval_seconds,
             enabled: r.enabled,
@@ -91,8 +93,7 @@ pub async fn get(State(st): State<AppState>, Path(id): Path<i64>) -> AppResult<J
 struct Validated {
     kind: TaskKind,
     params: Value,
-    server_ids: Vec<i64>,
-    group_ids: Vec<i64>,
+    targets: Targets,
 }
 
 fn validate(input: &TaskInput) -> AppResult<Validated> {
@@ -113,17 +114,32 @@ fn validate(input: &TaskInput) -> AppResult<Validated> {
         v.dedup();
         v
     };
-    Ok(Validated { kind, params, server_ids: dedup(&input.server_ids), group_ids: dedup(&input.group_ids) })
+    let server_ids = dedup(&input.server_ids);
+    let group_ids = dedup(&input.group_ids);
+    let all_servers = input.all_servers.unwrap_or(server_ids.is_empty() && group_ids.is_empty());
+    let excluded_server_ids: Vec<i64> = dedup(&input.excluded_server_ids).into_iter().filter(|s| !server_ids.contains(s)).collect();
+    Ok(Validated { kind, params, targets: Targets { all_servers, server_ids, group_ids, excluded_server_ids } })
 }
 
-async fn check_group_ids(st: &AppState, ids: &[i64]) -> AppResult<()> {
-    if ids.is_empty() {
-        return Ok(());
+async fn check_targets(st: &AppState, t: &Targets) -> AppResult<()> {
+    if !t.group_ids.is_empty() {
+        let (n,): (i64,) = sqlx::query_as("SELECT count(*) FROM server_groups WHERE id = ANY($1)")
+            .bind(&t.group_ids)
+            .fetch_one(&st.pool)
+            .await?;
+        if n != t.group_ids.len() as i64 {
+            return Err(AppError::BadRequest("unknown group in group_ids".into()));
+        }
     }
-    let (n,): (i64,) =
-        sqlx::query_as("SELECT count(*) FROM server_groups WHERE id = ANY($1)").bind(ids).fetch_one(&st.pool).await?;
-    if n != ids.len() as i64 {
-        return Err(AppError::BadRequest("unknown group in group_ids".into()));
+    for (ids, field) in [(&t.server_ids, "server_ids"), (&t.excluded_server_ids, "excluded_server_ids")] {
+        if ids.is_empty() {
+            continue;
+        }
+        let (n,): (i64,) =
+            sqlx::query_as("SELECT count(*) FROM servers WHERE id = ANY($1)").bind(ids).fetch_one(&st.pool).await?;
+        if n != ids.len() as i64 {
+            return Err(AppError::BadRequest(format!("unknown server in {field}")));
+        }
     }
     Ok(())
 }
@@ -133,20 +149,23 @@ pub async fn create(
     ApiJson(input): ApiJson<TaskInput>,
 ) -> AppResult<(StatusCode, Json<Task>)> {
     let v = validate(&input)?;
-    check_group_ids(&st, &v.group_ids).await?;
+    check_targets(&st, &v.targets).await?;
     let (id,): (i64,) = sqlx::query_as(
-        "INSERT INTO tasks (name, kind, description, parameters, server_ids, periodic, interval_seconds, enabled, group_ids)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id",
+        "INSERT INTO tasks (name, kind, description, parameters, server_ids, periodic, interval_seconds, enabled, group_ids,
+                            all_servers, excluded_server_ids)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id",
     )
     .bind(input.name.trim())
     .bind(v.kind.as_str())
     .bind(input.description.clone().unwrap_or_default())
     .bind(v.params)
-    .bind(v.server_ids)
+    .bind(&v.targets.server_ids)
     .bind(input.periodic.unwrap_or(true))
     .bind(input.interval_seconds)
     .bind(input.enabled.unwrap_or(true))
-    .bind(v.group_ids)
+    .bind(&v.targets.group_ids)
+    .bind(v.targets.all_servers)
+    .bind(&v.targets.excluded_server_ids)
     .fetch_one(&st.pool)
     .await?;
     Ok((StatusCode::CREATED, Json(one(&st, id).await?)))
@@ -158,10 +177,11 @@ pub async fn update(
     ApiJson(input): ApiJson<TaskInput>,
 ) -> AppResult<Json<Task>> {
     let v = validate(&input)?;
-    check_group_ids(&st, &v.group_ids).await?;
+    check_targets(&st, &v.targets).await?;
     let r = sqlx::query(
         "UPDATE tasks SET name = $2, kind = $3, description = $4, parameters = $5, server_ids = $6,
-                periodic = $7, interval_seconds = $8, enabled = $9, group_ids = $10, updated_at = now()
+                periodic = $7, interval_seconds = $8, enabled = $9, group_ids = $10, all_servers = $11,
+                excluded_server_ids = $12, updated_at = now()
          WHERE id = $1",
     )
     .bind(id)
@@ -169,17 +189,52 @@ pub async fn update(
     .bind(v.kind.as_str())
     .bind(input.description.clone().unwrap_or_default())
     .bind(v.params)
-    .bind(v.server_ids)
+    .bind(&v.targets.server_ids)
     .bind(input.periodic.unwrap_or(true))
     .bind(input.interval_seconds)
     .bind(input.enabled.unwrap_or(true))
-    .bind(v.group_ids)
+    .bind(&v.targets.group_ids)
+    .bind(v.targets.all_servers)
+    .bind(&v.targets.excluded_server_ids)
     .execute(&st.pool)
     .await?;
     if r.rows_affected() == 0 {
         return Err(AppError::NotFound("task not found".into()));
     }
     Ok(Json(one(&st, id).await?))
+}
+
+#[derive(Deserialize)]
+pub struct ServerTaskBody {
+    /// whether the task should run on the server
+    runs: bool,
+}
+
+/// PUT /api/servers/:server_id/tasks/:task_id – make a task run (or not run)
+/// on one server. Changes the task's targets the same way the task dialog
+/// does (see `Targets::set_server`); returns the updated task.
+pub async fn set_server(
+    State(st): State<AppState>,
+    Path((server_id, task_id)): Path<(i64, i64)>,
+    ApiJson(body): ApiJson<ServerTaskBody>,
+) -> AppResult<Json<Task>> {
+    let server = db::server_row(&st.pool, server_id).await?.ok_or_else(|| AppError::NotFound("server not found".into()))?;
+    let mut tx = st.pool.begin().await?;
+    let row: Option<TaskRow> = sqlx::query_as(&format!("SELECT {} FROM tasks WHERE id = $1 FOR UPDATE", db::TASK_COLS))
+        .bind(task_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    let row = row.ok_or_else(|| AppError::NotFound("task not found".into()))?;
+    let mut t = row.targets();
+    t.set_server(server.id, &server.group_ids, body.runs);
+    sqlx::query("UPDATE tasks SET server_ids = $2, excluded_server_ids = $3, updated_at = now() WHERE id = $1")
+        .bind(task_id)
+        .bind(&t.server_ids)
+        .bind(&t.excluded_server_ids)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(Json(one(&st, task_id).await?))
 }
 
 pub async fn delete(State(st): State<AppState>, Path(id): Path<i64>) -> AppResult<StatusCode> {

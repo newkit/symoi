@@ -288,8 +288,23 @@ filters by task group; *Run now* on a maintenance task asks for confirmation as 
 ### Server groups
 
 Servers can be members of any number of **server groups** (Servers page → *Server groups*, or
-in the server dialog). Tasks target servers and/or groups (nothing selected = all servers), a
-whole group can run a selection of tasks at once, and the status dashboard filters by group.
+in the server dialog). A whole group can run a selection of tasks at once, and the status
+dashboard filters by group.
+
+### Task targets
+
+A task runs on **all servers** (also servers added later), on selected **groups** and/or
+selected **servers** – minus **excluded** servers. Nothing selected means the task runs nowhere
+(deleting the only target server no longer turns a task into an "all servers" task). The
+selection can be changed in two places that work the same way:
+
+* the task dialog (Tasks page) – "All servers", groups, and a checkbox per server showing
+  whether the task runs there and why (*via all servers*, *via group …*, *excluded*);
+* the **Tasks** tab of a server – one checkbox per task for this server.
+
+Unchecking a server that is included via "All servers" or a group excludes it; checking it
+again removes the exclusion or adds the server explicitly. Tasks the server does not support
+(capabilities) stay assigned but are skipped and marked as such.
 
 ### Log analysis with an LLM
 

@@ -108,11 +108,42 @@ In container mode `localhost` inside the backend container is the container itse
 monitor the container host via its IP address or `host.containers.internal`. Rootless
 containers cannot `ping`, so the network task needs `check_port` there.
 
-Ports and names can be changed with `SYMO_DB_PORT` (55433), `SYMO_BACKEND_PORT` (8080,
-the UI port in container mode), `SYMO_FRONTEND_PORT` (5173), `SYMO_API_PORT` (8081,
-backend port in container mode), `SYMO_PROJECT` (compose project, `symoai`) and
-`SYMO_RUN_DIR` (`.run`, pid files, logs, host-mode database) – e.g. to run a second,
-independent instance.
+## Configuration (`config.yaml`)
+
+All settings – ports, database name/user/password or an external database URL, backend
+options, compose project name, run directory and test settings – live in **`config.yaml`**.
+It is created from the documented template [`config.example.yaml`](config.example.yaml)
+on first use and is **not tracked by git** (it contains passwords; it is also excluded from
+container build contexts).
+
+Every step reads it: `scripts/run.sh` (database, backend, Vite, compose files),
+`scripts/build.sh`, `scripts/test.sh`, `scripts/cleanup.sh` and the `Makefile`. The
+backend gets its settings from `run.sh` as environment variables (table below).
+
+```bash
+make config                                   # create/validate config.yaml, show effective settings (passwords masked)
+SYMO_CONFIG=/path/other.yaml scripts/run.sh   # use another file, e.g. for a second, independent instance
+SYMO_BACKEND_PORT=9090 make run               # one-off override via environment variable
+```
+
+Environment variables override the file: `SYMO_DB_HOST/PORT/NAME/USER/PASSWORD`,
+`DATABASE_URL` (= external server), `SYMO_BACKEND_HOST/PORT`, `SYMO_FRONTEND_HOST/PORT`,
+`SYMO_FRONTEND_ALLOWED_HOSTS`, `SYMO_PROJECT`, `SYMO_CONTAINERS_HOST`, `SYMO_UI_PORT`,
+`SYMO_API_PORT`, `SYMO_RUN_DIR`, `MAX_CONCURRENT_RUNS`,
+`RUN_TIMEOUT_SECS`, `SYMO_HOST_KEY_CHECKING`, `RUST_LOG`, `TEST_DATABASE_URL`,
+`SYMO_TARGET_PORT`. The loader (`scripts/lib/config.py`) uses PyYAML if available and
+otherwise a built-in parser, so it works before `install-deps.sh` has run (it needs `python3`).
+
+All services bind to `127.0.0.1` by default (`database.host`, `backend.bind_address`,
+`frontend.bind_address`, `containers.bind_address`). Set `0.0.0.0` to make them reachable
+from the network – SymoAI has no login, so only do that on a trusted network or behind an
+authenticating reverse proxy. When the Vite dev server is opened via a DNS name, list it in
+`frontend.allowed_hosts`.
+
+Database credentials are applied when the database is **created** (container volume or
+`.run/postgres`). To change them later, either change them in PostgreSQL as well
+(`ALTER USER … PASSWORD …`) or start with a new database (`make stop`, then remove the
+volume `<project>_symoai-pg` or `.run/postgres` – this deletes the collected data).
 
 Building and cleaning up separately:
 
@@ -128,7 +159,8 @@ make distclean                # also the container images and ./.venv (scripts/c
 deleting (`--yes` skips that) and refuses while SymoAI is running. Data – the database
 volume and `.run/postgres` – is never removed.
 
-Backend environment variables:
+Backend environment variables (set by `scripts/run.sh` from `config.yaml`; only needed
+when starting the binary by hand):
 
 | Variable | Default | |
 |---|---|---|

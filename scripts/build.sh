@@ -4,7 +4,7 @@
 # Usage: scripts/build.sh [--debug] [--test] [--help]
 #   --debug   build the backend in debug mode (default: release)
 #   --test    also run the test suites (frontend vitest, backend cargo test,
-#             playbook syntax check). Set TEST_DATABASE_URL to include the
+#             playbook syntax check). Set testing.database_url in config.yaml to include the
 #             API integration test (uses a throw-away database!).
 #
 # Results:
@@ -13,6 +13,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$ROOT/scripts/lib/config.sh"   # config.yaml (testing.database_url, …)
 PROFILE=release
 RUN_TESTS=0
 
@@ -71,7 +72,7 @@ if [[ $RUN_TESTS -eq 1 ]]; then
 
     step "Backend: running tests"
     cd "$ROOT/backend"
-    [[ -n "${TEST_DATABASE_URL:-}" ]] || echo "note: TEST_DATABASE_URL not set – API integration test will be skipped"
+    [[ -n "${TEST_DATABASE_URL:-}" ]] || echo "note: testing.database_url not set in config.yaml – API integration test will be skipped"
     if [[ $PROFILE == release ]]; then cargo test --release --locked; else cargo test --locked; fi
 fi
 

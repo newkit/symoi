@@ -1,13 +1,14 @@
-# Local PostgreSQL for development:  podman-compose up -d   (or docker compose up -d)
+# PostgreSQL for SymoAI. Started by scripts/run.sh, which sets the SYMO_*
+# variables from config.yaml (defaults below apply when used directly).
 services:
   db:
     image: docker.io/library/postgres:16
     environment:
-      POSTGRES_USER: symo
-      POSTGRES_PASSWORD: symo
-      POSTGRES_DB: symoai
+      POSTGRES_USER: ${SYMO_DB_USER:-symo}
+      POSTGRES_PASSWORD: ${SYMO_DB_PASSWORD:-symo}
+      POSTGRES_DB: ${SYMO_DB_NAME:-symoai}
     ports:
-      - "127.0.0.1:${SYMO_DB_PORT:-55433}:5432"
+      - "${SYMO_DB_HOST:-127.0.0.1}:${SYMO_DB_PORT:-55433}:5432"
     volumes:
       - symoai-pg:/var/lib/postgresql/data
 

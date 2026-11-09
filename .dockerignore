@@ -6,3 +6,4 @@ backend/target
 frontend/node_modules
 frontend/dist
 testenv
+config.yaml

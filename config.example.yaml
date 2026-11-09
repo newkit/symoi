@@ -1,0 +1,58 @@
+# SymoAI configuration.
+#
+# Copy to config.yaml and adjust (the scripts do this automatically on first
+# use). config.yaml is not tracked by git – it contains passwords.
+#
+# Used by every step: scripts/*.sh, the Makefile, docker-compose*.yml (via
+# scripts/run.sh) and the backend (via environment variables set by run.sh).
+# Environment variables of the same meaning (SYMO_*, DATABASE_URL, …) override
+# values from this file, e.g.  SYMO_BACKEND_PORT=9090 make run
+# Another file can be selected with SYMO_CONFIG=/path/to/config.yaml.
+
+database:
+  # PostgreSQL started by run.sh (container in dev/containers mode, private
+  # cluster in host mode). The credentials are applied when the database is
+  # created – changing them later needs a new database (see README).
+  host: 127.0.0.1
+  port: 55433
+  name: symoai
+  user: symo
+  password: symo
+  # Optional: complete connection URL of an existing PostgreSQL server. If set,
+  # host/port/name/user/password are ignored and run.sh --mode host does not
+  # start its own database.  Example: postgres://user:secret@db.example.com:5432/symoai
+  url: ""
+
+# bind_address: 127.0.0.1 = only reachable from this machine; 0.0.0.0 = all
+# interfaces (reachable from the network – SymoAI has no login, see README).
+backend:
+  bind_address: 127.0.0.1
+  port: 8080                  # API (and, with --release, the built UI)
+  max_concurrent_runs: 8      # parallel ansible-playbook processes
+  run_timeout_seconds: 300    # per playbook run ("Update server" always gets >= 1 h)
+  host_key_checking: false    # true = require known SSH host keys
+  log_level: info             # RUST_LOG filter, e.g. "debug" or "info,sqlx=warn"
+
+frontend:
+  bind_address: 127.0.0.1     # Vite dev server address (with --release the backend serves the UI)
+  dev_port: 5173              # Vite dev server (proxies /api to the backend)
+  # Host names the Vite dev server answers to besides localhost and IP addresses
+  # (comma-separated, "all" = any) – needed when bind_address is 0.0.0.0 and the
+  # UI is opened via a DNS name, e.g. "monitor.example.com"
+  allowed_hosts: ""
+
+containers:
+  # scripts/run.sh --mode containers
+  project: symoai             # compose project name (prefix of containers and volumes)
+  bind_address: 127.0.0.1     # host address the UI and API ports are published on
+  ui_port: 8080               # published port of the frontend container (UI + /api)
+  api_port: 8081              # published port of the backend container
+
+paths:
+  run_dir: .run               # pid files, logs, host-mode database (relative to the repository)
+
+testing:
+  # Throw-away database for the API integration test – its schema is WIPED.
+  # Empty = the API test is skipped.  Example: postgres://symo:symo@127.0.0.1:55433/symoai_test
+  database_url: ""
+  target_port: 2222           # SSH port of the disposable test server (make target)

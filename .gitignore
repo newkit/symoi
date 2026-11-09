@@ -5,3 +5,5 @@ frontend/dist/
 *.retry
 .env
 .run/
+config.yaml
+__pycache__/

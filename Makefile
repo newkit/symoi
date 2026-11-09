@@ -1,14 +1,16 @@
 # SymoAI – entry points. The logic lives in scripts/*.sh; pass extra options
 # with ARGS, e.g.   make run ARGS="--mode host -d"   or   make clean ARGS=--dry-run
 # `make` / `make help` lists all targets.
+# Settings (ports, passwords, …) come from config.yaml – see config.example.yaml.
 
-TEST_DATABASE_URL ?= postgres://symo:symo@127.0.0.1:55433/symoai_test
 ARGS ?=
+# reads config.yaml (and environment overrides)
+CONFIG = python3 scripts/lib/config.py get
 
 .DEFAULT_GOAL := help
 .PHONY: help install-deps build build-debug build-test \
         run run-release run-host run-containers db stop status logs \
-        clean distclean test test-backend test-frontend lint-playbooks target target-stop
+        clean distclean config test test-backend test-frontend test-config lint-playbooks target target-stop
 
 help:              ## list all targets
 	@echo "SymoAI – make targets (extra options: ARGS=\"...\")"
@@ -60,24 +62,33 @@ clean:             ## remove build artifacts (scripts/cleanup.sh)
 distclean:         ## also container images and .venv (scripts/cleanup.sh --all)
 	scripts/cleanup.sh --all $(ARGS)
 
-# ---- tests ------------------------------------------------------------------
-test: test-backend test-frontend lint-playbooks ## run all tests
+# ---- configuration ----------------------------------------------------------
+config:            ## create config.yaml if missing, validate it and show the effective settings
+	@[ -f config.yaml ] || { cp config.example.yaml config.yaml; chmod 600 config.yaml; echo "created config.yaml from config.example.yaml"; }
+	@python3 scripts/lib/config.py check config.yaml && echo "config.yaml is valid"
+	@python3 scripts/lib/config.py shell config.yaml | sed -e 's/^export //' -e "s/^\(SYMO_DB_PASSWORD=\).*/\1********/" \
+		-e "s#^\(DATABASE_URL=postgres://[^:]*:\)[^@]*@#\1****@#" -e "s#^\(SYMO_DB_URL_CONTAINER=postgres://[^:]*:\)[^@]*@#\1****@#"
 
-test-backend:      ## unit, playbook and API tests (API tests need TEST_DATABASE_URL)
-	@if [ -x .venv/bin/ansible-playbook ]; then export PATH="$$PWD/.venv/bin:$$PATH"; fi; \
-	cd backend && TEST_DATABASE_URL=$(TEST_DATABASE_URL) cargo test
+# ---- tests (scripts/test.sh) ---------------------------------------------------
+test:              ## run all tests (API test: set testing.database_url in config.yaml)
+	scripts/test.sh all $(ARGS)
+
+test-backend:      ## unit, playbook, process and API tests
+	scripts/test.sh backend $(ARGS)
 
 test-frontend:     ## frontend unit tests (vitest)
-	cd frontend && npm test
+	scripts/test.sh frontend
+
+test-config:       ## tests of the config loader
+	scripts/test.sh config
 
 lint-playbooks:    ## ansible syntax check of all playbooks
-	@if [ -x .venv/bin/ansible-playbook ]; then export PATH="$$PWD/.venv/bin:$$PATH"; fi; \
-	cd ansible && for p in playbooks/*.yml; do ansible-playbook --syntax-check -i localhost, $$p >/dev/null || exit 1; echo "ok  $$p"; done
+	scripts/test.sh playbooks
 
 # ---- test target ------------------------------------------------------------
-target:            ## disposable Debian SSH server on 127.0.0.1:2222 (symo/symo)
+target:            ## disposable Debian SSH server on 127.0.0.1:<testing.target_port> (symo/symo)
 	podman build -t localhost/symoai-testtarget testenv
-	podman run -d --rm --name symoai-target -p 127.0.0.1:2222:22 localhost/symoai-testtarget
+	podman run -d --rm --name symoai-target -p 127.0.0.1:$$($(CONFIG) testing.target_port):22 localhost/symoai-testtarget
 
 target-stop:       ## remove the disposable SSH server
 	podman rm -f symoai-target

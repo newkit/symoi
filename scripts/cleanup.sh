@@ -19,7 +19,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-RUN_DIR="${SYMO_RUN_DIR:-$ROOT/.run}"
+source "$ROOT/scripts/lib/config.sh"   # paths.run_dir etc. from config.yaml
+RUN_DIR="$SYMO_RUN_DIR"
 IMAGES=0 VENV=0 DRY=0 YES=0
 for arg in "$@"; do
     case "$arg" in

@@ -2,7 +2,8 @@
 #   scripts/run.sh start --mode containers
 #   (= podman-compose -f docker-compose.yml -f docker-compose.app.yml up -d --build)
 # UI: http://127.0.0.1:8080   API directly: http://127.0.0.1:8081/api
-# (ports: SYMO_BACKEND_PORT / SYMO_API_PORT)
+# Ports, credentials etc. come from config.yaml (containers.*, database.*,
+# backend.*) via the SYMO_* variables set by scripts/run.sh.
 services:
   backend:
     build:
@@ -10,12 +11,15 @@ services:
       dockerfile: backend/Containerfile
     image: localhost/symoai-backend:latest
     environment:
-      DATABASE_URL: postgres://symo:symo@db:5432/symoai
-      RUST_LOG: info
+      DATABASE_URL: ${SYMO_DB_URL_CONTAINER:-postgres://symo:symo@db:5432/symoai}
+      RUST_LOG: ${RUST_LOG:-info}
+      MAX_CONCURRENT_RUNS: ${MAX_CONCURRENT_RUNS:-8}
+      RUN_TIMEOUT_SECS: ${RUN_TIMEOUT_SECS:-300}
+      SYMO_HOST_KEY_CHECKING: ${SYMO_HOST_KEY_CHECKING:-false}
     depends_on:
       - db
     ports:
-      - "127.0.0.1:${SYMO_API_PORT:-8081}:8080"
+      - "${SYMO_CONTAINERS_HOST:-127.0.0.1}:${SYMO_API_PORT:-8081}:8080"
     restart: unless-stopped
 
   frontend:
@@ -26,5 +30,5 @@ services:
     depends_on:
       - backend
     ports:
-      - "127.0.0.1:${SYMO_BACKEND_PORT:-8080}:80"
+      - "${SYMO_CONTAINERS_HOST:-127.0.0.1}:${SYMO_UI_PORT:-8080}:80"
     restart: unless-stopped

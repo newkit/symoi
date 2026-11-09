@@ -37,6 +37,7 @@ done
 
 MIN_RUST=1.80 MIN_NODE=20 MIN_PYTHON=3.10
 VENV="$ROOT/.venv"
+PYTHON=python3   # venv interpreter, selected in install_python()
 
 step() { printf '\n==> %s\n' "$*"; }
 warn() { echo "warning: $*" >&2; }
@@ -54,6 +55,15 @@ fi
 # ------------------------------------------------------------ OS packages
 compose_present() {
     have podman-compose || docker compose version >/dev/null 2>&1 || have docker-compose
+}
+
+# Interrupted or crashed updates can leave 0-byte index files in apt's list
+# directory. As long as the InRelease file is unchanged, "apt-get update"
+# reports "Hit" and keeps them, so apt-cache finds no candidate for any
+# not-installed package and installs fail with unmet dependencies.
+# (lock is a legitimately empty file.)
+apt_lists_corrupt() {
+    find /var/lib/apt/lists -maxdepth 1 -type f ! -name lock -size 0 -print -quit 2>/dev/null | grep -q .
 }
 
 PM="" AVAILABLE="" ASSUME_AVAILABLE=0 PIP_COMPOSE=0 QUERY_TIMEOUT=90
@@ -107,6 +117,11 @@ install_os() {
     step "Checking which packages the repositories provide ($PM)"
     if [[ $PM == apt-get ]]; then
         if [[ $DRY -eq 1 ]]; then echo "+ ${SUDO[*]} apt-get update   (skipped in dry run)"; else run "${SUDO[@]}" apt-get update -qq; fi
+        if apt_lists_corrupt; then
+            note "apt's package lists contain empty index files – deleting and re-downloading them"
+            run "${SUDO[@]}" find /var/lib/apt/lists -maxdepth 1 -type f ! -name lock -size 0 -delete
+            run "${SUDO[@]}" apt-get update -qq
+        fi
     fi
     # python3.X-venv as fallback name for python3-venv (X from the python3 candidate)
     local pyver=""
@@ -186,23 +201,51 @@ install_os() {
 }
 
 # ------------------------------------------------------- Python / Ansible
+# Interpreter for ./.venv: python3 from PATH if it is new enough, otherwise
+# the first versioned python3.X >= MIN_PYTHON. A pyenv default (or an old
+# distro python3) is often too old for ansible-core (>= 3.10).
+select_python() {
+    local p v
+    for p in python3 python3.13 python3.12 python3.11 python3.10; do
+        have "$p" || continue
+        v="$("$p" -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null || true)"
+        if [[ -n "$v" ]] && version_ge "$v" "$MIN_PYTHON"; then echo "$p"; return 0; fi
+    done
+    return 1
+}
+
 make_venv() {
-    if python3 -c 'import venv, ensurepip' 2>/dev/null; then
-        run python3 -m venv "$VENV"
+    if "$PYTHON" -c 'import venv, ensurepip' 2>/dev/null; then
+        run "$PYTHON" -m venv "$VENV"
     elif have virtualenv; then
-        run virtualenv -q -p python3 "$VENV"
-    elif python3 -m virtualenv --version >/dev/null 2>&1; then
-        run python3 -m virtualenv -q "$VENV"
+        run virtualenv -q -p "$PYTHON" "$VENV"
+    elif "$PYTHON" -m virtualenv --version >/dev/null 2>&1; then
+        run "$PYTHON" -m virtualenv -q "$VENV"
     elif [[ $DRY -eq 1 ]]; then
-        run python3 -m venv "$VENV"
+        run "$PYTHON" -m venv "$VENV"
     else
-        die "cannot create $VENV: install python3-venv (or python3-virtualenv)"
+        die "cannot create $VENV: install the venv module for $PYTHON (Debian/Ubuntu: python3-venv)"
     fi
 }
 
 install_python() {
     have python3 || [[ $DRY -eq 1 ]] || die "python3 not found – install it first (or run without --no-os)"
+    if PYTHON="$(select_python)"; then
+        [[ "$PYTHON" == python3 ]] || note "python3 on PATH is older than $MIN_PYTHON – using $PYTHON for $VENV"
+    else
+        [[ $DRY -eq 1 ]] || die "no Python >= $MIN_PYTHON found (python3 is $(python3 --version 2>&1)) – ansible-core needs >= $MIN_PYTHON; use --no-python to skip"
+        PYTHON=python3
+    fi
     step "Installing Python dependencies (requirements.txt) into $VENV"
+    # a .venv from an earlier run may have been created with a too-old Python
+    local venv_py=""
+    if [[ -x "$VENV/bin/python" ]]; then
+        venv_py="$("$VENV/bin/python" -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null || true)"
+    fi
+    if [[ -n "$venv_py" ]] && ! version_ge "$venv_py" "$MIN_PYTHON"; then
+        note "$VENV was created with Python $venv_py (< $MIN_PYTHON) – recreating it with $PYTHON"
+        run rm -rf "$VENV"
+    fi
     [[ -x "$VENV/bin/python" ]] || make_venv
     run "$VENV/bin/python" -m pip install --quiet --upgrade pip
     run "$VENV/bin/python" -m pip install --quiet -r "$ROOT/requirements.txt"

@@ -1,8 +1,9 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { NavLink, Outlet } from "react-router-dom";
 import { Activity, ListChecks, Menu, Server, Settings, X } from "lucide-react";
 import { api } from "../api/client";
 import { useAsync } from "../lib/useAsync";
+import { overallHealth, setFavicon } from "../lib/favicon";
 
 const NAV = [
   { to: "/", label: "Status", icon: Activity, end: true },
@@ -59,7 +60,18 @@ function VersionInfo() {
   );
 }
 
+/** Favicon in the color of the overall health of all servers (polls the status). */
+function useHealthFavicon() {
+  const status = useAsync(() => api.status(), [], { refreshMs: 30_000 });
+  const health = status.error ? null : status.data ? overallHealth(status.data.map((s) => s.status)) : undefined;
+  useEffect(() => {
+    // undefined = still loading: keep the static logo
+    if (health !== undefined) setFavicon(health);
+  }, [health]);
+}
+
 export function Layout() {
+  useHealthFavicon();
   const [open, setOpen] = useState(false);
   return (
     <div className="min-h-screen md:flex">

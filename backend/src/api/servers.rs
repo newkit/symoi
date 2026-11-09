@@ -11,6 +11,7 @@ use axum::{
     http::StatusCode,
     Json,
 };
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 pub async fn list(State(st): State<AppState>) -> AppResult<Json<Vec<Server>>> {
@@ -23,6 +24,16 @@ async fn load(st: &AppState, id: i64) -> AppResult<ServerRow> {
 
 pub async fn get(State(st): State<AppState>, Path(id): Path<i64>) -> AppResult<Json<Server>> {
     Ok(Json(load(&st, id).await?.into()))
+}
+
+/// Capabilities from the input, sorted and deduplicated (`None` = keep).
+fn caps(input: &ServerInput) -> Option<Vec<String>> {
+    input.capabilities.as_ref().map(|c| {
+        let mut c = c.clone();
+        c.sort();
+        c.dedup();
+        c
+    })
 }
 
 async fn check_key(st: &AppState, input: &ServerInput) -> AppResult<()> {
@@ -82,8 +93,8 @@ pub async fn create(
     let mut tx = st.pool.begin().await?;
     let (id,): (i64,) = sqlx::query_as(
         "INSERT INTO servers (name, hostname, port, username, auth_method, password, ssh_key_id,
-                              use_become, enabled, description)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id",
+                              use_become, enabled, description, capabilities)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id",
     )
     .bind(input.name.trim())
     .bind(input.hostname.trim())
@@ -95,6 +106,7 @@ pub async fn create(
     .bind(input.use_become.unwrap_or(false))
     .bind(input.enabled.unwrap_or(true))
     .bind(input.description.clone().unwrap_or_default())
+    .bind(caps(&input))
     .fetch_one(&mut *tx)
     .await?;
     if let Some(g) = groups {
@@ -121,7 +133,7 @@ pub async fn update(
     sqlx::query(
         "UPDATE servers SET name = $2, hostname = $3, port = $4, username = $5, auth_method = $6,
                 password = $7, ssh_key_id = $8, use_become = $9, enabled = $10, description = $11,
-                updated_at = now()
+                capabilities = COALESCE($12, capabilities), updated_at = now()
          WHERE id = $1",
     )
     .bind(id)
@@ -135,6 +147,7 @@ pub async fn update(
     .bind(input.use_become.unwrap_or(false))
     .bind(input.enabled.unwrap_or(true))
     .bind(input.description.clone().unwrap_or_default())
+    .bind(caps(&input))
     .execute(&mut *tx)
     .await?;
     if let Some(g) = groups {
@@ -158,6 +171,63 @@ pub async fn delete(State(st): State<AppState>, Path(id): Path<i64>) -> AppResul
         .execute(&st.pool)
         .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+pub struct ProbeInput {
+    #[serde(flatten)]
+    server: ServerInput,
+    /// editing an existing server: use its stored password if none is given
+    server_id: Option<i64>,
+}
+
+/// POST /api/servers/probe – connect with the (unsaved) dialog values, run the
+/// OS information playbook once and return the detected capabilities.
+/// Nothing is stored.
+pub async fn probe(State(st): State<AppState>, ApiJson(input): ApiJson<ProbeInput>) -> AppResult<Json<Value>> {
+    // the name is not needed to connect
+    let mut i = input.server.clone();
+    if i.name.trim().is_empty() {
+        i.name = i.hostname.clone();
+    }
+    let i = &i;
+    check_key(&st, i).await?;
+    let stored = match input.server_id {
+        Some(id) => load(&st, id).await?.password,
+        None => None,
+    };
+    let password = non_empty(&i.password).or(stored);
+    if i.auth_method == "password" && password.is_none() {
+        return Err(AppError::BadRequest("password is required for password authentication".into()));
+    }
+    let row = ServerRow {
+        id: input.server_id.unwrap_or(0),
+        name: i.name.clone(),
+        hostname: i.hostname.trim().to_string(),
+        port: i.port.unwrap_or(22),
+        username: i.username.trim().to_string(),
+        auth_method: i.auth_method.clone(),
+        password,
+        ssh_key_id: if i.auth_method == "key" { i.ssh_key_id } else { None },
+        use_become: i.use_become.unwrap_or(false),
+        enabled: true,
+        description: String::new(),
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+        group_ids: vec![],
+        capabilities: None,
+    };
+    let target = db::target_for(&st.pool, &row).await?;
+    Ok(Json(match st.executor.probe(&target).await {
+        Ok(os) => json!({
+            "success": true,
+            "message": format!("{} {} ({})", os.distribution, os.version, os.hostname),
+            "os": format!("{} {}", os.distribution, os.version).trim().to_string(),
+            "hostname": os.hostname,
+            "capabilities": os.capabilities,
+        }),
+        Err(e) => json!({ "success": false, "message": e, "capabilities": null }),
+    }))
 }
 
 pub async fn test(State(st): State<AppState>, Path(id): Path<i64>) -> AppResult<Json<Value>> {

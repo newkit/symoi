@@ -468,17 +468,37 @@ async fn api_end_to_end() {
     let (s, v) = run_fw(Some(json!({"task_ids": [task_id("webserver")]}))).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "not detected yet: {v}");
     assert!(v["error"].as_str().unwrap_or_default().contains("OS information"), "{v}");
-    let os_info = |caps: Value| json!({"distribution": "FreeBSD", "version": "14", "major_version": "14", "release": "", "os_family": "FreeBSD",
-        "kernel": "14.0", "architecture": "amd64", "hostname": "fw", "uptime_seconds": 10, "pkg_mgr": "pkg", "boot_id": "b", "capabilities": caps});
-    sqlx::query("INSERT INTO results (server_id, kind, collected_at, data) VALUES ($1, 'os_info', now() - interval '1 hour', $2)")
-        .bind(fw1_id).bind(os_info(json!(["linux", "nginx"]))).execute(&pool).await.unwrap();
-    sqlx::query("INSERT INTO results (server_id, kind, collected_at, data) VALUES ($1, 'os_info', now(), $2)")
-        .bind(fw1_id).bind(os_info(json!(["freebsd", "bsd", "pfsense"]))).execute(&pool).await.unwrap();
-    let (_, srv) = call(&app, "GET", &format!("/api/servers/{fw1_id}"), None).await;
-    assert_eq!(srv["capabilities"], json!(["freebsd", "bsd", "pfsense"]), "the newest os_info counts");
+    // capabilities set in the server dialog (manually or probed); omitted on update = kept
+    let fw_input = |caps: Option<Value>| {
+        let mut v = json!({"name": "fw1", "hostname": "fw1.invalid", "username": "admin", "auth_method": "password"});
+        if let Some(c) = caps {
+            v["capabilities"] = c;
+        }
+        v
+    };
+    let (s, v) = call(&app, "PUT", &format!("/api/servers/{fw1_id}"), Some(fw_input(Some(json!(["Bad Cap"]))))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    let (s, srv) = call(&app, "PUT", &format!("/api/servers/{fw1_id}"), Some(fw_input(Some(json!(["pfsense", "freebsd", "bsd", "bsd"]))))).await;
+    assert_eq!((s, srv["capabilities"].clone()), (StatusCode::OK, json!(["bsd", "freebsd", "pfsense"])), "sorted, deduplicated");
+    let (_, srv) = call(&app, "PUT", &format!("/api/servers/{fw1_id}"), Some(fw_input(None))).await;
+    assert_eq!(srv["capabilities"], json!(["bsd", "freebsd", "pfsense"]), "omitted: kept");
+    let (s, created) = call(&app, "POST", "/api/servers", Some(json!({"name": "web9", "hostname": "web9.invalid", "username": "u",
+        "auth_method": "password", "password": "x", "capabilities": ["linux", "nginx"]}))).await;
+    assert_eq!((s, created["capabilities"].clone()), (StatusCode::CREATED, json!(["linux", "nginx"])));
+    assert_eq!(call(&app, "DELETE", &format!("/api/servers/{}", created["id"]), None).await.0, StatusCode::NO_CONTENT);
+    // probe: unsaved values, nothing stored; an unreachable host is a failed probe, not an error
+    let (s, v) = call(&app, "POST", "/api/servers/probe", Some(json!({"name": "x", "hostname": "probe.invalid", "username": "u",
+        "auth_method": "password", "password": "x"}))).await;
+    assert_eq!((s, v["success"].as_bool(), v["capabilities"].clone()), (StatusCode::OK, Some(false), Value::Null), "{v}");
+    assert!(!v["message"].as_str().unwrap_or_default().is_empty());
+    let (s, _) = call(&app, "POST", "/api/servers/probe", Some(json!({"name": "x", "hostname": "h", "username": "u", "auth_method": "password"}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "password required for a new server");
+    let (s, v) = call(&app, "POST", "/api/servers/probe", Some(json!({"name": "x", "hostname": "fw1.invalid", "username": "admin",
+        "auth_method": "password", "server_id": fw1_id}))).await;
+    assert_eq!((s, v["success"].as_bool()), (StatusCode::OK, Some(false)), "stored password of an existing server is used: {v}");
     let (s, v) = run_fw(Some(json!({"task_ids": [task_id("webserver")]}))).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
-    assert!(v["error"].as_str().unwrap_or_default().contains("detected: freebsd, bsd, pfsense"), "{v}");
+    assert!(v["error"].as_str().unwrap_or_default().contains("detected: bsd, freebsd, pfsense"), "{v}");
     let (s, v) = call(&app, "POST", &format!("/api/tasks/{}/run", task_id("disk_io")), Some(json!({"server_id": fw1_id}))).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "Linux only: {v}");
     let (s, v) = run_fw(None).await;

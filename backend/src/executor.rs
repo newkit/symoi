@@ -170,6 +170,18 @@ impl Executor {
             .bind(data)
             .execute(&self.inner.pool)
             .await?;
+        // detected capabilities replace the configured ones
+        if kind == TaskKind::OsInfo {
+            if let Some(mut caps) = data.get("capabilities").and_then(|c| serde_json::from_value::<Vec<String>>(c.clone()).ok()) {
+                caps.sort();
+                caps.dedup();
+                sqlx::query("UPDATE servers SET capabilities = $2 WHERE id = $1")
+                    .bind(server_id)
+                    .bind(caps)
+                    .execute(&self.inner.pool)
+                    .await?;
+            }
+        }
         Ok(())
     }
 
@@ -279,8 +291,19 @@ impl Executor {
     }
 
     /// Check connectivity with the ping playbook.
+    /// Run the OS information playbook once without storing anything: OS
+    /// name and capabilities of a (possibly not yet saved) server.
+    pub async fn probe(&self, target: &Target) -> Result<OsInfoData, String> {
+        let o = self.inner.runner.run_fresh("os_info.yml", target, &json!({})).await.map_err(|e| format!("{e:#}"))?;
+        if !o.success {
+            return Err(o.error.unwrap_or_else(|| "probe failed".into()));
+        }
+        let v = o.result.ok_or("the probe returned no result")?;
+        serde_json::from_value(v).map_err(|e| format!("unexpected probe result: {e}"))
+    }
+
     pub async fn test_connection(&self, target: &Target) -> (bool, String) {
-        match self.inner.runner.run("ping.yml", target, &json!({})).await {
+        match self.inner.runner.run_fresh("ping.yml", target, &json!({})).await {
             Ok(o) if o.success => (true, "Connection successful".into()),
             Ok(o) => (false, o.error.unwrap_or_else(|| "connection failed".into())),
             Err(e) => (false, format!("{e:#}")),

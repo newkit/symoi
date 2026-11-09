@@ -114,6 +114,9 @@ pub struct ServerInput {
     pub description: Option<String>,
     /// group membership; omitted = unchanged (on update)
     pub group_ids: Option<Vec<i64>>,
+    /// capabilities (manually selected or probed); omitted = unchanged.
+    /// The OS information task replaces them with the detected ones.
+    pub capabilities: Option<Vec<String>>,
 }
 
 impl ServerInput {
@@ -137,6 +140,14 @@ impl ServerInput {
             if !(1..=65535).contains(&p) {
                 return Err("port must be between 1 and 65535".into());
             }
+        }
+        for c in self.capabilities.iter().flatten() {
+            if c.is_empty() || c.len() > 32 || !c.chars().all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-' || ch == '_') {
+                return Err(format!("invalid capability '{c}'"));
+            }
+        }
+        if self.capabilities.as_ref().is_some_and(|c| c.len() > 64) {
+            return Err("too many capabilities".into());
         }
         match self.auth_method.as_str() {
             "password" => {}

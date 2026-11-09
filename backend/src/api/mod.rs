@@ -59,6 +59,7 @@ pub fn api_router() -> Router<AppState> {
         // servers
         .route("/servers", get(servers::list).post(servers::create))
         .route("/servers/{id}", get(servers::get).put(servers::update).delete(servers::delete))
+        .route("/servers/probe", post(servers::probe))
         .route("/servers/{id}/test", post(servers::test))
         // server groups
         .route("/groups", get(groups::list).post(groups::create))

@@ -72,6 +72,7 @@ export interface ServerInput {
   enabled?: boolean;
   description?: string;
   group_ids?: number[];        // on PUT: omitted keeps the membership
+  capabilities?: string[];     // selected or probed; omitted keeps them (OS information replaces them with the detected ones)
 }
 // GET    /api/servers           -> Server[]
 // POST   /api/servers           body ServerInput -> Server (201)
@@ -79,6 +80,10 @@ export interface ServerInput {
 // PUT    /api/servers/:id       body ServerInput -> Server
 // DELETE /api/servers/:id       -> 204 (cascades results/runs/logs)
 // POST   /api/servers/:id/test  -> { success: boolean; message: string }  (ansible ping, synchronous)
+// POST   /api/servers/probe     body ServerInput & { server_id?: number } -> ProbeResult
+//        connects with the unsaved values (server_id: use that server's stored password if none is given),
+//        runs the OS information playbook once and returns the detected capabilities; stores nothing
+export interface ProbeResult { success: boolean; message: string; os?: string; hostname?: string; capabilities: string[] | null }
 // POST   /api/servers/:id/run   body { task_ids?: number[] } -> { queued: number }
 //        without task_ids: all enabled monitoring tasks of the server (never maintenance or analyze tasks);
 //        with task_ids: exactly these tasks (each must be assigned to the server; 400 otherwise)

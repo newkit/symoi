@@ -12,6 +12,7 @@ import type {
   PlaybookSource,
   PackagesData,
   ResultPoint,
+  ProbeResult,
   Server,
   ServerInput,
   ServerStatus,
@@ -98,6 +99,7 @@ export const api = {
   updateServer: (id: number, b: ServerInput) => put<Server>(`/servers/${id}`, b),
   deleteServer: (id: number) => del(`/servers/${id}`),
   testServer: (id: number) => post<{ success: boolean; message: string }>(`/servers/${id}/test`),
+  probeServer: (b: ServerInput & { server_id?: number | null }) => post<ProbeResult>("/servers/probe", b),
   /** taskIds omitted: all enabled monitoring tasks (no actions such as server updates). */
   runServer: (id: number, taskIds?: number[]) =>
     post<{ queued: number }>(`/servers/${id}/run`, taskIds ? { task_ids: taskIds } : {}),

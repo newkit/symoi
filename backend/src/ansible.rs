@@ -116,7 +116,14 @@ impl Runner {
     /// Run `playbook` (file name inside `playbook_dir`) against `target`.
     /// `params` must already be sanitized (see `TaskKind::sanitize_params`).
     pub async fn run(&self, playbook: &str, target: &Target, params: &Value) -> anyhow::Result<Outcome> {
-        self.run_with_timeout(playbook, target, params, self.timeout).await
+        self.run_inner(playbook, target, params, self.timeout, false).await
+    }
+
+    /// Like `run`, but never reuses an SSH connection another run left open
+    /// (ControlPersist): for checks that must verify the given credentials
+    /// (connection test, capability probe).
+    pub async fn run_fresh(&self, playbook: &str, target: &Target, params: &Value) -> anyhow::Result<Outcome> {
+        self.run_inner(playbook, target, params, self.timeout, true).await
     }
 
     /// Like `run`, with an explicit timeout (e.g. longer for server updates).
@@ -126,6 +133,17 @@ impl Runner {
         target: &Target,
         params: &Value,
         timeout: Duration,
+    ) -> anyhow::Result<Outcome> {
+        self.run_inner(playbook, target, params, timeout, false).await
+    }
+
+    async fn run_inner(
+        &self,
+        playbook: &str,
+        target: &Target,
+        params: &Value,
+        timeout: Duration,
+        fresh_connection: bool,
     ) -> anyhow::Result<Outcome> {
         let playbook_path = self.playbook_dir.join(playbook);
         anyhow::ensure!(playbook_path.is_file(), "playbook not found: {}", playbook_path.display());
@@ -179,6 +197,9 @@ impl Runner {
             // one SSH session per task instead of several: faster, and fewer
             // login shells (with their profile scripts) on the monitored host
             .env("ANSIBLE_PIPELINING", "1")
+            // ControlPersist sockets are shared between runs per host/port/user
+            // (~/.ansible/cp); a private directory forces a new login
+            .env("ANSIBLE_SSH_CONTROL_PATH_DIR", if fresh_connection { dir.join("cp") } else { default_control_dir() })
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -419,4 +440,11 @@ PLAY RECAP ****"#;
         assert_eq!(extract_error("ERROR! the playbook could not be found").unwrap(), "the playbook could not be found");
         assert!(extract_error("PLAY RECAP\nok=1").is_none());
     }
+}
+
+/// Ansible's default ControlPath directory (shared between runs).
+fn default_control_dir() -> PathBuf {
+    std::env::var_os("ANSIBLE_SSH_CONTROL_PATH_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/tmp".into())).join(".ansible/cp"))
 }

@@ -226,6 +226,15 @@ Incus installed). Every task kind declares what it needs
 * a specific capability – containers (docker/podman), VMs (libvirt), LXC (lxc), LVM (lvm), Proxmox VE, pfSense,
   OPNsense, web server (apache/nginx). They wait until *OS information* has detected the server.
 
+When **adding or editing a server**, the capabilities can be selected by hand or detected with
+**Probe capabilities** (connects with the values entered in the dialog – nothing is saved –
+and runs the OS information playbook once; a fresh SSH login, so wrong credentials are not
+hidden by a cached connection). From the capabilities and the tasks' targets the dialog
+suggests which tasks run on the server; every task can be checked or unchecked. Saving assigns
+exactly these tasks (as in the server's *Tasks* tab) and, for a new server, optionally starts
+the selected monitoring tasks right away. Every OS information run replaces the stored
+capabilities with the detected ones.
+
 Tasks a server does not support are skipped by the scheduler and "Run tasks" (an explicit run
 returns a clear error), are not offered in the server's "Run tasks" menu, and their tabs are
 hidden. Run *OS information* again after installing new software to detect it right away (it

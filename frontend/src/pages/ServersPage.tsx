@@ -2,7 +2,10 @@ import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { CheckCircle2, KeyRound, Loader2, Lock, Pencil, Plug, Plus, Trash2, XCircle } from "lucide-react";
 import { api, errorMessage } from "../api/client";
-import type { AuthMethod, Group, Server, ServerInput, SshKey } from "../api/types";
+import type { AuthMethod, Group, ProbeResult, Server, ServerInput, SshKey, Task, TaskKindInfo } from "../api/types";
+import { ServerSetupSection } from "../components/ServerSetupSection";
+import { defaultTaskSelection, selectionChanges } from "../lib/serverSetup";
+import { taskAppliesTo } from "../lib/runSelection";
 import { GroupsSection } from "../components/GroupsSection";
 import { useAsync } from "../lib/useAsync";
 import { ConfirmDialog, Modal } from "../components/Modal";
@@ -82,20 +85,56 @@ function ServerFormModal({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [test, setTest] = useState<TestResult | undefined>();
+  const [caps, setCaps] = useState<string[] | null>(server?.capabilities ?? null);
+  const [probe, setProbe] = useState<ProbeResult | "pending" | null>(null);
+  const [tasks, setTasks] = useState<Task[] | null>(null);
+  const [kinds, setKinds] = useState<TaskKindInfo[]>([]);
+  const [overrides, setOverrides] = useState<Record<number, boolean>>({});
+  // new servers: selection follows the capabilities; existing ones: current assignment until changed
+  const [suggest, setSuggest] = useState(!server);
+  const [runNow, setRunNow] = useState(true);
   const toast = useToast();
 
   useEffect(() => {
-    if (open) {
-      setF(toForm(server));
-      setError(null);
-      setTest(undefined);
-    }
+    if (!open) return;
+    setF(toForm(server));
+    setError(null);
+    setTest(undefined);
+    setCaps(server?.capabilities ?? null);
+    setProbe(null);
+    setOverrides({});
+    setSuggest(!server);
+    setRunNow(true);
+    setTasks(null);
+    let cancelled = false;
+    Promise.all([api.listTasks(), api.listTaskKinds()])
+      .then(([t, k]) => {
+        if (cancelled) return;
+        setTasks(t);
+        setKinds(k);
+      })
+      .catch((e) => !cancelled && setError(`Could not load tasks: ${errorMessage(e)}`));
+    return () => {
+      cancelled = true;
+    };
   }, [open, server]);
+
+  const ref = { id: server?.id ?? -1, group_ids: f.group_ids };
+  const base: Record<number, boolean> = !tasks
+    ? {}
+    : suggest
+      ? defaultTaskSelection(tasks, kinds, ref, caps)
+      : Object.fromEntries(tasks.map((t) => [t.id, taskAppliesTo(t, ref)]));
+  const selected = { ...base, ...overrides };
+  const changeCaps = (c: string[] | null) => {
+    setCaps(c);
+    setSuggest(true);
+  };
 
   const set = <K extends keyof FormState>(k: K, v: FormState[K]) => setF((x) => ({ ...x, [k]: v }));
 
-  const validate = (): string | null => {
-    if (!f.name.trim()) return "Name is required";
+  const validate = (connectionOnly = false): string | null => {
+    if (!connectionOnly && !f.name.trim()) return "Name is required";
     if (!f.hostname.trim()) return "Hostname is required";
     if (!f.username.trim()) return "User is required";
     const port = Number(f.port);
@@ -126,17 +165,62 @@ function ServerFormModal({
       enabled: f.enabled,
       description: f.description,
       group_ids: f.group_ids,
+      ...(caps !== null ? { capabilities: caps } : {}),
     };
     setSaving(true);
     setError(null);
     try {
       const saved = server ? await api.updateServer(server.id, body) : await api.createServer(body);
-      toast.success(server ? `Server "${saved.name}" updated` : `Server "${saved.name}" added`);
+      // assign exactly the selected tasks (same mechanism as the server's Tasks tab)
+      const changes = tasks ? selectionChanges(tasks, saved, selected) : [];
+      const failed: string[] = [];
+      for (const c of changes) {
+        try {
+          await api.setServerTask(saved.id, c.task.id, c.runs);
+        } catch (e) {
+          failed.push(`${c.task.name}: ${errorMessage(e)}`);
+        }
+      }
+      let queued = 0;
+      if (!server && runNow && saved.enabled) queued = (await api.runServer(saved.id).catch(() => ({ queued: 0 }))).queued;
+      const n = tasks ? tasks.filter((t) => selected[t.id]).length : 0;
+      toast.success(
+        `${server ? `Server "${saved.name}" updated` : `Server "${saved.name}" added`} · ${n} task${n === 1 ? "" : "s"} assigned${queued ? ` · ${queued} started` : ""}`,
+      );
+      if (failed.length) toast.error(`Some task assignments failed: ${failed.join("; ")}`);
       onSaved(saved);
     } catch (err) {
       setError(errorMessage(err));
     } finally {
       setSaving(false);
+    }
+  };
+
+  const runProbe = async () => {
+    // the name is not needed to connect
+    const v = validate(true);
+    if (v) {
+      setError(v);
+      return;
+    }
+    setError(null);
+    setProbe("pending");
+    try {
+      const r = await api.probeServer({
+        name: f.name.trim() || f.hostname.trim(),
+        hostname: f.hostname.trim(),
+        port: Number(f.port),
+        username: f.username.trim(),
+        auth_method: f.auth_method,
+        password: f.password || null,
+        ssh_key_id: f.auth_method === "key" && f.ssh_key_id ? Number(f.ssh_key_id) : null,
+        use_become: f.use_become,
+        server_id: server?.id ?? null,
+      });
+      setProbe(r);
+      if (r.success && r.capabilities) changeCaps([...r.capabilities].sort());
+    } catch (err) {
+      setProbe({ success: false, message: errorMessage(err), capabilities: null });
     }
   };
 
@@ -295,6 +379,26 @@ function ServerFormModal({
               })}
             </div>
           </fieldset>
+        )}
+        <ServerSetupSection
+          caps={caps}
+          onCaps={changeCaps}
+          canReset={!server}
+          probe={probe}
+          onProbe={() => void runProbe()}
+          tasks={tasks}
+          kinds={kinds}
+          selected={selected}
+          onToggleTask={(id) => setOverrides((o) => ({ ...o, [id]: !selected[id] }))}
+          onReset={() => {
+            setOverrides({});
+            setSuggest(true);
+          }}
+        />
+        {!server && (
+          <div className="sm:col-span-6">
+            <Toggle checked={runNow} onChange={setRunNow} label="Run the selected monitoring tasks right after adding" help="Otherwise they start with the next scheduler round." />
+          </div>
         )}
         {server && (
           <div className="sm:col-span-6">

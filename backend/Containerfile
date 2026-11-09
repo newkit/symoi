@@ -1,0 +1,27 @@
+# SymoAI backend image. Build context: repository root
+#   podman build -f backend/Containerfile -t symoai-backend .
+FROM docker.io/library/rust:1-bookworm AS build
+WORKDIR /src
+COPY backend/ .
+RUN cargo build --release --locked
+
+FROM docker.io/library/debian:bookworm-slim
+# ssh/sshpass/ssh-keygen: connecting to monitored servers and key handling;
+# python3: ansible-core (installed from requirements.txt into a venv)
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends python3 python3-venv openssh-client sshpass ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --uid 1000 symo
+COPY requirements.txt /app/requirements.txt
+RUN python3 -m venv /opt/ansible \
+    && /opt/ansible/bin/pip install --no-cache-dir -r /app/requirements.txt
+COPY ansible/ /app/ansible/
+COPY --from=build /src/target/release/symoai /app/symoai
+ENV PATH=/opt/ansible/bin:$PATH \
+    PLAYBOOK_DIR=/app/ansible/playbooks \
+    STATIC_DIR=/app/no-ui \
+    BIND_ADDR=0.0.0.0:8080
+USER symo
+WORKDIR /app
+EXPOSE 8080
+CMD ["/app/symoai"]

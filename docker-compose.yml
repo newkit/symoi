@@ -7,7 +7,7 @@ services:
       POSTGRES_PASSWORD: symo
       POSTGRES_DB: symoai
     ports:
-      - "127.0.0.1:55433:5432"
+      - "127.0.0.1:${SYMO_DB_PORT:-55433}:5432"
     volumes:
       - symoai-pg:/var/lib/postgresql/data
 

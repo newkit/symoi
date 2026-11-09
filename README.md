@@ -74,15 +74,35 @@ from NodeSource there. All dependencies with versions are listed in `requirement
 ## Running
 
 ```bash
-./run.sh                      # DB + backend + Vite dev server (hot reload) -> http://127.0.0.1:5173
-./run.sh --release            # DB + release backend serving the built UI  -> http://127.0.0.1:8080
-./run.sh --db-only            # only PostgreSQL on 127.0.0.1:55433 (docker-compose.yml)
+./run.sh                         # = start --mode dev
+./run.sh start --mode dev        # DB container + backend + Vite dev server on the system -> http://127.0.0.1:5173
+./run.sh start --mode host       # everything on the system, no containers               -> http://127.0.0.1:5173
+./run.sh start --mode containers # db, backend, frontend in three containers              -> http://127.0.0.1:8080
+./run.sh stop                    # stop everything (any mode); data is kept
+./run.sh status                  # what is running
+./run.sh logs                    # follow logs (containers / background processes)
 ```
 
-`run.sh` starts the database with podman-compose / docker compose, waits until it is ready,
-builds what is needed and runs backend and frontend with prefixed output. Ctrl-C stops
-backend and frontend (including running playbooks); the database keeps running
-(`podman-compose down` to stop it).
+Options: `-d` / `--detach` runs in the background (stop with `./run.sh stop`),
+`--release` (dev/host) runs the release backend serving the built UI on :8080 instead of
+the Vite dev server, `--db-only` starts only the database. Without `--detach`, Ctrl-C
+stops backend and frontend; the database keeps running.
+
+| Mode | Database | Backend / frontend | Needs |
+|---|---|---|---|
+| `dev` (default) | container (`docker-compose.yml`, port 55433) | on the system, Vite hot reload | compose tool, Rust, Node |
+| `host` | private PostgreSQL cluster in `.run/postgres` (port 55433), or an existing server via `DATABASE_URL` | on the system | PostgreSQL server binaries (`./install-deps.sh --with-postgres`), Rust, Node |
+| `containers` | container | `backend/Containerfile` (Rust build + ansible-core), `frontend/Containerfile` (nginx, proxies `/api`) via `docker-compose.app.yml`; images are rebuilt as needed | compose tool only |
+
+In container mode `localhost` inside the backend container is the container itself –
+monitor the container host via its IP address or `host.containers.internal`. Rootless
+containers cannot `ping`, so the network task needs `check_port` there.
+
+Ports and names can be changed with `SYMO_DB_PORT` (55433), `SYMO_BACKEND_PORT` (8080,
+the UI port in container mode), `SYMO_FRONTEND_PORT` (5173), `SYMO_API_PORT` (8081,
+backend port in container mode), `SYMO_PROJECT` (compose project, `symoai`) and
+`SYMO_RUN_DIR` (`.run`, pid files, logs, host-mode database) – e.g. to run a second,
+independent instance.
 
 Individual steps:
 

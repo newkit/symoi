@@ -9,7 +9,7 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let config = Arc::new(Config::from_env()?);
-    let pool = sqlx::postgres::PgPoolOptions::new().max_connections(16).connect(&config.database_url).await?;
+    let pool = connect_db(&config.database_url).await?;
     sqlx::migrate!("./migrations").run(&pool).await?;
     db::seed_default_tasks(&pool).await?;
     scheduler::recover_interrupted(&pool).await?;
@@ -27,6 +27,23 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("SymoAI listening on http://{}", config.bind_addr);
     axum::serve(listener, app).with_graceful_shutdown(shutdown()).await?;
     Ok(())
+}
+
+/// Connect to PostgreSQL, retrying for up to a minute (the database may still
+/// be starting, e.g. when all services are started together as containers).
+async fn connect_db(url: &str) -> anyhow::Result<sqlx::PgPool> {
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        match sqlx::postgres::PgPoolOptions::new().max_connections(16).connect(url).await {
+            Ok(pool) => return Ok(pool),
+            Err(e) if attempt < 30 => {
+                tracing::warn!("database not reachable yet (attempt {attempt}/30): {e}");
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+            Err(e) => return Err(anyhow::anyhow!("cannot connect to the database: {e}")),
+        }
+    }
 }
 
 /// Wait for Ctrl-C or SIGTERM, then stop running playbooks (they run in their

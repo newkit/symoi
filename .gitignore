@@ -4,3 +4,4 @@ frontend/dist/
 .venv/
 *.retry
 .env
+.run/

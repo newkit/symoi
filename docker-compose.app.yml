@@ -1,0 +1,30 @@
+# Backend and frontend as containers, used together with docker-compose.yml:
+#   ./run.sh start --mode containers
+#   (= podman-compose -f docker-compose.yml -f docker-compose.app.yml up -d --build)
+# UI: http://127.0.0.1:8080   API directly: http://127.0.0.1:8081/api
+# (ports: SYMO_BACKEND_PORT / SYMO_API_PORT)
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Containerfile
+    image: localhost/symoai-backend:latest
+    environment:
+      DATABASE_URL: postgres://symo:symo@db:5432/symoai
+      RUST_LOG: info
+    depends_on:
+      - db
+    ports:
+      - "127.0.0.1:${SYMO_API_PORT:-8081}:8080"
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Containerfile
+    image: localhost/symoai-frontend:latest
+    depends_on:
+      - backend
+    ports:
+      - "127.0.0.1:${SYMO_BACKEND_PORT:-8080}:80"
+    restart: unless-stopped

@@ -1,0 +1,8 @@
+# build context exclusions for the container images (read by podman and docker)
+.git
+.venv
+.run
+backend/target
+frontend/node_modules
+frontend/dist
+testenv

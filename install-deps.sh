@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # Install the dependencies of SymoAI on the host that runs it.
 #
-# Usage: ./install-deps.sh [--yes] [--dry-run] [--no-os] [--no-python] [--help]
+# Usage: ./install-deps.sh [--yes] [--dry-run] [--no-os] [--no-python] [--with-postgres] [--help]
 #   --yes        do not ask for confirmation (passes -y to the package manager)
 #   --dry-run    only print what would be done
 #   --no-os      skip OS packages (dnf / apt / zypper)
 #   --no-python  skip the Python dependencies (requirements.txt)
+#   --with-postgres  also install the PostgreSQL server (initdb, pg_ctl) for
+#                ./run.sh --mode host (no containers)
 #
 # 1. OS packages via dnf (Fedora/RHEL/CentOS), apt (Debian/Ubuntu) or zypper
 #    (openSUSE): Rust toolchain, Node.js/npm, ssh client, sshpass, Python,
@@ -15,18 +17,20 @@
 #    run.sh and build.sh use ./.venv automatically.
 # 3. Checks minimum versions (Rust >= 1.80, Node.js >= 20, Python >= 3.10).
 #
-# PostgreSQL itself runs as a container (docker-compose.yml), no OS package needed.
+# By default PostgreSQL runs as a container (docker-compose.yml), so no OS
+# package is needed; use --with-postgres for ./run.sh --mode host.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-YES=0 DRY=0 DO_OS=1 DO_PY=1
+YES=0 DRY=0 DO_OS=1 DO_PY=1 WITH_PG=0
 for arg in "$@"; do
     case "$arg" in
         --yes|-y) YES=1 ;;
         --dry-run) DRY=1 ;;
         --no-os) DO_OS=0 ;;
         --no-python) DO_PY=0 ;;
-        -h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        --with-postgres) WITH_PG=1 ;;
+        -h|--help) sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown option: $arg (see --help)" >&2; exit 2 ;;
     esac
 done
@@ -57,20 +61,25 @@ install_os() {
     if have dnf; then
         pm=dnf
         pkgs=(gcc rust cargo nodejs npm openssh-clients sshpass python3 python3-pip curl)
+        [[ $WITH_PG -eq 1 ]] && pkgs+=(postgresql-server postgresql)
         [[ $YES -eq 1 ]] && yes=(-y)
     elif have apt-get; then
         pm=apt-get
         # build-essential: C linker for cargo; python3-venv for ./.venv
         pkgs=(build-essential rustc cargo nodejs npm openssh-client sshpass python3 python3-venv python3-pip curl)
+        # binaries land in /usr/lib/postgresql/<version>/bin (run.sh finds them there)
+        [[ $WITH_PG -eq 1 ]] && pkgs+=(postgresql)
         [[ $YES -eq 1 ]] && yes=(-y)
     elif have zypper; then
         pm=zypper
         pkgs=(gcc rust cargo nodejs-default npm-default openssh-clients sshpass python3 python3-pip curl)
+        [[ $WITH_PG -eq 1 ]] && pkgs+=(postgresql-server postgresql)
         [[ $YES -eq 1 ]] && yes=(--non-interactive)
     else
         die "no supported package manager found (dnf, apt-get, zypper) – install manually, see requirements.txt"
     fi
-    compose_present || pkgs+=(podman podman-compose)
+    # containers are not needed for ./run.sh --mode host
+    compose_present || [[ $WITH_PG -eq 1 ]] || pkgs+=(podman podman-compose)
 
     step "Installing OS packages with $pm"
     echo "packages: ${pkgs[*]}"
@@ -128,7 +137,14 @@ check_versions() {
         if have "$tool"; then echo "  ok       $tool"; else echo "  MISSING  $tool"; ok=0; fi
     done
     if compose_present; then echo "  ok       compose ($(have podman-compose && echo podman-compose || echo docker compose))"
-    else echo "  MISSING  podman-compose / docker compose"; ok=0; fi
+    elif [[ $WITH_PG -eq 1 ]]; then echo "  -        no compose tool (fine for ./run.sh --mode host)"
+    else echo "  MISSING  podman-compose / docker compose (or use --with-postgres and ./run.sh --mode host)"; ok=0; fi
+    local pgbin=""
+    if have initdb && have pg_ctl; then pgbin="$(dirname "$(command -v pg_ctl)")"
+    else pgbin="$(ls -d /usr/lib/postgresql/*/bin /usr/pgsql-*/bin 2>/dev/null | sort -V -r | head -1 || true)"; fi
+    if [[ -n "$pgbin" && -x "$pgbin/initdb" ]]; then echo "  ok       postgresql server ($pgbin)"
+    elif [[ $WITH_PG -eq 1 ]]; then echo "  MISSING  postgresql server (initdb, pg_ctl)"; ok=0
+    else echo "  -        postgresql server not installed (only needed for ./run.sh --mode host)"; fi
     if [[ -x "$VENV/bin/ansible-playbook" ]]; then
         echo "  ok       $("$VENV/bin/ansible-playbook" --version | head -1) (in .venv)"
     elif have ansible-playbook; then

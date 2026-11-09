@@ -4,6 +4,10 @@ import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import pkg from "./package.json";
 
+// vite.config.ts runs in Node; only the env lookup below is needed from it
+declare const process: { env: Record<string, string | undefined> };
+const backend = process.env.SYMO_BACKEND_URL ?? "http://localhost:8080";
+
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   define: {
@@ -11,7 +15,7 @@ export default defineConfig({
   },
   server: {
     proxy: {
-      "/api": "http://localhost:8080",
+      "/api": backend,
     },
   },
   build: {

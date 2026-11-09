@@ -1,0 +1,14 @@
+# SymoAI frontend image (built UI served by nginx, /api proxied to the backend).
+# Build context: repository root
+#   podman build -f frontend/Containerfile -t symoai-frontend .
+FROM docker.io/library/node:22-bookworm-slim AS build
+WORKDIR /src
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY frontend/ .
+RUN npm run build
+
+FROM docker.io/library/nginx:1.27-alpine
+COPY frontend/nginx.conf /etc/nginx/conf.d/default.conf
+COPY --from=build /src/dist /usr/share/nginx/html
+EXPOSE 80

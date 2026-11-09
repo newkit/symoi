@@ -3,7 +3,7 @@
 export type TaskKind =
   | "cpu" | "memory" | "io_pressure" | "disk" | "network"   // health
   | "os_info" | "packages" | "updates" | "logs"              // status
-  | "upgrade" | "reboot"                                     // maintenance: changes the server
+  | "upgrade" | "autoremove" | "reboot"                      // maintenance: changes the server
   | "log_analysis";                                          // analyze: LLM, runs inside the backend
 
 export type TaskGroup = "monitoring" | "maintenance" | "analyze";
@@ -155,6 +155,7 @@ export interface Package { name: string; version: string; arch: string }
 export interface PackagesData { count: number; packages: Package[] }
 export interface UpdateEntry { name: string; version: string; repo: string }
 export interface UpdatesData { pkg_mgr: string; upgradable: UpdateEntry[]; removable: string[] }
+export interface AutoremoveData { pkg_mgr: string; removed: string[]; remaining: number }
 export interface RebootData { rebooted: boolean; reboot_required: boolean; boot_id_before: string; boot_id_after: string; elapsed_seconds: number | null }
 export interface LogAnalysisFinding { severity: "info" | "warning" | "critical"; title: string; description: string; evidence: string[]; recommendation: string }
 export interface LogAnalysisData {

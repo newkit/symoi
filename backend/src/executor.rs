@@ -152,6 +152,7 @@ impl Executor {
         self.store_result(server.id, task.id, run_id, kind, &data).await?;
         match kind {
             TaskKind::Upgrade => self.refresh(server, &[TaskKind::Updates, TaskKind::Packages, TaskKind::OsInfo]).await,
+            TaskKind::Autoremove => self.refresh(server, &[TaskKind::Updates, TaskKind::Packages]).await,
             // new boot id clears the "reboot required" warning
             TaskKind::Reboot => self.refresh(server, &[TaskKind::OsInfo]).await,
             _ => {}

@@ -1,0 +1,82 @@
+---
+# Maintenance: remove packages that are no longer needed (installed as
+# dependencies, nothing depends on them anymore).
+# CHANGES THE SERVER. The seeded task is not periodic; it only runs when it
+# is selected explicitly. Needs root or sudo (enable "use sudo" on the server).
+# Supports apt (Debian/Ubuntu), dnf/dnf5/yum (RHEL/Fedora/...), zypper (SUSE).
+# Parameters: purge (bool) - apt: also remove configuration files
+# Output: {pkg_mgr, removed: [name], remaining}
+- name: Remove unneeded packages
+  hosts: all
+  gather_facts: true
+  gather_subset: [min]
+  vars:
+    mgr: "{{ ansible_facts.pkg_mgr | default('unknown') }}"
+    rpm_family: "{{ mgr in ['dnf', 'dnf5', 'yum'] }}"
+    rpm_cmd: "{{ 'yum' if mgr == 'yum' else 'dnf' }}"
+    priv: "{{ use_become | default(false) | bool }}"
+    # listing (shared include)
+    remote_timeout: 200
+    task_timeout: 240
+    # removal
+    remove_timeout: 1500
+    remove_task_timeout: 1700
+    # the package list only needs the local metadata
+    symo_refresh: false
+  tasks:
+    # nothing is changed before this check
+    - name: Require root or sudo
+      ansible.builtin.fail:
+        msg: "Removing packages needs root privileges – enable 'use sudo' for this server (or log in as root)"
+      when: not (priv | bool) and (ansible_facts.user_uid | default(1) | int) != 0
+
+    - name: List removable packages (before)
+      ansible.builtin.import_tasks: includes/list_updates.yml
+
+    - name: Remember removable packages
+      ansible.builtin.set_fact:
+        symo_before: "{{ symo_updates.removable }}"
+
+    - name: Remove unneeded packages (apt)
+      ansible.builtin.command: >-
+        timeout {{ remove_timeout }} apt-get -y -q autoremove
+        {{ '--purge' if (purge | default(false) | bool) else '' }}
+      environment: {DEBIAN_FRONTEND: noninteractive, LANG: C}
+      become: "{{ priv }}"
+      timeout: "{{ remove_task_timeout }}"
+      when: mgr == 'apt' and symo_before | length > 0
+
+    - name: Remove unneeded packages (dnf/yum)
+      ansible.builtin.command:
+        argv: [timeout, "{{ remove_timeout }}", "{{ rpm_cmd }}", -y, -q, autoremove]
+      environment: {LANG: C}
+      become: "{{ priv }}"
+      timeout: "{{ remove_task_timeout }}"
+      when: rpm_family | bool and symo_before | length > 0
+
+    # zypper has no autoremove: remove the packages it reports as unneeded
+    - name: Remove unneeded packages (zypper)
+      ansible.builtin.command:
+        argv: "{{ ['timeout', remove_timeout | string, 'zypper', '-n', '-q', 'remove', '--clean-deps'] + symo_before }}"
+      environment: {LANG: C}
+      become: "{{ priv }}"
+      timeout: "{{ remove_task_timeout }}"
+      when: mgr == 'zypper' and symo_before | length > 0
+
+    - name: List removable packages (after)
+      ansible.builtin.import_tasks: includes/list_updates.yml
+
+    - name: Build result
+      ansible.builtin.set_fact:
+        symo_result: >-
+          {{ {'pkg_mgr': mgr,
+              'removed': symo_before | reject('in', symo_updates.removable) | list,
+              'remaining': symo_updates.removable | length} }}
+
+    - name: Write result
+      ansible.builtin.copy:
+        content: "{{ symo_result | to_json }}"
+        dest: "{{ output_file }}"
+        mode: "0600"
+      delegate_to: localhost
+      become: false

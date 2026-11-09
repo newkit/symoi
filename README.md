@@ -15,6 +15,7 @@ in a web UI with a green / yellow / red status per server.
 | Status | Upgradable + auto-removable packages (apt, dnf/dnf5/yum, zypper) | `updates.yml` |
 | Status | Log files + systemd journal, transferred, stored and analyzed for errors/warnings | `logs.yml` |
 | Maintenance | **Update server**: install all outstanding updates, optionally autoremove and reboot if required | `upgrade.yml` |
+| Maintenance | **Remove unneeded packages**: apt/dnf autoremove, zypper unneeded packages (optionally purge configs on apt) | `autoremove.yml` |
 | Maintenance | **Reboot server**: reboot (optionally only if required) and wait until it is back | `reboot.yml` |
 | Analyze | **Log analysis (LLM)**: let a configurable LLM analyze the logs collected in a period | – (runs in the backend) |
 
@@ -204,7 +205,7 @@ Every task kind belongs to one task group:
 
 * **Monitoring** – health and status data (the default: periodic, preselected, and what runs
   when nothing is selected explicitly).
-* **Maintenance** – *Update server* and *Reboot server* change the server. The seeded tasks are
+* **Maintenance** – *Update server*, *Remove unneeded packages* and *Reboot server* change the server. The seeded tasks are
   **not periodic**, they only run when selected explicitly and the UI asks for confirmation.
   Both need sudo ("use sudo" on the server) or a root login and stop before changing anything
   otherwise. *Update server*: refresh package cache (default on), remove unneeded packages,

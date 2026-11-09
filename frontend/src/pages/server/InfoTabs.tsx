@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { Search } from "lucide-react";
 import { api } from "../../api/client";
-import type { OsInfoData, RebootData, ResultPoint, UpdatesData, UpgradeData } from "../../api/types";
+import type { AutoremoveData, OsInfoData, RebootData, ResultPoint, UpdatesData, UpgradeData } from "../../api/types";
 import { useAsync } from "../../lib/useAsync";
 import { formatDateTime, formatDuration, relativeTime } from "../../lib/format";
 import { EmptyState, ErrorBox, Section, Spinner } from "../../components/ui";
@@ -196,6 +196,29 @@ function LastUpgrade({ detail }: TabProps) {
   );
 }
 
+/** Result of the last "Remove unneeded packages" run. */
+function LastAutoremove({ detail }: TabProps) {
+  const a = detail.latest.autoremove as ResultPoint<AutoremoveData> | undefined;
+  if (!a) return null;
+  const d = a.data;
+  return (
+    <Section title={`Last removal of unneeded packages · ${relativeTime(a.collected_at)}`}>
+      <div className="text-sm" title={formatDateTime(a.collected_at)}>
+        <strong>{d.removed.length}</strong> package{d.removed.length === 1 ? "" : "s"} removed · <strong>{d.remaining}</strong> still unneeded · {d.pkg_mgr}
+      </div>
+      {d.removed.length > 0 && (
+        <div className="mt-2 flex flex-wrap gap-1">
+          {d.removed.map((n) => (
+            <span key={n} className="rounded bg-zinc-100 px-1.5 py-0.5 font-mono text-xs dark:bg-zinc-800">
+              {n}
+            </span>
+          ))}
+        </div>
+      )}
+    </Section>
+  );
+}
+
 export function UpdatesTab(props: TabProps) {
   const { detail } = props;
   const p = detail.latest.updates as ResultPoint<UpdatesData> | undefined;
@@ -211,12 +234,14 @@ export function UpdatesTab(props: TabProps) {
           <EmptyState title="No update information collected yet" />
         </Section>
         <LastUpgrade {...props} />
+        <LastAutoremove {...props} />
       </div>
     );
   const d = p.data;
   return (
     <div className="space-y-4">
       <LastUpgrade {...props} />
+        <LastAutoremove {...props} />
       <Section title={`Upgradable packages (${d.upgradable.length}) · ${d.pkg_mgr} · checked ${relativeTime(p.collected_at)}`}>
         {d.upgradable.length === 0 ? (
           <EmptyState title="System is up to date" />

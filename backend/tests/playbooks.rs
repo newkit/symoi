@@ -382,3 +382,64 @@ async fn reboot_playbook_only_if_required_on_test_target() {
     assert_eq!(d.boot_id_before, d.boot_id_after);
     assert!(!d.boot_id_before.is_empty());
 }
+
+#[tokio::test]
+async fn autoremove_playbook_refuses_without_privileges() {
+    if !ansible_available() {
+        return;
+    }
+    // Safety: never remove packages on the machine running the tests.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("running as root – skipping (would really remove packages here)");
+        return;
+    }
+    let params = TaskKind::Autoremove.sanitize_params(&Value::Null).unwrap();
+    let o = runner().run(&TaskKind::Autoremove.playbook(), &Target::local(), &params).await.unwrap();
+    assert!(!o.success);
+    assert!(o.error.as_deref().unwrap_or("").contains("needs root privileges"), "{:?}", o.error);
+    assert!(!o.output.contains("Remove unneeded packages (apt)"), "stopped before removing: {}", o.output);
+}
+
+/// Real removal against a disposable SSH server (SYMO_TEST_TARGET, see
+/// upgrade_playbook_on_test_target). SYMO_TEST_EXPECT_REMOVED=pkg[,pkg]
+/// additionally checks that these packages were removed (e.g. prepare with
+/// `apt-get install -y cowsay && apt-mark auto cowsay` on the target).
+#[tokio::test]
+async fn autoremove_playbook_on_test_target() {
+    let Ok(spec) = std::env::var("SYMO_TEST_TARGET") else {
+        eprintln!("SYMO_TEST_TARGET not set – skipping");
+        return;
+    };
+    if !ansible_available() {
+        return;
+    }
+    let parts: Vec<&str> = spec.splitn(4, ':').collect();
+    let target = Target {
+        host: parts[0].into(),
+        port: parts[1].parse().unwrap(),
+        user: parts[2].into(),
+        password: Some(parts[3].into()),
+        private_key: None,
+        use_become: true,
+        become_password: Some(parts[3].into()),
+        connection: None,
+    };
+    let params = TaskKind::Autoremove.sanitize_params(&Value::Null).unwrap();
+    let r = runner();
+    let o = r.run("autoremove.yml", &target, &params).await.unwrap();
+    assert!(o.success, "{:?}\n{}", o.error, o.output);
+    let d: AutoremoveData =
+        serde_json::from_value(TaskKind::Autoremove.normalize_output(o.result.unwrap()).unwrap()).unwrap();
+    eprintln!("removed: {:?}", d.removed);
+    assert_eq!(d.remaining, 0, "nothing unneeded left");
+    if let Ok(expected) = std::env::var("SYMO_TEST_EXPECT_REMOVED") {
+        for p in expected.split(',').filter(|p| !p.is_empty()) {
+            assert!(d.removed.iter().any(|r| r == p), "{p} not removed: {:?}", d.removed);
+        }
+    }
+    // a second run has nothing to do
+    let o = r.run("autoremove.yml", &target, &params).await.unwrap();
+    assert!(o.success, "{:?}", o.error);
+    let d2: AutoremoveData = serde_json::from_value(o.result.unwrap()).unwrap();
+    assert!(d2.removed.is_empty(), "{:?}", d2.removed);
+}

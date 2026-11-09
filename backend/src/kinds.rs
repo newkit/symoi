@@ -17,6 +17,7 @@ pub enum TaskKind {
     Updates,
     Logs,
     Upgrade,
+    Autoremove,
     Reboot,
     LogAnalysis,
 }
@@ -34,7 +35,7 @@ pub enum TaskGroup {
 }
 
 impl TaskKind {
-    pub const ALL: [TaskKind; 12] = [
+    pub const ALL: [TaskKind; 13] = [
         TaskKind::Cpu,
         TaskKind::Memory,
         TaskKind::IoPressure,
@@ -45,6 +46,7 @@ impl TaskKind {
         TaskKind::Updates,
         TaskKind::Logs,
         TaskKind::Upgrade,
+        TaskKind::Autoremove,
         TaskKind::Reboot,
         TaskKind::LogAnalysis,
     ];
@@ -61,6 +63,7 @@ impl TaskKind {
             TaskKind::Updates => "updates",
             TaskKind::Logs => "logs",
             TaskKind::Upgrade => "upgrade",
+            TaskKind::Autoremove => "autoremove",
             TaskKind::Reboot => "reboot",
             TaskKind::LogAnalysis => "log_analysis",
         }
@@ -82,7 +85,7 @@ impl TaskKind {
 
     pub fn group(&self) -> TaskGroup {
         match self {
-            TaskKind::Upgrade | TaskKind::Reboot => TaskGroup::Maintenance,
+            TaskKind::Upgrade | TaskKind::Autoremove | TaskKind::Reboot => TaskGroup::Maintenance,
             TaskKind::LogAnalysis => TaskGroup::Analyze,
             _ => TaskGroup::Monitoring,
         }
@@ -108,6 +111,7 @@ impl TaskKind {
     pub fn timeout(&self) -> Option<std::time::Duration> {
         match self {
             TaskKind::Upgrade => Some(std::time::Duration::from_secs(3600)),
+            TaskKind::Autoremove => Some(std::time::Duration::from_secs(1800)),
             // waits for the server to come back (reboot_timeout_seconds <= 1800)
             TaskKind::Reboot => Some(std::time::Duration::from_secs(2100)),
             _ => None,
@@ -133,6 +137,7 @@ impl TaskKind {
             TaskKind::Updates => "Outstanding updates",
             TaskKind::Logs => "Log files",
             TaskKind::Upgrade => "Update server",
+            TaskKind::Autoremove => "Remove unneeded packages",
             TaskKind::Reboot => "Reboot server",
             TaskKind::LogAnalysis => "Log analysis (LLM)",
         }
@@ -149,6 +154,7 @@ impl TaskKind {
             TaskKind::Packages => "List of installed packages (ansible package_facts).",
             TaskKind::Updates => "Upgradable packages and packages that can be auto-removed (apt/dnf/yum/zypper).",
             TaskKind::Logs => "Transfer log files and the systemd journal, store and analyze them for errors and warnings.",
+            TaskKind::Autoremove => "Remove packages that are no longer needed (apt/dnf autoremove, zypper unneeded packages). Changes the server! Needs sudo/become or root.",
             TaskKind::Reboot => "Reboot the server and wait until it is back. Changes the server! Needs sudo/become or root. Optionally only if a reboot is required (e.g. after a kernel update).",
             TaskKind::LogAnalysis => "Let the configured LLM (Settings) analyze the log files collected in a period for suspicious or erroneous behavior. Uses already collected logs – no connection to the server; log lines are sent to the LLM provider.",
             TaskKind::Upgrade => "Install all outstanding package updates (apt/dnf/yum/zypper). Changes the server! Needs sudo/become or root. Optionally removes unneeded packages and reboots if required.",
@@ -193,6 +199,10 @@ impl TaskKind {
                 ParamSpec::new("journal_lines", "Journal lines", ParamType::Number, json!(2000),
                     "Number of most recent journal entries to collect."),
             ],
+            TaskKind::Autoremove => vec![ParamSpec::new(
+                "purge", "Also remove configuration files", ParamType::Boolean, json!(false),
+                "apt only: purge the configuration files of the removed packages.",
+            )],
             TaskKind::Reboot => vec![
                 ParamSpec::new("only_if_required", "Only if required", ParamType::Boolean, json!(false),
                     "Reboot only when the system reports that a reboot is required (e.g. after a kernel update)."),
@@ -260,6 +270,7 @@ impl TaskKind {
             TaskKind::Updates => norm::<UpdatesData>(v),
             TaskKind::Logs => norm::<LogsPlaybookOutput>(v),
             TaskKind::Upgrade => norm::<UpgradeData>(v),
+            TaskKind::Autoremove => norm::<AutoremoveData>(v),
             TaskKind::Reboot => norm::<RebootData>(v),
             TaskKind::LogAnalysis => norm::<LogAnalysisData>(v),
         }
@@ -564,6 +575,15 @@ pub struct UpgradeData {
     pub boot_id: String,
 }
 
+/// Output of autoremove.yml.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AutoremoveData {
+    pub pkg_mgr: String,
+    pub removed: Vec<String>,
+    /// Packages still reported as unneeded afterwards.
+    pub remaining: usize,
+}
+
 /// Output of reboot.yml.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RebootData {
@@ -673,7 +693,7 @@ mod tests {
         assert!(TaskKind::Upgrade.is_action());
         assert_eq!(TaskKind::Upgrade.category(), "maintenance");
         assert!(!TaskKind::Upgrade.seed_periodic());
-        let maintenance = [TaskKind::Upgrade, TaskKind::Reboot];
+        let maintenance = [TaskKind::Upgrade, TaskKind::Autoremove, TaskKind::Reboot];
         assert!(maintenance.iter().all(|k| k.is_action() && !k.seed_periodic()));
         assert!(TaskKind::ALL.iter().filter(|k| !maintenance.contains(k)).all(|k| !k.is_action()));
         assert_eq!(
@@ -707,6 +727,11 @@ mod tests {
             json!({"only_if_required": false, "reboot_timeout_seconds": 900})
         );
         assert!(TaskKind::Reboot.sanitize_params(&json!({"reboot_timeout_seconds": 10})).is_err());
+        assert_eq!(TaskKind::Autoremove.sanitize_params(&Value::Null).unwrap(), json!({"purge": false}));
+        assert_eq!(TaskKind::Autoremove.category(), "maintenance");
+        assert!(TaskKind::Autoremove.timeout().is_some());
+        let out = json!({"pkg_mgr": "apt", "removed": ["cowsay"], "remaining": 0});
+        assert!(TaskKind::Autoremove.normalize_output(out).is_ok());
         let p = TaskKind::LogAnalysis.sanitize_params(&json!({"log_paths": "/var/log/syslog\njournalctl"})).unwrap();
         assert_eq!(p["log_paths"], json!(["/var/log/syslog", "journalctl"]));
         assert_eq!(p["period_hours"], json!(24));

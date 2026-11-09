@@ -71,7 +71,9 @@ async fn api_end_to_end() {
     assert_eq!(s, StatusCode::NOT_FOUND);
     assert!(v["error"].is_string());
     let (_, kinds) = call(&app, "GET", "/api/task-kinds", None).await;
-    assert_eq!(kinds.as_array().unwrap().len(), 12);
+    assert_eq!(kinds.as_array().unwrap().len(), 13);
+    let ar = kinds.as_array().unwrap().iter().find(|k| k["kind"] == "autoremove").unwrap();
+    assert_eq!((ar["group"].as_str(), ar["changes_server"].as_bool(), ar["playbook"].as_str()), (Some("maintenance"), Some(true), Some("autoremove.yml")));
     let la = kinds.as_array().unwrap().iter().find(|k| k["kind"] == "log_analysis").unwrap();
     assert_eq!((la["group"].as_str(), la["category"].as_str(), la["playbook"].is_null()), (Some("analyze"), Some("analyze"), true));
     let rb = kinds.as_array().unwrap().iter().find(|k| k["kind"] == "reboot").unwrap();
@@ -97,8 +99,8 @@ async fn api_end_to_end() {
     // ---- seeded tasks ----
     let (_, tasks) = call(&app, "GET", "/api/tasks", None).await;
     let tasks = tasks.as_array().unwrap().clone();
-    assert_eq!(tasks.len(), 12);
-    for k in ["reboot", "log_analysis"] {
+    assert_eq!(tasks.len(), 13);
+    for k in ["reboot", "log_analysis", "autoremove"] {
         assert_eq!(tasks.iter().find(|t| t["kind"] == k).unwrap()["periodic"], false, "{k} is seeded as manual task");
     }
     let upgrade_task = tasks.iter().find(|t| t["kind"] == "upgrade").unwrap().clone();
@@ -390,7 +392,7 @@ async fn api_end_to_end() {
     };
     // no selection: all enabled monitoring tasks, never the server update
     let enabled_monitoring = sqlx::query_as::<_, (i64,)>(
-        "SELECT count(*) FROM tasks WHERE enabled AND kind NOT IN ('upgrade', 'reboot', 'log_analysis') AND (server_ids = '{}' OR $1 = ANY(server_ids))",
+        "SELECT count(*) FROM tasks WHERE enabled AND kind NOT IN ('upgrade', 'autoremove', 'reboot', 'log_analysis') AND (server_ids = '{}' OR $1 = ANY(server_ids))",
     )
     .bind(db1_id)
     .fetch_one(&pool)

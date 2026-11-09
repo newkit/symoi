@@ -23,6 +23,7 @@ function actionDescription(t: Task): string {
       t.parameters.reboot_if_required === true ? " and reboots if required" : ""
     }`;
   }
+  if (t.kind === "autoremove") return `removes packages that are no longer needed${t.parameters.purge === true ? " including their configuration files" : ""}`;
   if (t.kind === "reboot") return t.parameters.only_if_required === true ? "reboots the server if a reboot is required" : "reboots the server";
   return "changes the server";
 }

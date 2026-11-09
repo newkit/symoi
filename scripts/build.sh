@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build SymoAI: frontend (Vite) and backend (Rust).
 #
-# Usage: ./build.sh [--debug] [--test] [--help]
+# Usage: scripts/build.sh [--debug] [--test] [--help]
 #   --debug   build the backend in debug mode (default: release)
 #   --test    also run the test suites (frontend vitest, backend cargo test,
 #             playbook syntax check). Set TEST_DATABASE_URL to include the
@@ -12,7 +12,7 @@
 #   backend/target/{release,debug}/symoai  backend binary
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PROFILE=release
 RUN_TESTS=0
 

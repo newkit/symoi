@@ -1,37 +1,83 @@
-DATABASE_URL      ?= postgres://symo:symo@127.0.0.1:55433/symoai
+# SymoAI – entry points. The logic lives in scripts/*.sh; pass extra options
+# with ARGS, e.g.   make run ARGS="--mode host -d"   or   make clean ARGS=--dry-run
+# `make` / `make help` lists all targets.
+
 TEST_DATABASE_URL ?= postgres://symo:symo@127.0.0.1:55433/symoai_test
+ARGS ?=
 
-.PHONY: run stop db backend frontend-dev build test test-backend test-frontend lint-playbooks target
+.DEFAULT_GOAL := help
+.PHONY: help install-deps build build-debug build-test \
+        run run-release run-host run-containers db stop status logs \
+        clean distclean test test-backend test-frontend lint-playbooks target target-stop
 
-run:               ## DB + backend + frontend dev server (see run.sh --help)
-	./run.sh
+help:              ## list all targets
+	@echo "SymoAI – make targets (extra options: ARGS=\"...\")"
+	@grep -hE '^[a-zA-Z_-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "} {printf "  make %-16s %s\n", $$1, $$2}'
 
-stop:              ## stop everything started by run.sh
-	./run.sh stop
+# ---- scripts/install-deps.sh ------------------------------------------------
+install-deps:      ## install OS packages + ansible-core into .venv (scripts/install-deps.sh)
+	scripts/install-deps.sh $(ARGS)
 
-db:                ## start PostgreSQL (docker-compose.yml)
-	podman-compose up -d || docker compose up -d
+# ---- scripts/build.sh -------------------------------------------------------
+build:             ## release build of frontend + backend (scripts/build.sh)
+	scripts/build.sh $(ARGS)
 
-backend:           ## run the API server on :8080 (serves frontend/dist too)
-	cd backend && DATABASE_URL=$(DATABASE_URL) cargo run
+build-debug:       ## debug build (scripts/build.sh --debug)
+	scripts/build.sh --debug $(ARGS)
 
-frontend-dev:      ## Vite dev server on :5173, proxies /api to :8080
-	cd frontend && npm run dev
+build-test:        ## build and run all tests (scripts/build.sh --test)
+	scripts/build.sh --test $(ARGS)
 
-build:             ## release build of backend + frontend (see build.sh --help)
-	./build.sh
+# ---- scripts/run.sh ---------------------------------------------------------
+run:               ## start: DB container + backend + Vite dev server (scripts/run.sh start)
+	scripts/run.sh start $(ARGS)
 
-test: test-backend test-frontend lint-playbooks
+run-release:       ## start: DB container + release backend serving the built UI
+	scripts/run.sh start --release $(ARGS)
 
-test-backend:      ## unit tests, playbook tests (localhost) and API tests (if TEST_DATABASE_URL reachable)
+run-host:          ## start everything on the system, no containers (--mode host)
+	scripts/run.sh start --mode host $(ARGS)
+
+run-containers:    ## start db, backend, frontend as containers (--mode containers)
+	scripts/run.sh start --mode containers $(ARGS)
+
+db:                ## start only the database (scripts/run.sh start --db-only)
+	scripts/run.sh start --db-only $(ARGS)
+
+stop:              ## stop everything started by run.sh (scripts/run.sh stop)
+	scripts/run.sh stop
+
+status:            ## show what is running (scripts/run.sh status)
+	scripts/run.sh status
+
+logs:              ## follow the logs (scripts/run.sh logs)
+	scripts/run.sh logs
+
+# ---- scripts/cleanup.sh -----------------------------------------------------
+clean:             ## remove build artifacts (scripts/cleanup.sh)
+	scripts/cleanup.sh $(ARGS)
+
+distclean:         ## also container images and .venv (scripts/cleanup.sh --all)
+	scripts/cleanup.sh --all $(ARGS)
+
+# ---- tests ------------------------------------------------------------------
+test: test-backend test-frontend lint-playbooks ## run all tests
+
+test-backend:      ## unit, playbook and API tests (API tests need TEST_DATABASE_URL)
+	@if [ -x .venv/bin/ansible-playbook ]; then export PATH="$$PWD/.venv/bin:$$PATH"; fi; \
 	cd backend && TEST_DATABASE_URL=$(TEST_DATABASE_URL) cargo test
 
-test-frontend:
+test-frontend:     ## frontend unit tests (vitest)
 	cd frontend && npm test
 
-lint-playbooks:
-	cd ansible && for p in playbooks/*.yml; do ansible-playbook --syntax-check -i localhost, $$p || exit 1; done
+lint-playbooks:    ## ansible syntax check of all playbooks
+	@if [ -x .venv/bin/ansible-playbook ]; then export PATH="$$PWD/.venv/bin:$$PATH"; fi; \
+	cd ansible && for p in playbooks/*.yml; do ansible-playbook --syntax-check -i localhost, $$p >/dev/null || exit 1; echo "ok  $$p"; done
 
-target:            ## disposable Debian SSH target on 127.0.0.1:2222 (user/pass symo/symo)
+# ---- test target ------------------------------------------------------------
+target:            ## disposable Debian SSH server on 127.0.0.1:2222 (symo/symo)
 	podman build -t localhost/symoai-testtarget testenv
-	podman run -d --name symoai-target -p 127.0.0.1:2222:22 localhost/symoai-testtarget
+	podman run -d --rm --name symoai-target -p 127.0.0.1:2222:22 localhost/symoai-testtarget
+
+target-stop:       ## remove the disposable SSH server
+	podman rm -f symoai-target

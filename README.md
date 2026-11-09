@@ -61,29 +61,38 @@ task per kind is created (all servers, periodic; packages / updates / OS info / 
 Install everything with:
 
 ```bash
-./install-deps.sh             # OS packages (dnf / apt / zypper, via sudo) + ansible-core into ./.venv
-./install-deps.sh --dry-run   # show what would be done;  --yes: no prompts
-./install-deps.sh --no-os     # only the Python part;     --no-python: only OS packages
+make install-deps                                  # = scripts/install-deps.sh
+scripts/install-deps.sh --dry-run                  # show what would be done;  --yes: no prompts
+scripts/install-deps.sh --no-os                    # only the Python part;     --no-python: only OS packages
+scripts/install-deps.sh --with-postgres            # also the PostgreSQL server (for --mode host)
 ```
 
-The script ends with a version check. Debian 12 / Ubuntu 24.04 ship Rust and Node.js
-versions that are too old – install Rust with [rustup](https://rustup.rs) and Node.js ≥ 20
-from NodeSource there. All dependencies with versions are listed in `requirements.txt`;
-`run.sh` and `build.sh` use `./.venv` automatically.
+The script first checks which packages the configured repositories provide and only
+installs those (a single unknown package would make the whole install fail). Fallbacks:
+`python3-venv` → `python3.X-venv` → `python3-virtualenv`; no packaged `podman-compose` →
+installed with pip into `./.venv`; no `podman` → Docker (`docker.io` + compose); no
+`sshpass` → warning, only SSH key authentication works. It ends with a version check.
+Debian 12 / Ubuntu 24.04 ship Rust and Node.js versions that are too old – install Rust
+with [rustup](https://rustup.rs) and Node.js ≥ 20 from NodeSource there. All dependencies
+with versions are listed in `requirements.txt`; the scripts use `./.venv` automatically.
+
+All scripts live in `scripts/` and are wired into the `Makefile` – `make` lists the targets,
+extra options go into `ARGS`, e.g. `make run ARGS="--mode host -d"`.
 
 ## Running
 
 ```bash
-./run.sh                         # = start --mode dev
-./run.sh start --mode dev        # DB container + backend + Vite dev server on the system -> http://127.0.0.1:5173
-./run.sh start --mode host       # everything on the system, no containers               -> http://127.0.0.1:5173
-./run.sh start --mode containers # db, backend, frontend in three containers              -> http://127.0.0.1:8080
-./run.sh stop                    # stop everything (any mode); data is kept
-./run.sh status                  # what is running
-./run.sh logs                    # follow logs (containers / background processes)
+make run / run-host / run-containers / stop / status / logs   # = the commands below
+scripts/run.sh                         # = start --mode dev
+scripts/run.sh start --mode dev        # DB container + backend + Vite dev server on the system -> http://127.0.0.1:5173
+scripts/run.sh start --mode host       # everything on the system, no containers               -> http://127.0.0.1:5173
+scripts/run.sh start --mode containers # db, backend, frontend in three containers              -> http://127.0.0.1:8080
+scripts/run.sh stop                    # stop everything (any mode); data is kept
+scripts/run.sh status                  # what is running
+scripts/run.sh logs                    # follow logs (containers / background processes)
 ```
 
-Options: `-d` / `--detach` runs in the background (stop with `./run.sh stop`),
+Options: `-d` / `--detach` runs in the background (stop with `scripts/run.sh stop`),
 `--release` (dev/host) runs the release backend serving the built UI on :8080 instead of
 the Vite dev server, `--db-only` starts only the database. Without `--detach`, Ctrl-C
 stops backend and frontend; the database keeps running.
@@ -91,7 +100,7 @@ stops backend and frontend; the database keeps running.
 | Mode | Database | Backend / frontend | Needs |
 |---|---|---|---|
 | `dev` (default) | container (`docker-compose.yml`, port 55433) | on the system, Vite hot reload | compose tool, Rust, Node |
-| `host` | private PostgreSQL cluster in `.run/postgres` (port 55433), or an existing server via `DATABASE_URL` | on the system | PostgreSQL server binaries (`./install-deps.sh --with-postgres`), Rust, Node |
+| `host` | private PostgreSQL cluster in `.run/postgres` (port 55433), or an existing server via `DATABASE_URL` | on the system | PostgreSQL server binaries (`scripts/install-deps.sh --with-postgres`), Rust, Node |
 | `containers` | container | `backend/Containerfile` (Rust build + ansible-core), `frontend/Containerfile` (nginx, proxies `/api`) via `docker-compose.app.yml`; images are rebuilt as needed | compose tool only |
 
 In container mode `localhost` inside the backend container is the container itself –
@@ -104,15 +113,19 @@ backend port in container mode), `SYMO_PROJECT` (compose project, `symoai`) and
 `SYMO_RUN_DIR` (`.run`, pid files, logs, host-mode database) – e.g. to run a second,
 independent instance.
 
-Individual steps:
+Building and cleaning up separately:
 
 ```bash
-make db                       # PostgreSQL on 127.0.0.1:55433 (docker-compose.yml)
-./build.sh                    # frontend/dist + backend/target/release/symoai
-                              #   --test: also run all tests, --debug: debug build
-make backend                  # http://localhost:8080  (API + built UI)
-make frontend-dev             # http://localhost:5173 with hot reload
+make build                    # = scripts/build.sh: frontend/dist + backend/target/release/symoai
+make build-test               # build and run all tests;  make build-debug: debug build
+make db                       # only PostgreSQL on 127.0.0.1:55433
+make clean                    # = scripts/cleanup.sh: remove target/, dist/, node_modules/, caches, logs
+make distclean                # also the container images and ./.venv (scripts/cleanup.sh --all)
 ```
+
+`scripts/cleanup.sh --dry-run` shows what would be removed (with sizes); it asks before
+deleting (`--yes` skips that) and refuses while SymoAI is running. Data – the database
+volume and `.run/postgres` – is never removed.
 
 Backend environment variables:
 

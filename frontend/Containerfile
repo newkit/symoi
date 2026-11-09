@@ -2,6 +2,8 @@
 # Build context: repository root
 #   podman build -f frontend/Containerfile -t symoai-frontend .
 FROM docker.io/library/node:22-bookworm-slim AS build
+# lets scripts/cleanup.sh find the intermediate build-stage image
+LABEL org.symoai.build-stage=true
 WORKDIR /src
 COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci --no-audit --no-fund

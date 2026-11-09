@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Start / stop SymoAI.
 #
-# Usage: ./run.sh [start|stop|status|logs] [options]
+# Usage: scripts/run.sh [start|stop|status|logs] [options]
 #
 # Commands:
 #   start               (default) start database, backend and frontend
@@ -15,14 +15,14 @@
 #                       server (hot reload) on the system  -> http://127.0.0.1:5173
 #   --mode host         everything on the system, no containers. Database: a private
 #                       PostgreSQL cluster in .run/postgres (needs initdb/pg_ctl, see
-#                       ./install-deps.sh --with-postgres), or an existing server if
+#                       scripts/install-deps.sh --with-postgres), or an existing server if
 #                       DATABASE_URL is set                -> http://127.0.0.1:5173
 #   --mode containers   db, backend and frontend each in its own container; images
 #                       are (re)built as needed            -> http://127.0.0.1:8080
 #   --release           dev/host: release backend serving the built UI instead of
 #                       the Vite dev server                -> http://127.0.0.1:8080
 #   --db-only           only start the database
-#   -d, --detach        run in the background, stop with ./run.sh stop
+#   -d, --detach        run in the background, stop with scripts/run.sh stop
 #
 # Environment (optional):
 #   DATABASE_URL          default postgres://symo:symo@127.0.0.1:$SYMO_DB_PORT/symoai
@@ -32,7 +32,7 @@
 # Without --detach, Ctrl-C stops backend and frontend; the database keeps running.
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RUN_DIR="${SYMO_RUN_DIR:-$ROOT/.run}"
 PROJECT="${SYMO_PROJECT:-symoai}"
 COMPOSE_DB=(-p "$PROJECT" -f "$ROOT/docker-compose.yml")
@@ -82,7 +82,7 @@ have() { command -v "$1" >/dev/null 2>&1; }
 port_busy() { (exec 3<>"/dev/tcp/${2:-127.0.0.1}/$1") 2>/dev/null; }
 check_ports() {
     for p in "$@"; do
-        port_busy "$p" && die "port $p is already in use (SymoAI already running? see ./run.sh status / ./run.sh stop)"
+        port_busy "$p" && die "port $p is already in use (SymoAI already running? see scripts/run.sh status / scripts/run.sh stop)"
     done
     return 0
 }
@@ -136,7 +136,7 @@ wait_db_container() {
         fi
         printf '.'; sleep 1
     done
-    echo; die "database did not become ready within 60s (see: ./run.sh logs)"
+    echo; die "database did not become ready within 60s (see: scripts/run.sh logs)"
 }
 start_db_container() {
     step "Starting PostgreSQL (container, port $DB_PORT)"
@@ -176,7 +176,7 @@ start_system_db() {
         return
     fi
     find_pg_bin || die "PostgreSQL server binaries (initdb, pg_ctl) not found – install them with
-       ./install-deps.sh --with-postgres, or set DATABASE_URL to an existing server"
+       scripts/install-deps.sh --with-postgres, or set DATABASE_URL to an existing server"
     step "Starting PostgreSQL on the system (private cluster in $PGDATA_SHOW, port $DB_PORT)"
     info "using $PG_BIN"
     if system_db_running; then info "already running"; return; fi
@@ -246,7 +246,7 @@ foreground_cleanup() {
     step "Stopping backend/frontend"
     stop_proc frontend
     stop_proc backend
-    info "database keeps running – ./run.sh stop stops it too"
+    info "database keeps running – scripts/run.sh stop stops it too"
 }
 
 build_app() {
@@ -282,8 +282,8 @@ wait_backend() { # url
 }
 
 start_app_on_system() {
-    have ansible-playbook || echo "warning: ansible-playbook not found – tasks will fail (./install-deps.sh)"
-    proc_alive backend && die "backend is already running (./run.sh stop)"
+    have ansible-playbook || echo "warning: ansible-playbook not found – tasks will fail (scripts/install-deps.sh)"
+    proc_alive backend && die "backend is already running (scripts/run.sh stop)"
     if [[ $RELEASE -eq 1 ]]; then check_ports "$BACKEND_PORT"; else check_ports "$BACKEND_PORT" "$FRONTEND_PORT"; fi
     build_app
 
@@ -303,7 +303,7 @@ start_app_on_system() {
     wait_backend
     if [[ $DETACH -eq 1 ]]; then
         step "SymoAI is running in the background: $url"
-        info "logs: ./run.sh logs   stop: ./run.sh stop"
+        info "logs: scripts/run.sh logs   stop: scripts/run.sh stop"
         return
     fi
     step "SymoAI is running: $url   (Ctrl-C to stop)"
@@ -319,7 +319,7 @@ start_containers() {
     else
         check_ports "$BACKEND_PORT" "$API_PORT"
     fi
-    port_busy "$DB_PORT" && ! containers_running && die "port $DB_PORT is in use (system database from --mode host? ./run.sh stop)"
+    port_busy "$DB_PORT" && ! containers_running && die "port $DB_PORT is in use (system database from --mode host? scripts/run.sh stop)"
     step "Building images and starting containers (db, backend, frontend)"
     info "the first build takes several minutes"
     compose_retry "${COMPOSE_ALL[@]}" up -d --build || die "starting the containers failed"
@@ -329,12 +329,12 @@ start_containers() {
         if curl -fs "http://127.0.0.1:$BACKEND_PORT/api/health" >/dev/null 2>&1; then echo " – ready"; break; fi
         printf '.'; sleep 1
     done
-    curl -fs "http://127.0.0.1:$BACKEND_PORT/api/health" >/dev/null 2>&1 || die "UI/backend not reachable on port $BACKEND_PORT (see ./run.sh logs)"
+    curl -fs "http://127.0.0.1:$BACKEND_PORT/api/health" >/dev/null 2>&1 || die "UI/backend not reachable on port $BACKEND_PORT (see scripts/run.sh logs)"
     step "SymoAI is running in containers: http://127.0.0.1:$BACKEND_PORT   (API: http://127.0.0.1:$API_PORT/api)"
     info "note: inside the backend container 'localhost' is the container itself – monitor"
     info "      the container host via its IP or host.containers.internal"
     if [[ $DETACH -eq 1 ]]; then
-        info "logs: ./run.sh logs   stop: ./run.sh stop"
+        info "logs: scripts/run.sh logs   stop: scripts/run.sh stop"
         return
     fi
     info "following logs – Ctrl-C stops the containers"

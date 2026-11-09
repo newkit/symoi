@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { NetLine } from "../api/types";
-import { appendLines, classify, MAX_LINES, shortName, stripTimestamp, timeOf, toDisplayLine } from "./netstream";
+import { appendLines, classify, formatTime, MAX_LINES, nameWidth, padName, shortName, stripTimestamp, toDisplayLine } from "./netstream";
 
 function line(over: Partial<NetLine> = {}): NetLine {
   return { server_id: 1, server_name: "web01", tool: "tcpdump", err: false, text: "", ts: "2026-11-09T16:00:00.000Z", seq: 1, ...over };
@@ -29,19 +29,46 @@ describe("classify", () => {
   });
 });
 
-describe("stripTimestamp / timeOf", () => {
-  it("removes the leading remote timestamp", () => {
+describe("stripTimestamp", () => {
+  it("removes a leading remote timestamp (defensive – the backend already strips)", () => {
     expect(stripTimestamp("2026-11-09 16:37:01.123456 IP 10.0.0.1 > 10.0.0.2: ICMP")).toBe("IP 10.0.0.1 > 10.0.0.2: ICMP");
-    expect(stripTimestamp("2026-11-09T16:37:01.123456 10.0.0.1 → 10.0.0.2 TCP 60")).toBe("10.0.0.1 → 10.0.0.2 TCP 60");
-    expect(stripTimestamp("2026-11-09 16:37:01 IP 10.0.0.1")).toBe("IP 10.0.0.1");
-    expect(stripTimestamp("no timestamp here")).toBe("no timestamp here");
-    // a date-like string that is not a leading timestamp stays
+    expect(stripTimestamp("2026-11-09T16:37:01.123456 10.0.0.1 → TCP 60")).toBe("10.0.0.1 → TCP 60");
+    expect(stripTimestamp("already stripped")).toBe("already stripped");
     expect(stripTimestamp("GET /2026-11-09 16:37:01")).toBe("GET /2026-11-09 16:37:01");
   });
+});
 
-  it("formats the receive time", () => {
-    expect(timeOf("2026-11-09T16:37:01.123Z")).toBe("16:37:01.123");
-    expect(timeOf("2026-11-09T16:37:01Z")).toBe("16:37:01");
+describe("formatTime", () => {
+  it("formats one absolute timestamp with milliseconds", () => {
+    expect(formatTime("2026-11-09T16:37:01.123Z", "UTC")).toBe("16:37:01.123");
+    expect(formatTime("2026-11-09T16:37:01.100Z", "UTC")).toBe("16:37:01.100");
+    expect(formatTime("2026-11-09T23:59:59.999Z", "UTC")).toBe("23:59:59.999");
+    expect(formatTime("2026-11-09T16:37:01Z", "UTC")).toBe("16:37:01.000");
+  });
+
+  it("honors the configured time zone", () => {
+    // January: Europe/Berlin is UTC+1, Asia/Kathmandu UTC+5:45
+    expect(formatTime("2026-01-09T16:37:01.123Z", "Europe/Berlin")).toBe("17:37:01.123");
+    expect(formatTime("2026-01-09T16:37:01.123Z", "Asia/Kathmandu")).toBe("22:22:01.123");
+  });
+
+  it("falls back on unknown time zones", () => {
+    expect(formatTime("2026-11-09T16:37:01.123Z", "Mars/Olympus")).toBe("16:37:01.123");
+    // no time zone: the local zone of the environment
+    const d = new Date("2026-11-09T16:37:01.123Z");
+    const pad2 = (n: number) => String(n).padStart(2, "0");
+    expect(formatTime("2026-11-09T16:37:01.123Z")).toBe(
+      `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}.${String(d.getMilliseconds()).padStart(3, "0")}`,
+    );
+  });
+});
+
+describe("name alignment", () => {
+  it("pads server names to a common width", () => {
+    expect(nameWidth(["web01", "db1.example.com", "lb"])).toBe(5);
+    expect(padName("web01", 6)).toBe("web01 ");
+    expect(padName("db1.example.com", 6)).toBe("db1   ");
+    expect(nameWidth([])).toBe(0);
   });
 });
 

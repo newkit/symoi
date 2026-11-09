@@ -39,7 +39,30 @@ servers. `group_vars/all.yml` holds what all of them share (search path for comm
 **Network Analysis** (sidebar → Network) is not a periodic task: it runs tshark (Wireshark)
 or tcpdump on one or more of the defined servers on demand and streams the output live into
 the browser – per server or merged and sorted by time, with per-server capture filters,
-selectable interfaces (shown with their configured subnets) and colored output.
+selectable interfaces (shown with their configured subnets) and colored output. Interfaces
+are detected with `ip -o addr show` (Linux) or `ifconfig -a` (BSD: pfSense, OPNsense, …).
+Changing the filter, interface or tool of a running capture restarts it automatically.
+
+### Network Analysis – time synchronization
+
+Every output line carries exactly **one absolute timestamp**: the packet's capture time on
+the Symoi controller's clock, displayed as `HH:MM:SS.mmm`. The timestamps printed by
+tcpdump/tshark on the servers are never shown, because server clocks can run fast or slow
+and live in different time zones. Instead the backend *anchors* each capture:
+
+1. tcpdump/tshark print their own wall-clock timestamp on every packet line
+   (`tcpdump -tt`, `tshark -t ad`). The backend parses and strips it.
+2. The **first timestamped packet line** of a capture establishes a constant offset
+   between the server's printed timestamps and the controller clock:
+   `offset = receive_time(first line) − remote_timestamp(first line)`. Clock skew and
+   time zone difference are absorbed by this one number.
+3. Every following timestamp is mapped as `remote_timestamp + offset`, which keeps the
+   capture tool's sub-second precision and removes per-line network transit jitter.
+   The residual error is the change of the SSH transit time since the anchor line –
+   milliseconds on a stable connection.
+
+Timestamps are rendered in the time zone of the viewing browser by default; the general
+settings offer a fixed time zone (UTC or any IANA zone) instead.
 
 ## Architecture
 

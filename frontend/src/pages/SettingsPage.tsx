@@ -289,8 +289,14 @@ function SshKeysSection() {
 
 // ---------------- General settings ----------------
 
-type NumericKey = Exclude<keyof Settings, "mute_durations_seconds">;
+type NumericKey = Exclude<keyof Settings, "mute_durations_seconds" | "timezone">;
 type SettingsForm = Record<NumericKey, string>;
+
+/** IANA time zones offered for the timestamp display. */
+const TZ_OPTIONS: string[] =
+  typeof Intl !== "undefined" && "supportedValuesOf" in Intl
+    ? (Intl as unknown as { supportedValuesOf: (k: string) => string[] }).supportedValuesOf("timeZone")
+    : ["UTC", "Europe/Berlin", "Europe/London", "Europe/Moscow", "America/New_York", "America/Los_Angeles", "Asia/Tokyo", "Asia/Shanghai", "Australia/Sydney"];
 
 const SCHEDULE_FIELDS: { key: NumericKey; label: string; unit: string; help: string; integer: true; min: number; duration?: boolean }[] = [
   { key: "default_interval_seconds", label: "Default job run rate", unit: "s", help: "Used by periodic tasks without their own interval.", integer: true, min: 30, duration: true },
@@ -310,7 +316,7 @@ const THRESHOLD_ROWS: { label: string; warn: NumericKey; crit: NumericKey; unit:
 function toForm(s: Settings): SettingsForm {
   return Object.fromEntries(
     Object.entries(s)
-      .filter(([k]) => k !== "mute_durations_seconds")
+      .filter(([k]) => k !== "mute_durations_seconds" && k !== "timezone")
       .map(([k, v]) => [k, String(v)]),
   ) as SettingsForm;
 }
@@ -419,6 +425,7 @@ function GeneralSettingsSection() {
   const res = useAsync(() => api.getSettings(), []);
   const toast = useToast();
   const [form, setForm] = useState<SettingsForm | null>(null);
+  const [tz, setTz] = useState("");
   const [muteRows, setMuteRows] = useState<DurationRow[]>([]);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -426,6 +433,7 @@ function GeneralSettingsSection() {
   useEffect(() => {
     if (res.data) {
       setForm(toForm(res.data));
+      setTz(res.data.timezone);
       setMuteRows(toRows(res.data.mute_durations_seconds));
     }
   }, [res.data]);
@@ -437,7 +445,7 @@ function GeneralSettingsSection() {
     if (!form || !res.data) return;
     const durations = rowsToSeconds(muteRows);
     if (typeof durations === "string") return setError(durations);
-    const out = { mute_durations_seconds: durations } as Settings;
+    const out = { mute_durations_seconds: durations, timezone: tz } as Settings;
     for (const k of Object.keys(form) as NumericKey[]) {
       const n = Number(form[k]);
       if (form[k].trim() === "" || !Number.isFinite(n) || n < 0) return setError(`Invalid value for ${k}`);
@@ -467,6 +475,7 @@ function GeneralSettingsSection() {
     !!form &&
     !!res.data &&
     (JSON.stringify(form) !== JSON.stringify(toForm(res.data)) ||
+      tz !== res.data.timezone ||
       JSON.stringify(currentDurations) !== JSON.stringify(res.data.mute_durations_seconds));
 
   return (
@@ -495,6 +504,20 @@ function GeneralSettingsSection() {
                 </div>
               );
             })}
+            <div>
+              <label className="label" htmlFor="set-timezone">
+                Timestamp time zone
+              </label>
+              <select id="set-timezone" className="input" value={tz} onChange={(e) => setTz(e.target.value)}>
+                <option value="">Browser default (local)</option>
+                {TZ_OPTIONS.map((z) => (
+                  <option key={z} value={z}>
+                    {z}
+                  </option>
+                ))}
+              </select>
+              <p className="help">Time zone of the live capture timestamps (Network Analysis). Browser default follows the viewing browser.</p>
+            </div>
           </div>
           <div>
             <h3 className="mb-2 text-sm font-semibold">Status thresholds</h3>

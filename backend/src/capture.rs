@@ -10,7 +10,7 @@
 //! connection, which makes sshd send SIGHUP to the remote capture process.
 
 use crate::ansible::Target;
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, SecondsFormat, TimeZone, Utc};
 use serde::Serialize;
 use std::{
     collections::HashMap,
@@ -54,7 +54,9 @@ pub enum CaptureEvent {
         /// true for stderr (banners, errors)
         err: bool,
         text: String,
-        /// receive time on the controller, RFC3339 with milliseconds
+        /// capture time of the packet on the controller clock, RFC3339 with
+        /// milliseconds – the only timestamp shown; remote timestamps are
+        /// anchored onto it (see `sync_packet_line`)
         ts: String,
         /// global sequence number (used to replay/deduplicate history)
         seq: u64,
@@ -325,11 +327,24 @@ impl CaptureManager {
         let seq = self.inner.seq.clone();
         let (sid, sname, tool) = (handle.info.server_id, handle.info.server_name.clone(), handle.info.tool.clone());
         let last_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        // clock offset of this capture, anchored on the first timestamped
+        // packet line (see `sync_packet_line`)
+        let sync: Arc<Mutex<Option<i64>>> = Arc::new(Mutex::new(None));
 
         let both = async {
             tokio::join!(
-                pump(stdout, false, &tx, sid, &sname, &tool, &hist, &seq, None),
-                pump(stderr, true, &tx, sid, &sname, &tool, &hist, &seq, Some(&last_err)),
+                pump(
+                    stdout,
+                    false,
+                    PumpCtx { tx: &tx, server_id: sid, server_name: &sname, tool: &tool, hist: &hist, seq: &seq, sync: Some(&sync) },
+                    None,
+                ),
+                pump(
+                    stderr,
+                    true,
+                    PumpCtx { tx: &tx, server_id: sid, server_name: &sname, tool: &tool, hist: &hist, seq: &seq, sync: None },
+                    Some(&last_err),
+                ),
             )
         };
         tokio::pin!(both);
@@ -375,18 +390,26 @@ impl CaptureManager {
     }
 }
 
+/// Everything one output stream pump needs to emit line events.
+struct PumpCtx<'a> {
+    tx: &'a broadcast::Sender<CaptureEvent>,
+    server_id: i64,
+    server_name: &'a str,
+    tool: &'a str,
+    hist: &'a Mutex<Vec<CaptureEvent>>,
+    seq: &'a AtomicU64,
+    /// per-capture clock offset for time synchronization (stdout only)
+    sync: Option<&'a Mutex<Option<i64>>>,
+}
+
 /// Read lines from one capture stream, tagging each with a sequence number
 /// and buffering it in the capture history for reconnecting browsers.
-#[allow(clippy::too_many_arguments)]
+/// Packet lines (stdout) get their timestamp synchronized – see
+/// [`sync_packet_line`].
 async fn pump<R: tokio::io::AsyncRead + Unpin>(
     reader: R,
     err: bool,
-    tx: &broadcast::Sender<CaptureEvent>,
-    server_id: i64,
-    server_name: &str,
-    tool: &str,
-    hist: &Mutex<Vec<CaptureEvent>>,
-    seq: &AtomicU64,
+    ctx: PumpCtx<'_>,
     last_err: Option<&Mutex<Option<String>>>,
 ) {
     let mut lines = BufReader::new(reader).lines();
@@ -397,23 +420,90 @@ async fn pump<R: tokio::io::AsyncRead + Unpin>(
         if let Some(le) = last_err {
             *le.lock().unwrap() = Some(line.clone());
         }
-        let ev = CaptureEvent::Line {
-            server_id,
-            server_name: server_name.to_string(),
-            tool: tool.to_string(),
-            err,
-            text: line,
-            ts: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
-            seq: seq.fetch_add(1, Ordering::SeqCst) + 1,
+        let now = Utc::now();
+        let (text, ts) = match ctx.sync.and_then(|sync| sync_packet_line(now.timestamp_millis(), &line, sync)) {
+            Some((text, ms)) => (
+                text,
+                Utc.timestamp_millis_opt(ms)
+                    .single()
+                    .unwrap_or(now)
+                    .to_rfc3339_opts(SecondsFormat::Millis, true),
+            ),
+            // no packet timestamp (banners, errors, stderr): receive time
+            None => (line.clone(), now.to_rfc3339_opts(SecondsFormat::Millis, true)),
         };
-        let _ = tx.send(ev.clone());
-        let mut h = hist.lock().unwrap();
+        let ev = CaptureEvent::Line {
+            server_id: ctx.server_id,
+            server_name: ctx.server_name.to_string(),
+            tool: ctx.tool.to_string(),
+            err,
+            text,
+            ts,
+            seq: ctx.seq.fetch_add(1, Ordering::SeqCst) + 1,
+        };
+        let _ = ctx.tx.send(ev.clone());
+        let mut h = ctx.hist.lock().unwrap();
         h.push(ev);
         if h.len() > MAX_HISTORY {
             let drop = h.len() - MAX_HISTORY;
             h.drain(0..drop);
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Time synchronization
+// ---------------------------------------------------------------------------
+
+/// Split a leading packet timestamp "YYYY-MM-DD[ T]HH:MM:SS[.ffffff]" (as
+/// printed by `tcpdump -tt` / `tshark -t ad`) into the rest of the line and
+/// milliseconds since the epoch. The timestamp is interpreted *as if it were
+/// UTC* – its actual time zone does not matter, because only the constant
+/// offset to the controller clock is ever used (anchored per capture).
+fn split_packet_ts(text: &str) -> Option<(&str, i64)> {
+    let b = text.as_bytes();
+    if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || (b[10] != b' ' && b[10] != b'T') || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let head = format!("{} {}", &text[..10], &text[11..19]);
+    let naive = chrono::NaiveDateTime::parse_from_str(&head, "%Y-%m-%d %H:%M:%S").ok()?;
+    let mut ms = naive.and_utc().timestamp_millis();
+    let mut rest = &text[19..];
+    if let Some(frac) = rest.strip_prefix('.') {
+        let digits = frac.bytes().take_while(|c| c.is_ascii_digit()).count();
+        if digits == 0 {
+            return None; // a lone dot is not a timestamp
+        }
+        // first three digits → milliseconds ("655123" → 655, "65" → 650)
+        let d = &frac[..digits.min(3)];
+        ms += d.parse::<i64>().ok()? * 10i64.pow(3 - d.len() as u32);
+        rest = &rest[1 + digits..];
+    }
+    Some((rest.trim_start(), ms))
+}
+
+/// Map a packet line onto the controller clock and strip its remote
+/// timestamp. Returns `None` for lines without a parseable timestamp.
+///
+/// Sync mechanism (see README "Network Analysis – time synchronization"):
+/// every line carries exactly one absolute timestamp, taken on the Symoi
+/// controller's clock – server clocks are never trusted, because they can
+/// run fast/slow or live in another time zone. Instead, the *first*
+/// timestamped packet line of a capture anchors a constant offset between
+/// the server's printed timestamps and the controller clock:
+///
+///   offset = receive_time(first line) − remote_timestamp(first line)
+///
+/// which absorbs clock skew *and* time zone difference in one number. All
+/// following timestamps are mapped as `remote + offset`. This keeps the
+/// capture tool's sub-second precision and removes per-line transit jitter;
+/// the residual error is the change of the SSH transit time since the
+/// anchor line (milliseconds on a stable connection).
+fn sync_packet_line(recv_ms: i64, line: &str, sync: &Mutex<Option<i64>>) -> Option<(String, i64)> {
+    let (rest, remote_ms) = split_packet_ts(line)?;
+    let mut s = sync.lock().unwrap();
+    let offset = *s.get_or_insert(recv_ms - remote_ms);
+    Some((rest.to_string(), remote_ms + offset))
 }
 
 // ---------------------------------------------------------------------------
@@ -549,15 +639,29 @@ pub fn capture_command(tool: &str, interface: &str, filter: &str, use_become: bo
 }
 
 /// One-shot remote command listing capture tools and interfaces.
+/// `ip -o addr show` (Linux/iproute2) is preferred; systems without `ip`
+/// (BSD: pfSense, OPNsense, …) fall back to `ifconfig -a`, announced with
+/// a `+IFCONFIG` marker so the output can be parsed accordingly.
 pub fn probe_command() -> &'static str {
     "command -v tshark >/dev/null 2>&1 && echo +TOOL tshark; \
      command -v tcpdump >/dev/null 2>&1 && echo +TOOL tcpdump; \
-     ip -o addr show"
+     if command -v ip >/dev/null 2>&1 && ip -o addr show 2>/dev/null; then :; \
+     else echo +IFCONFIG; ifconfig -a; fi"
+}
+
+/// Parse interface listing output: `ip -o addr show` (no marker) or
+/// `ifconfig -a` (after a `+IFCONFIG` marker).
+pub fn parse_interfaces(out: &str) -> Vec<NetInterface> {
+    if out.lines().any(|l| l.trim() == "+IFCONFIG") {
+        parse_ifconfig(out)
+    } else {
+        parse_ip_o_addr(out)
+    }
 }
 
 /// Parse `ip -o addr show` output into interfaces with their subnets.
 /// Lines look like `2: ens3    inet 192.168.122.81/24 brd … scope global ens3`.
-pub fn parse_interfaces(out: &str) -> Vec<NetInterface> {
+fn parse_ip_o_addr(out: &str) -> Vec<NetInterface> {
     let mut map: HashMap<String, Vec<String>> = HashMap::new();
     for line in out.lines() {
         let mut f = line.split_whitespace();
@@ -574,6 +678,94 @@ pub fn parse_interfaces(out: &str) -> Vec<NetInterface> {
             list.push(addr.to_string());
         }
     }
+    sorted_interfaces(map)
+}
+
+/// Parse `ifconfig -a` output (Linux net-tools and the BSDs): interface
+/// headers start at column 0 ("em0: flags=…"), addresses are on the
+/// indented continuation lines:
+///   `inet 10.0.0.1 netmask 0xffffff00 broadcast …`   (BSD hex netmask)
+///   `inet 192.168.1.5 netmask 255.255.255.0 …`       (Linux dotted netmask)
+///   `inet6 fe80::1%em0 prefixlen 64 scopeid 0x1`
+fn parse_ifconfig(out: &str) -> Vec<NetInterface> {
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    let mut current: Option<String> = None;
+    for line in out.lines() {
+        if line.trim() == "+IFCONFIG" {
+            continue;
+        }
+        let indented = line.starts_with(' ') || line.starts_with('\t');
+        if !indented {
+            // header line "name: flags=…"
+            if let Some(name) = line.split(':').next().map(str::trim).filter(|n| is_ifname(n)) {
+                map.entry(name.to_string()).or_default();
+                current = Some(name.to_string());
+                continue;
+            }
+        }
+        let Some(name) = current.as_deref() else { continue };
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() < 2 {
+            continue;
+        }
+        let cidr = match f[0] {
+            "inet" => match kw_arg(&f, "netmask").as_deref().and_then(mask_to_prefix) {
+                Some(plen) => format!("{}/{plen}", f[1]),
+                None => f[1].to_string(),
+            },
+            "inet6" => {
+                // strip the zone index of link-local addresses ("%em0")
+                let addr = f[1].split('%').next().unwrap_or(f[1]);
+                match kw_arg(&f, "prefixlen").and_then(|p| p.parse::<u8>().ok()) {
+                    Some(plen) => format!("{addr}/{plen}"),
+                    None => addr.to_string(),
+                }
+            }
+            _ => continue,
+        };
+        let list = map.entry(name.to_string()).or_default();
+        if !list.contains(&cidr) {
+            list.push(cidr);
+        }
+    }
+    sorted_interfaces(map)
+}
+
+/// Value following a keyword in a whitespace-split `ifconfig` line.
+fn kw_arg(f: &[&str], kw: &str) -> Option<String> {
+    f.iter().position(|&x| x == kw).and_then(|i| f.get(i + 1)).map(|s| s.to_string())
+}
+
+fn is_ifname(n: &str) -> bool {
+    !n.is_empty() && n.len() <= 64 && n.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@'))
+}
+
+/// Netmask → prefix length: dotted decimal ("255.255.255.0", Linux) or
+/// hexadecimal ("0xffffff00", BSD).
+fn mask_to_prefix(mask: &str) -> Option<u8> {
+    let bits = if let Some(hex) = mask.strip_prefix("0x").or_else(|| mask.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).ok()?
+    } else if mask.contains('.') {
+        let parts: Vec<&str> = mask.split('.').collect();
+        if parts.len() != 4 {
+            return None;
+        }
+        let mut v: u32 = 0;
+        for p in parts {
+            let o = p.parse::<u32>().ok()?;
+            if o > 255 {
+                return None;
+            }
+            v = (v << 8) | o;
+        }
+        v
+    } else {
+        return None;
+    };
+    Some(bits.count_ones() as u8)
+}
+
+fn sorted_interfaces(map: HashMap<String, Vec<String>>) -> Vec<NetInterface> {
     let mut list: Vec<NetInterface> = map.into_iter().map(|(name, addresses)| NetInterface { name, addresses }).collect();
     list.sort_by(|a, b| a.name.cmp(&b.name));
     list
@@ -703,6 +895,114 @@ mod tests {
         assert_eq!(ifaces[2].addresses.len(), 2);
         assert!(parse_interfaces("").is_empty());
         assert!(parse_interfaces("garbage\nalso garbage").is_empty());
+    }
+
+    #[test]
+    fn parses_bsd_ifconfig() {
+        // FreeBSD style (pfSense / OPNsense): hex netmasks, %zone on inet6
+        let out = "\
+em0: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> metric 0 mtu 1500
+        options=81249b<RXCSUM,TXCSUM,VLAN_MTU>
+        ether 08:00:27:00:00:01
+        inet 192.168.1.10 netmask 0xffffff00 broadcast 192.168.1.255
+        inet 192.168.1.11 netmask 0xffffff00 broadcast 192.168.1.255
+        inet6 fe80::a00:27ff:fe00:1%em0 prefixlen 64 scopeid 0x1
+        media: Ethernet autoselect (1000baseT <full-duplex>)
+        status: active
+lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> metric 0 mtu 16384
+        inet 127.0.0.1 netmask 0xff000000
+        inet6 ::1 prefixlen 128
+vtnet0: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> metric 0 mtu 1500
+        inet 10.2.0.1 netmask 0xfffffff0 broadcast 10.2.0.15";
+        let ifaces = parse_ifconfig(out);
+        assert_eq!(ifaces.len(), 3, "{ifaces:?}");
+        assert_eq!(ifaces[0].name, "em0");
+        assert_eq!(
+            ifaces[0].addresses,
+            vec!["192.168.1.10/24".to_string(), "192.168.1.11/24".to_string(), "fe80::a00:27ff:fe00:1/64".to_string()],
+            "hex netmask → prefix, %zone stripped"
+        );
+        assert_eq!(ifaces[1].name, "lo0");
+        assert_eq!(ifaces[1].addresses, vec!["127.0.0.1/8".to_string(), "::1/128".to_string()]);
+        assert_eq!(ifaces[2].name, "vtnet0");
+        assert_eq!(ifaces[2].addresses, vec!["10.2.0.1/28".to_string()]);
+        // marker line is skipped, dispatch picks ifconfig when present
+        let ifaces = parse_interfaces(&format!("+IFCONFIG\n{out}"));
+        assert_eq!(ifaces.len(), 3, "dispatch through the +IFCONFIG marker");
+    }
+
+    #[test]
+    fn parses_linux_ifconfig() {
+        // Linux net-tools style: dotted netmasks
+        let out = "\
+eth0: flags=4163<UP,BROADCAST,RUNNING,MULTICAST>  mtu 1500
+        inet 192.168.122.81  netmask 255.255.255.0  broadcast 192.168.122.255
+        inet6 fe80::5054:ff:fe9c:6a8b  prefixlen 64  scopeid 0x2<link>
+        ether 52:54:00:9c:6a:8b  txqueuelen 1000  (Ethernet)
+lo: flags=73<UP,LOOPBACK,RUNNING>  mtu 65536
+        inet 127.0.0.1  netmask 255.0.0.0";
+        let ifaces = parse_ifconfig(out);
+        assert_eq!(ifaces.len(), 2, "{ifaces:?}");
+        assert_eq!(ifaces[0].name, "eth0");
+        assert_eq!(ifaces[0].addresses, vec!["192.168.122.81/24".to_string(), "fe80::5054:ff:fe9c:6a8b/64".to_string()]);
+        assert_eq!(ifaces[1].addresses, vec!["127.0.0.1/8".to_string()]);
+    }
+
+    #[test]
+    fn mask_to_prefix_lengths() {
+        assert_eq!(mask_to_prefix("255.255.255.0"), Some(24));
+        assert_eq!(mask_to_prefix("255.0.0.0"), Some(8));
+        assert_eq!(mask_to_prefix("255.255.255.255"), Some(32));
+        assert_eq!(mask_to_prefix("0xffffff00"), Some(24));
+        assert_eq!(mask_to_prefix("0xfffffff0"), Some(28));
+        assert_eq!(mask_to_prefix("0xff000000"), Some(8));
+        assert_eq!(mask_to_prefix("bogus"), None);
+        assert_eq!(mask_to_prefix("255.255.255"), None);
+    }
+
+    #[test]
+    fn splits_packet_timestamps() {
+        let ms = |s: &str| {
+            chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S")
+                .unwrap()
+                .and_utc()
+                .timestamp_millis()
+        };
+        let base = ms("2026-11-09 21:26:39");
+        // tcpdump -tt and tshark -t ad, with/without fractional seconds
+        assert_eq!(split_packet_ts("2026-11-09 21:26:39.655123 IP 10.0.0.1 > 10.0.0.2"), Some(("IP 10.0.0.1 > 10.0.0.2", base + 655)));
+        assert_eq!(split_packet_ts("2026-11-09T21:26:39.655 x"), Some(("x", base + 655)));
+        assert_eq!(split_packet_ts("2026-11-09 21:26:39.65 x"), Some(("x", base + 650)));
+        assert_eq!(split_packet_ts("2026-11-09 21:26:39 x"), Some(("x", base)));
+        assert_eq!(split_packet_ts("2026-11-09 21:26:39"), Some(("", base)));
+        // not timestamps
+        assert_eq!(split_packet_ts("no timestamp here"), None);
+        assert_eq!(split_packet_ts("GET /2026-11-09 21:26:39"), None);
+        assert_eq!(split_packet_ts("2026-13-99 21:26:39 x"), None, "invalid date rejected by the parser");
+        assert_eq!(split_packet_ts("2026-11-09 21:26:39. x"), None, "lone dot");
+    }
+
+    #[test]
+    fn sync_anchors_the_offset_per_capture() {
+        let sync = Mutex::new(None);
+        // The server clock runs 1 hour ahead and prints a different time
+        // zone – both are absorbed by the anchored offset.
+        let first = "2026-11-09 22:26:39.500 IP a > b";
+        let (text, ms) = sync_packet_line(1_000_000, first, &sync).unwrap();
+        assert_eq!(text, "IP a > b", "timestamp is stripped from the text");
+        assert_eq!(ms, 1_000_000, "the anchor line maps to its own receive time");
+        // one second of remote time maps to one second of controller time,
+        // regardless of when the line arrives (transit jitter is removed)
+        let (_, ms2) = sync_packet_line(1_000_900, "2026-11-09 22:26:40.500 IP a > b", &sync).unwrap();
+        assert_eq!(ms2, 1_001_000);
+        let (_, ms3) = sync_packet_line(1_000_950, "2026-11-09 22:26:41.250 IP a > b", &sync).unwrap();
+        assert_eq!(ms3, 1_001_750);
+        // lines without a timestamp are not synchronized (receive time)
+        assert!(sync_packet_line(1_000_000, "tcpdump: listening on eth0", &sync).is_none());
+        // a second capture gets its own anchor
+        let sync2 = Mutex::new(None);
+        let (_, ms4) = sync_packet_line(5_000_000, "2026-11-09 10:00:00.000 IP a > b", &sync2).unwrap();
+        assert_eq!(ms4, 5_000_000);
     }
 
     #[test]

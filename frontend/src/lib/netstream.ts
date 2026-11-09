@@ -47,9 +47,10 @@ export function classify(text: string, err: boolean): LineClass {
 
 /**
  * tshark (-t ad) and tcpdump (-tt) prefix every line with the packet
- * timestamp "YYYY-MM-DD HH:MM:SS.ffffff" of the *remote* server. It is
- * stripped for display – lines are sorted by the controller receive time
- * (single clock) instead, which is what the time column shows.
+ * timestamp of the *remote* server. The backend already strips and
+ * synchronizes it (see README "Network Analysis – time synchronization");
+ * this is only a defensive fallback in case a tool prints a timestamp the
+ * backend did not recognize.
  */
 const TS_PREFIX = /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?\s+/;
 
@@ -57,10 +58,26 @@ export function stripTimestamp(text: string): string {
   return text.replace(TS_PREFIX, "");
 }
 
-/** "16:37:01.123" from an RFC3339 timestamp. */
-export function timeOf(iso: string): string {
-  const m = /T(\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?)/.exec(iso);
-  return m ? m[1] : iso;
+/**
+ * One absolute timestamp per line, "21:26:39.655" – the capture time on the
+ * Symoi controller clock, formatted in the browser's time zone (default) or
+ * the IANA time zone configured in Settings.
+ */
+export function formatTime(iso: string, timeZone?: string): string {
+  try {
+    return new Intl.DateTimeFormat("en-GB", {
+      hourCycle: "h23",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      fractionalSecondDigits: 3,
+      ...(timeZone ? { timeZone } : {}),
+    }).format(new Date(iso));
+  } catch {
+    // unknown time zone or unsupported options: fall back to the ISO string
+    const m = /T(\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?)/.exec(iso);
+    return m ? m[1] : iso;
+  }
 }
 
 /** A line prepared for display: stripped text, time column and class. */
@@ -70,7 +87,6 @@ export interface DisplayLine {
   serverName: string;
   err: boolean;
   text: string;
-  time: string;
   ts: string;
   cls: LineClass;
 }
@@ -82,7 +98,6 @@ export function toDisplayLine(l: NetLine): DisplayLine {
     serverName: l.server_name,
     err: l.err,
     text: stripTimestamp(l.text),
-    time: timeOf(l.ts),
     ts: l.ts,
     cls: classify(l.text, l.err),
   };
@@ -101,4 +116,16 @@ export function appendLines(buffer: DisplayLine[], incoming: NetLine[]): Display
 /** Short label for a server name chip (first label of the host name). */
 export function shortName(name: string): string {
   return name.split(".")[0] ?? name;
+}
+
+/** Width every server name is padded to, so the output columns align. */
+export function nameWidth(names: Iterable<string>): number {
+  let w = 0;
+  for (const n of names) w = Math.max(w, shortName(n).length);
+  return w;
+}
+
+/** Pad a server name for the aligned name column (monospace output pane). */
+export function padName(name: string, width: number): string {
+  return shortName(name).padEnd(width);
 }

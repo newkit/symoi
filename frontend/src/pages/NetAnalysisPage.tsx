@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Info, Play, RefreshCw, Square, Trash2 } from "lucide-react";
+import { Info, Play, Square, Trash2 } from "lucide-react";
 import { api, errorMessage } from "../api/client";
 import type { NetCaptureState, NetEvent, NetLine, NetProbe, NetTool, Server } from "../api/types";
 import { ErrorBox, PageHeader, Section, Spinner, Tabs } from "../components/ui";
 import { useToast } from "../components/Toast";
 import { useAsync } from "../lib/useAsync";
-import { appendLines, lineClass, shortName, type DisplayLine } from "../lib/netstream";
+import { useThresholds } from "../lib/settings";
+import { appendLines, formatTime, lineClass, nameWidth, padName, type DisplayLine } from "../lib/netstream";
 import { seriesColor } from "../lib/status";
 
 /** Per-server editable capture settings (seeded from the stored prefs). */
@@ -21,6 +22,8 @@ export function NetAnalysisPage() {
   const toast = useToast();
   const serversRes = useAsync(() => api.listServers(), []);
   const servers: Server[] = serversRes.data ?? [];
+  const settings = useThresholds();
+  const tz = settings.timezone || undefined;
 
   const [edits, setEdits] = useState<Record<number, RowEdit>>({});
   const [probes, setProbes] = useState<Record<number, { loading: boolean; data?: NetProbe; error?: string }>>({});
@@ -29,6 +32,7 @@ export function NetAnalysisPage() {
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [lines, setLines] = useState<DisplayLine[]>([]);
   const [mode, setMode] = useState<"all" | "per">("all");
+  const [autoScroll, setAutoScroll] = useState(true);
   const [connected, setConnected] = useState(false);
   const [busy, setBusy] = useState(false);
 
@@ -108,7 +112,7 @@ export function NetAnalysisPage() {
       setEdits((prev) => {
         const e = prev[id] ?? DEFAULT_EDIT;
         if (e.interface) return prev;
-        const first = data.interfaces.find((i) => i.name !== "lo") ?? data.interfaces[0];
+        const first = data.interfaces.find((i) => i.name !== "lo" && i.name !== "lo0") ?? data.interfaces[0];
         return first ? { ...prev, [id]: { ...e, interface: first.name } } : prev;
       });
     } catch (err) {
@@ -116,17 +120,44 @@ export function NetAnalysisPage() {
     }
   };
 
-  const setEdit = (id: number, patch: Partial<RowEdit>) =>
-    setEdits((prev) => ({ ...prev, [id]: { ...(prev[id] ?? DEFAULT_EDIT), ...patch } }));
+  // ---- setting changes: persist them and refresh a running capture ----
 
-  const saveEdit = async (id: number) => {
-    const e = edits[id];
-    if (!e) return;
-    try {
-      await api.putNetPrefs(id, e);
-    } catch (err) {
-      toast.error(errorMessage(err));
-    }
+  const runningRef = useRef(running);
+  runningRef.current = running;
+  const commitTimers = useRef(new Map<number, ReturnType<typeof setTimeout>>());
+
+  /**
+   * Persist the settings of a server and – while a capture is running –
+   * restart it with the new settings (the backend replaces a running
+   * capture). Debounced per server, so typing a filter does not restart
+   * the capture for every keystroke.
+   */
+  const commitEdit = (id: number, edit: RowEdit, delayMs: number) => {
+    const timers = commitTimers.current;
+    const prev = timers.get(id);
+    if (prev) clearTimeout(prev);
+    timers.set(
+      id,
+      setTimeout(async () => {
+        timers.delete(id);
+        try {
+          await api.putNetPrefs(id, edit);
+          if (runningRef.current[id]) {
+            const r = await api.netStart([{ server_id: id, ...edit }]);
+            for (const e of r.errors) toast.error(`${servers.find((s) => s.id === e.server_id)?.name ?? e.server_id}: ${e.error}`);
+            await refreshState();
+          }
+        } catch (e) {
+          toast.error(errorMessage(e));
+        }
+      }, delayMs),
+    );
+  };
+
+  const applyEdit = (id: number, patch: Partial<RowEdit>, restartDelayMs: number) => {
+    const merged = { ...(edits[id] ?? DEFAULT_EDIT), ...patch };
+    setEdits((prev) => ({ ...prev, [id]: { ...(prev[id] ?? DEFAULT_EDIT), ...patch } }));
+    commitEdit(id, merged, restartDelayMs);
   };
 
   const startServers = async (ids: number[]) => {
@@ -176,6 +207,13 @@ export function NetAnalysisPage() {
     const ids = [...new Set([...byId.keys(), ...Object.keys(running).map(Number)])].sort((a, b) => a - b);
     return ids.map((id) => ({ id, name: names.get(id) ?? String(id), lines: byId.get(id) ?? [] }));
   }, [lines, running]);
+
+  // every server shown in the output pads its name to the same width,
+  // so the columns after it stay aligned (monospace output)
+  const pad = useMemo(
+    () => nameWidth([...lines.map((l) => l.serverName), ...Object.values(running).map((c) => c.server_name)]),
+    [lines, running],
+  );
 
   if (serversRes.loading) return <Spinner />;
   if (serversRes.error) return <ErrorBox error={serversRes.error} onRetry={() => void serversRes.reload()} />;
@@ -231,9 +269,8 @@ export function NetAnalysisPage() {
                     <select
                       className="input w-auto text-xs"
                       value={e.tool}
-                      onChange={(ev) => setEdit(s.id, { tool: ev.target.value as NetTool })}
-                      onBlur={() => void saveEdit(s.id)}
-                      title="Capture tool (auto prefers tshark, falls back to tcpdump)"
+                      onChange={(ev) => applyEdit(s.id, { tool: ev.target.value as NetTool }, 0)}
+                      title="Capture tool (auto prefers tshark, falls back to tcpdump). Changing it restarts a running capture."
                     >
                       <option value="auto">auto{p?.data ? (p.data.tools.tshark ? " (tshark)" : p.data.tools.tcpdump ? " (tcpdump)" : "") : ""}</option>
                       <option value="tshark">tshark (Wireshark)</option>
@@ -242,10 +279,9 @@ export function NetAnalysisPage() {
                     <select
                       className="input w-auto min-w-40 text-xs"
                       value={e.interface}
-                      onChange={(ev) => setEdit(s.id, { interface: ev.target.value })}
-                      onBlur={() => void saveEdit(s.id)}
+                      onChange={(ev) => applyEdit(s.id, { interface: ev.target.value }, 0)}
                       onFocus={() => !p && void probe(s.id)}
-                      title="Interface to capture on"
+                      title="Interface to capture on. Changing it restarts a running capture."
                     >
                       <option value="">{p?.data ? "select interface…" : "load interfaces…"}</option>
                       {(p?.data?.interfaces ?? []).map((i) => (
@@ -259,9 +295,8 @@ export function NetAnalysisPage() {
                       className="input w-56 font-mono text-xs"
                       placeholder="filter, e.g. not port 22"
                       value={e.filter}
-                      onChange={(ev) => setEdit(s.id, { filter: ev.target.value })}
-                      onBlur={() => void saveEdit(s.id)}
-                      title="Capture filter (BPF) executed on the server"
+                      onChange={(ev) => applyEdit(s.id, { filter: ev.target.value }, 900)}
+                      title="Capture filter (BPF) executed on the server – a running capture restarts shortly after changes"
                     />
                     <div className="ml-auto flex items-center gap-2">
                       {run ? (
@@ -278,9 +313,6 @@ export function NetAnalysisPage() {
                       ) : (
                         <span className="text-xs text-zinc-400">idle</span>
                       )}
-                      <button className="btn-ghost p-1.5" onClick={() => void probe(s.id)} disabled={p?.loading} title="Load interfaces and available tools (SSH)" aria-label={`Probe ${s.name}`}>
-                        <RefreshCw className={`size-4 ${p?.loading ? "animate-spin" : ""}`} />
-                      </button>
                       {run ? (
                         <button className="btn-secondary" disabled={busy} onClick={() => void stopServers([s.id])}>
                           <Square className="size-3.5" /> Stop
@@ -326,6 +358,9 @@ export function NetAnalysisPage() {
         actions={
           <div className="flex items-center gap-3">
             <Tabs tabs={[{ id: "all", label: "All servers" }, { id: "per", label: "Per server" }]} value={mode} onChange={setMode} />
+            <label className="flex items-center gap-1.5 text-xs font-medium text-zinc-600 dark:text-zinc-400" title="Follow the newest lines – scrolling up in the output turns it off, scrolling back to the bottom turns it on again">
+              <input type="checkbox" className="size-3.5" checked={autoScroll} onChange={(ev) => setAutoScroll(ev.target.checked)} /> autoscroll
+            </label>
             <button className="btn-ghost" onClick={() => setLines([])} disabled={lines.length === 0}>
               <Trash2 className="size-4" /> Clear
             </button>
@@ -339,12 +374,12 @@ export function NetAnalysisPage() {
           <span className={`size-2 rounded-full ${connected ? "bg-green-500" : "bg-zinc-400 animate-pulse"}`} />
           {connected ? "live" : "connecting…"}
           <span>· {lines.length} line{lines.length === 1 ? "" : "s"}</span>
-          <span className="ml-auto inline-flex items-center gap-1" title="Lines are sorted by receive time; captures auto-stop after 15 minutes">
-            <Info className="size-3" /> sorted by receive time · auto-stop after 15 min
+          <span className="ml-auto inline-flex items-center gap-1" title="Captures auto-stop after 15 minutes">
+            <Info className="size-3" /> auto-stop after 15 min
           </span>
         </div>
         {mode === "all" ? (
-          <OutputPane lines={lines} colorOf={colorOf} showServer />
+          <OutputPane lines={lines} colorOf={colorOf} showServer pad={pad} tz={tz} autoScroll={autoScroll} onAutoScrollChange={setAutoScroll} />
         ) : perServer.length === 0 ? (
           <p className="help">No captures yet.</p>
         ) : (
@@ -361,7 +396,7 @@ export function NetAnalysisPage() {
                     </span>
                   )}
                 </div>
-                <OutputPane lines={serverLines} colorOf={colorOf} />
+                <OutputPane lines={serverLines} colorOf={colorOf} tz={tz} autoScroll={autoScroll} onAutoScrollChange={setAutoScroll} />
               </div>
             ))}
           </div>
@@ -369,25 +404,47 @@ export function NetAnalysisPage() {
         <p className="help">
           The filter is a capture filter (BPF) executed on the server, e.g. <span className="font-mono">port 443</span>,{" "}
           <span className="font-mono">host 10.0.0.1</span> or <span className="font-mono">not port 22</span> (recommended – otherwise the
-          SSH stream of the capture itself shows up).
+          SSH stream of the capture itself shows up). Changing the filter, interface or tool of a running capture restarts it
+          automatically.
         </p>
       </Section>
     </div>
   );
 }
 
-/** Monospace output pane that follows the output while scrolled to the bottom. */
-function OutputPane({ lines, colorOf, showServer }: { lines: DisplayLine[]; colorOf: (id: number) => string; showServer?: boolean }) {
+/** Monospace output pane; follows the newest lines while autoscroll is on. */
+function OutputPane({
+  lines,
+  colorOf,
+  showServer,
+  pad = 0,
+  tz,
+  autoScroll,
+  onAutoScrollChange,
+}: {
+  lines: DisplayLine[];
+  colorOf: (id: number) => string;
+  showServer?: boolean;
+  /** width the server names are padded to (aligned columns) */
+  pad?: number;
+  tz?: string;
+  autoScroll: boolean;
+  onAutoScrollChange: (v: boolean) => void;
+}) {
   const ref = useRef<HTMLDivElement>(null);
-  const follow = useRef(true);
   const onScroll = () => {
     const el = ref.current;
-    if (el) follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+    if (!el) return;
+    const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+    // scrolling away from the bottom turns autoscroll off,
+    // scrolling back to the bottom turns it on again
+    if (!atBottom && autoScroll) onAutoScrollChange(false);
+    if (atBottom && !autoScroll) onAutoScrollChange(true);
   };
   useEffect(() => {
     const el = ref.current;
-    if (el && follow.current) el.scrollTop = el.scrollHeight;
-  }, [lines]);
+    if (el && autoScroll) el.scrollTop = el.scrollHeight;
+  }, [lines, autoScroll]);
   return (
     <div
       ref={ref}
@@ -399,10 +456,10 @@ function OutputPane({ lines, colorOf, showServer }: { lines: DisplayLine[]; colo
       ) : (
         lines.map((l) => (
           <div key={l.key} className="flex gap-2 whitespace-pre-wrap break-all">
-            <span className="shrink-0 tabular-nums text-zinc-400">{l.time}</span>
+            <span className="shrink-0 tabular-nums text-zinc-400">{formatTime(l.ts, tz)}</span>
             {showServer && (
-              <span className="shrink-0 font-semibold" style={{ color: colorOf(l.serverId) }}>
-                {shortName(l.serverName)}
+              <span className="shrink-0 whitespace-pre font-semibold" style={{ color: colorOf(l.serverId) }}>
+                {padName(l.serverName, pad)}
               </span>
             )}
             <span className={lineClass(l.cls)}>{l.text}</span>

@@ -19,6 +19,7 @@ export const DEFAULT_SETTINGS: Settings = {
   disk_io_crit: 95,
   net_util_warn: 80,
   net_util_crit: 95,
+  timezone: "",
   mute_durations_seconds: [300, 86400, 604800, 0],
 };
 

@@ -468,6 +468,7 @@ export interface Settings {
   disk_io_crit: number;               // (95)
   net_util_warn: number;              // network link utilization % (80)
   net_util_crit: number;              // (95)
+  timezone: string;                   // "" = browser local time; else IANA name e.g. "UTC", "Europe/Berlin"
   mute_durations_seconds: number[];   // durations offered when muting; 0 = indefinitely ([300, 86400, 604800, 0])
 }
 // GET /api/settings -> Settings
@@ -509,8 +510,9 @@ export interface NetLine {
   server_name: string;
   tool: string;
   err: boolean;               // stderr: banners and errors
-  text: string;
-  ts: string;                 // receive time on the controller (RFC3339, ms)
+  text: string;               // remote packet timestamp already stripped
+  ts: string;                 // capture time on the controller clock, RFC3339 ms – the only
+                              // timestamp; remote clocks are anchored onto it (see README)
   seq: number;                // global order, used to replay history
 }
 export type NetEvent =
@@ -528,9 +530,16 @@ export type NetEvent =
 * `filter` is a capture filter (BPF) executed on the server, e.g. `port 443` –
   it is single-quoted, so no shell metacharacters can escape.
 * Starting a server that is already capturing restarts it with the new
-  settings. Lines are timestamped with the controller receive time (one
-  clock, sortable across servers); the remote packet timestamp is part of
-  the line text.
+  settings (the UI does this automatically when the filter, interface or
+  tool of a running capture is changed).
+* Time synchronization: every line carries exactly one absolute timestamp –
+  the packet's capture time on the controller clock. The remote timestamp
+  printed by tcpdump/tshark is stripped and only used to anchor a constant
+  per-capture offset to the controller clock (see README, "Network
+  Analysis – time synchronization"), because server clocks can run fast or
+  slow and live in other time zones.
+* Interfaces are detected with `ip -o addr show` (Linux) or `ifconfig -a`
+  (BSD systems such as pfSense / OPNsense).
 
 
 ## Status rules

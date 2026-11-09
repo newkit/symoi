@@ -23,6 +23,9 @@ pub struct Settings {
     /// network link utilization in percent (interfaces reporting a speed)
     pub net_util_warn: f64,
     pub net_util_crit: f64,
+    /// Time zone for displayed timestamps: "" = the time zone of the
+    /// viewing browser; otherwise an IANA name like "UTC" or "Europe/Berlin".
+    pub timezone: String,
     /// Durations offered when muting an alarm; 0 = indefinitely.
     pub mute_durations_seconds: Vec<i64>,
 }
@@ -48,6 +51,7 @@ impl Default for Settings {
             disk_io_crit: 95.0,
             net_util_warn: 80.0,
             net_util_crit: 95.0,
+            timezone: String::new(),
             mute_durations_seconds: vec![300, 86_400, 604_800, 0],
         }
     }
@@ -76,6 +80,17 @@ impl Settings {
             if warn < 0.0 || crit < 0.0 || warn > crit {
                 return Err(format!("{name}: warn threshold must be >= 0 and <= crit threshold"));
             }
+        }
+        // plausibility only – the browser validates the zone against its
+        // IANA database when rendering (invalid zones fall back to local time)
+        if !self.timezone.is_empty()
+            && (self.timezone.len() > 64
+                || !self
+                    .timezone
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '+')))
+        {
+            return Err("timezone must be empty or an IANA time zone name like \"UTC\" or \"Europe/Berlin\"".into());
         }
         let d = &self.mute_durations_seconds;
         if d.is_empty() || d.len() > 10 {
@@ -144,5 +159,20 @@ mod tests {
     fn old_settings_without_mute_durations_get_defaults() {
         let s: Settings = serde_json::from_value(serde_json::json!({"disk_warn": 70.0})).unwrap();
         assert_eq!(s.mute_durations_seconds, vec![300, 86_400, 604_800, 0]);
+    }
+
+    #[test]
+    fn timezone_validation() {
+        assert!(Settings::default().validate().is_ok(), "empty = browser default");
+        let s = Settings { timezone: "Europe/Berlin".into(), ..Default::default() };
+        assert!(s.validate().is_ok());
+        let s = Settings { timezone: "UTC".into(), ..Default::default() };
+        assert!(s.validate().is_ok());
+        let s = Settings { timezone: "America/Argentina/Buenos_Aires".into(), ..Default::default() };
+        assert!(s.validate().is_ok());
+        for bad in ["Europe/Berlin ", "berlin\n", "x".repeat(65).as_str()] {
+            let s = Settings { timezone: bad.into(), ..Default::default() };
+            assert!(s.validate().is_err(), "{bad:?}");
+        }
     }
 }

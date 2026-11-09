@@ -458,6 +458,7 @@ export interface Settings {
   disk_io_crit: number;               // (95)
   net_util_warn: number;              // network link utilization % (80)
   net_util_crit: number;              // (95)
+  timezone: string;                   // "" = browser local time; else IANA name e.g. "UTC", "Europe/Berlin"
   mute_durations_seconds: number[];   // durations offered when muting; 0 = indefinitely ([300, 86400, 604800, 0])
 }
 // GET /api/settings -> Settings
@@ -489,8 +490,9 @@ export interface NetLine {
   server_name: string;
   tool: string;
   err: boolean;               // stderr: banners and errors
-  text: string;
-  ts: string;                 // receive time on the controller (RFC3339, ms)
+  text: string;               // remote packet timestamp already stripped
+  ts: string;                 // capture time on the controller clock, RFC3339 ms – the only
+                              // timestamp; remote clocks are anchored onto it (see README)
   seq: number;                // global order, used to replay history
 }
 export type NetEvent =

@@ -158,7 +158,15 @@ export interface TaskRunDetail extends TaskRun { output: string } // ansible std
 export interface CpuData { load1: number; load5: number; load15: number; cpu_count: number; running_procs: number; total_procs: number }
 export interface MemoryData { mem_total_kb: number; mem_available_kb: number; mem_used_percent: number; swap_total_kb: number; swap_free_kb: number; swap_used_percent: number }
 export interface PressureLine { avg10: number; avg60: number; avg300: number; total: number }
-export interface IoPressureData { available: boolean; some: PressureLine | null; full: PressureLine | null }
+export interface DiskUtil { name: string; util_pct: number }
+export interface IoPressureData {
+  available: boolean;                   // any interface produced data
+  method: "psi" | "iowait" | "diskstats" | "none";   // interface detected on the server
+  some: PressureLine | null;            // method "psi" only
+  full: PressureLine | null;            // method "psi" only
+  iowait_pct: number | null;            // % CPU time waiting for IO, 1 s /proc/stat sample (method "iowait")
+  devices: DiskUtil[];                  // whole-disk utilization %, busiest first (1 s /proc/diskstats sample, without PSI)
+}
 export interface Filesystem { device: string; fstype: string; size_kb: number; used_kb: number; available_kb: number; used_percent: number; mount: string }
 export interface DiskData { filesystems: Filesystem[] }
 export interface DiskIoDevice {
@@ -240,7 +248,8 @@ export interface StatusSummary {
   cpu_load_per_core: number | null;     // load5 / cpu_count
   mem_used_percent: number | null;
   disk_max_used_percent: number | null;
-  io_some_avg60: number | null;
+  io_some_avg60: number | null;         // PSI "some" avg60 (method "psi" only)
+  io_pressure_pct: number | null;       // PSI avg60, or iowait % on servers without PSI
   disk_io_max_util: number | null;      // highest disk busy % of the last disk IO sample
   net_max_util: number | null;          // highest link utilization % (interfaces with known speed)
   network_reachable: boolean | null;
@@ -338,7 +347,7 @@ export interface Settings {
   memory_crit: number;                // (95)
   disk_warn: number;                  // percent (80)
   disk_crit: number;                  // (90)
-  io_pressure_warn: number;           // "some" avg60 percent (10)
+  io_pressure_warn: number;           // percent; PSI "some" avg60 or iowait (10)
   io_pressure_crit: number;           // (25)
   disk_io_warn: number;               // disk busy % (80)
   disk_io_crit: number;               // (95)

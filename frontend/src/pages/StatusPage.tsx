@@ -71,7 +71,7 @@ function ServerCard({ s, t }: { s: ServerStatus; t: Settings }) {
         <Metric label="Load/core" value={formatNumber(sum.cpu_load_per_core)} status={levelToStatus(metricLevel(sum.cpu_load_per_core, t.cpu_load_warn, t.cpu_load_crit))} />
         <Metric label="Memory" value={formatPercent(sum.mem_used_percent, 0)} status={levelToStatus(metricLevel(sum.mem_used_percent, t.memory_warn, t.memory_crit))} />
         <Metric label="Disk max" value={formatPercent(sum.disk_max_used_percent, 0)} status={levelToStatus(metricLevel(sum.disk_max_used_percent, t.disk_warn, t.disk_crit))} />
-        <Metric label="IO psi" value={formatPercent(sum.io_some_avg60, 1)} status={levelToStatus(metricLevel(sum.io_some_avg60, t.io_pressure_warn, t.io_pressure_crit))} />
+        <Metric label="IO" value={formatPercent(sum.io_pressure_pct, 1)} status={levelToStatus(metricLevel(sum.io_pressure_pct, t.io_pressure_warn, t.io_pressure_crit))} />
         <Metric label="Network" value={sum.network_reachable === null ? "–" : sum.network_reachable ? "OK" : "Down"} status={net} />
         <Metric label="Updates" value={sum.upgradable_count === null && sum.removable_count === null ? "–" : String(updates)} status={updates > 0 ? "yellow" : undefined} />
         <Metric label="Log err" value={sum.log_errors === null ? "–" : String(sum.log_errors)} status={(sum.log_errors ?? 0) > 0 ? "yellow" : undefined} />

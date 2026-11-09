@@ -302,7 +302,7 @@ const THRESHOLD_ROWS: { label: string; warn: NumericKey; crit: NumericKey; unit:
   { label: "CPU load per core", warn: "cpu_load_warn", crit: "cpu_load_crit", unit: "", help: "5-minute load average divided by CPU count" },
   { label: "Memory used", warn: "memory_warn", crit: "memory_crit", unit: "%", help: "" },
   { label: "Disk used", warn: "disk_warn", crit: "disk_crit", unit: "%", help: "Per filesystem" },
-  { label: "IO pressure", warn: "io_pressure_warn", crit: "io_pressure_crit", unit: "%", help: "PSI \"some\" avg60" },
+  { label: "IO pressure", warn: "io_pressure_warn", crit: "io_pressure_crit", unit: "%", help: "PSI \"some\" avg60, or iowait % without PSI" },
   { label: "Disk IO load", warn: "disk_io_warn", crit: "disk_io_crit", unit: "%", help: "Busy time per disk" },
   { label: "Network load", warn: "net_util_warn", crit: "net_util_crit", unit: "%", help: "Share of the link speed (if reported)" },
 ];

@@ -95,30 +95,87 @@ const IO_FULL: SeriesDef<IoPressureData>[] = [
   { name: "avg60", color: seriesColor(1), get: (d) => d.full?.avg60 },
   { name: "avg300", color: seriesColor(2), get: (d) => d.full?.avg300 },
 ];
+const IO_IOWAIT: SeriesDef<IoPressureData>[] = [{ name: "iowait", color: seriesColor(0), get: (d) => d.iowait_pct }];
+
+/** Interface the server provides (rows collected before 0.0.16 have none). */
+export const IO_METHOD_LABELS: Record<string, string> = {
+  psi: "PSI",
+  iowait: "iowait + diskstats",
+  diskstats: "diskstats",
+};
+
+/** One utilization series per whole disk seen in the collected history. */
+function deviceSeries(points: ResultPoint<IoPressureData>[]): ChartSeries[] {
+  const names = [...new Set(points.flatMap((p) => (p.data.devices ?? []).map((x) => x.name)))].sort();
+  return seriesFrom(points, names.map((n, i) => ({
+    name: n,
+    color: seriesColor(i),
+    get: (d: IoPressureData) => d.devices?.find((x) => x.name === n)?.util_pct ?? null,
+  })));
+}
 
 export function IoTab({ serverId, detail, t }: TabProps) {
   const p = detail.latest.io_pressure as ResultPoint<IoPressureData> | undefined;
+  const [range, setRange] = useState<RangeId>("24h");
+  const res = useResults<IoPressureData>(serverId, "io_pressure", range, p?.id);
+  const disks = useMemo(() => deviceSeries(res.data?.points ?? []), [res.data]);
   if (!p) return <NoData what="IO pressure" />;
   const d = p.data;
   if (!d.available)
     return (
       <Section>
-        <EmptyState title="IO pressure (PSI) is not available on this server">The kernel does not expose /proc/pressure/io (requires Linux 4.20+ with PSI enabled).</EmptyState>
+        <EmptyState title="No IO pressure interface available on this server">
+          The server exposes neither /proc/pressure/io (PSI, Linux 4.20+ with CONFIG_PSI), /proc/stat nor /proc/diskstats.
+        </EmptyState>
       </Section>
     );
+  // rows written before 0.0.16 carry no method but PSI data – treat as PSI
+  const psi = d.some != null;
   return (
     <div className="space-y-4">
-      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-        <StatTile label="some avg60" value={formatPercent(d.some?.avg60)} status={levelToStatus(metricLevel(d.some?.avg60, t.io_pressure_warn, t.io_pressure_crit))} sub={`updated ${relativeTime(p.collected_at)}`} />
-        <StatTile label="some avg10 / avg300" value={formatPercent(d.some?.avg10)} sub={`avg300 ${formatPercent(d.some?.avg300)}`} />
-        <StatTile label="full avg60" value={formatPercent(d.full?.avg60)} sub={`avg10 ${formatPercent(d.full?.avg10)} · avg300 ${formatPercent(d.full?.avg300)}`} />
-        <StatTile label="Total stall time" value={formatMs(d.some ? d.some.total / 1000 : null)} sub="some (cumulative)" />
-      </div>
-      <p className="text-xs text-zinc-500 dark:text-zinc-400">
-        Share of time in which at least one task (<em>some</em>) or all non-idle tasks (<em>full</em>) were stalled waiting for IO.
-      </p>
-      <MetricHistory serverId={serverId} kind="io_pressure" title="IO pressure – some" defs={IO_SOME} yFormat={pct} thresholds={thresholds(t.io_pressure_warn, t.io_pressure_crit)} refreshKey={p.id} />
-      <MetricHistory serverId={serverId} kind="io_pressure" title="IO pressure – full" defs={IO_FULL} yFormat={pct} refreshKey={p.id} />
+      {psi ? (
+        <>
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            <StatTile label="some avg60" value={formatPercent(d.some?.avg60)} status={levelToStatus(metricLevel(d.some?.avg60, t.io_pressure_warn, t.io_pressure_crit))} sub={`updated ${relativeTime(p.collected_at)}`} />
+            <StatTile label="some avg10 / avg300" value={formatPercent(d.some?.avg10)} sub={`avg300 ${formatPercent(d.some?.avg300)}`} />
+            <StatTile label="full avg60" value={formatPercent(d.full?.avg60)} sub={`avg10 ${formatPercent(d.full?.avg10)} · avg300 ${formatPercent(d.full?.avg300)}`} />
+            <StatTile label="Total stall time" value={formatMs(d.some ? d.some.total / 1000 : null)} sub="some (cumulative)" />
+          </div>
+          <p className="text-xs text-zinc-500 dark:text-zinc-400">
+            Share of time in which at least one task (<em>some</em>) or all non-idle tasks (<em>full</em>) were stalled waiting for IO.
+          </p>
+          <MetricHistory serverId={serverId} kind="io_pressure" title="IO pressure – some" defs={IO_SOME} yFormat={pct} thresholds={thresholds(t.io_pressure_warn, t.io_pressure_crit)} refreshKey={p.id} />
+          <MetricHistory serverId={serverId} kind="io_pressure" title="IO pressure – full" defs={IO_FULL} yFormat={pct} refreshKey={p.id} />
+        </>
+      ) : (
+        <>
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            <StatTile label="iowait" value={formatPercent(d.iowait_pct)} status={levelToStatus(metricLevel(d.iowait_pct, t.io_pressure_warn, t.io_pressure_crit))} sub={`updated ${relativeTime(p.collected_at)}`} />
+            <StatTile label="Busiest disk" value={formatPercent(d.devices?.[0]?.util_pct)} sub={d.devices?.[0] ? `${d.devices[0].name} busy` : "no disks reported"} />
+            <StatTile label="Disks" value={d.devices?.length ?? 0} sub="whole disks" />
+          </div>
+          <p className="text-xs text-zinc-500 dark:text-zinc-400">
+            This kernel does not expose /proc/pressure/io (PSI), so values are sampled over one second instead: share of CPU time spent waiting for IO (/proc/stat) and per-disk utilization (/proc/diskstats).
+          </p>
+          {d.iowait_pct != null && (
+            <MetricHistory serverId={serverId} kind="io_pressure" title="IO wait – share of CPU time" defs={IO_IOWAIT} yMax={100} yFormat={pct} thresholds={thresholds(t.io_pressure_warn, t.io_pressure_crit)} refreshKey={p.id} />
+          )}
+          {disks.length > 0 && (
+            <HistoryChart
+              title="Disk utilization"
+              series={disks}
+              range={range}
+              onRangeChange={setRange}
+              xDomain={res.data ? [res.data.since, res.data.until] : undefined}
+              loading={res.refreshing}
+              error={res.error}
+              onRetry={res.reload}
+              yMax={100}
+              yFormat={pct}
+            />
+          )}
+        </>
+      )}
     </div>
   );
 }

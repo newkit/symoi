@@ -47,6 +47,9 @@ pub struct Summary {
     pub mem_used_percent: Option<f64>,
     pub disk_max_used_percent: Option<f64>,
     pub io_some_avg60: Option<f64>,
+    /// IO pressure percent of the interface the server provides: PSI "some"
+    /// avg60, or iowait % on servers without PSI.
+    pub io_pressure_pct: Option<f64>,
     /// highest disk utilization (busy %) of the last disk IO sample
     pub disk_io_max_util: Option<f64>,
     /// highest link utilization (%) of interfaces that report a speed
@@ -158,13 +161,29 @@ pub fn evaluate(s: &Settings, input: &StatusInput) -> Evaluation {
     if let Some(io) = get::<IoPressureData>(latest, TaskKind::IoPressure) {
         if let (true, Some(some)) = (io.available, io.some.as_ref()) {
             summary.io_some_avg60 = Some(some.avg60);
+            summary.io_pressure_pct = Some(some.avg60);
             let msg = || format!("IO pressure: tasks stalled on IO {:.1}% of the time (avg60)", some.avg60);
             if some.avg60 >= s.io_pressure_crit {
                 push(IssueSeverity::Critical, "io_pressure", msg());
             } else if some.avg60 >= s.io_pressure_warn {
                 push(IssueSeverity::Warning, "io_pressure", msg());
             }
+        } else if io.available && io.method == "iowait" {
+            // kernels without PSI: iowait is the closest equivalent signal
+            // and is checked against the same thresholds
+            if let Some(pct) = io.iowait_pct {
+                summary.io_pressure_pct = Some(pct);
+                let msg = || format!("IO pressure: CPU idle waiting for IO {:.1}% of the time (iowait)", pct);
+                if pct >= s.io_pressure_crit {
+                    push(IssueSeverity::Critical, "io_pressure", msg());
+                } else if pct >= s.io_pressure_warn {
+                    push(IssueSeverity::Warning, "io_pressure", msg());
+                }
+            }
         }
+        // method "diskstats" (not even /proc/stat readable) only reports
+        // per-disk utilization; a busy disk is not a pressure metric, so it
+        // is shown in the UI but never raises issues.
     }
     if let Some(dio) = get::<DiskIoData>(latest, TaskKind::DiskIo) {
         summary.disk_io_max_util = dio.devices.iter().map(|d| d.utilization_percent).reduce(f64::max);
@@ -403,7 +422,12 @@ mod tests {
     }
 
     fn io(avg60: f64) -> Value {
-        json!({"available": true, "some": {"avg10": 0.0, "avg60": avg60, "avg300": 0.0, "total": 1}, "full": null})
+        json!({"available": true, "method": "psi", "some": {"avg10": 0.0, "avg60": avg60, "avg300": 0.0, "total": 1}, "full": null})
+    }
+
+    fn io_fallback(iowait_pct: Option<f64>, devices: Value) -> Value {
+        json!({"available": true, "method": if iowait_pct.is_some() { "iowait" } else { "diskstats" },
+               "some": null, "full": null, "iowait_pct": iowait_pct, "devices": devices})
     }
 
     fn net(received: u32, loss: f64, port_open: Option<bool>) -> Value {
@@ -460,8 +484,29 @@ mod tests {
         assert_eq!(eval(one(TaskKind::IoPressure, io(2.0))).status, StatusColor::Green);
         assert_eq!(eval(one(TaskKind::IoPressure, io(15.0))).status, StatusColor::Yellow);
         assert_eq!(eval(one(TaskKind::IoPressure, io(30.0))).status, StatusColor::Red);
-        let unavailable = json!({"available": false, "some": null, "full": null});
+        let unavailable = json!({"available": false, "method": "none", "some": null, "full": null});
         assert_eq!(eval(one(TaskKind::IoPressure, unavailable)).status, StatusColor::Green);
+    }
+
+    #[test]
+    fn io_pressure_fallback_and_legacy_rows() {
+        let disks = json!([{"name": "sda", "util_pct": 40.0}, {"name": "vda", "util_pct": 5.0}]);
+        // iowait (kernel without PSI) is checked against the same thresholds
+        assert_eq!(eval(one(TaskKind::IoPressure, io_fallback(Some(3.0), disks.clone()))).status, StatusColor::Green);
+        let e = eval(one(TaskKind::IoPressure, io_fallback(Some(12.0), disks.clone())));
+        assert_eq!(e.status, StatusColor::Yellow);
+        assert_eq!(e.summary.io_pressure_pct, Some(12.0));
+        assert_eq!(e.summary.io_some_avg60, None);
+        assert_eq!(eval(one(TaskKind::IoPressure, io_fallback(Some(30.0), disks.clone()))).status, StatusColor::Red);
+        // disk utilization alone (not even /proc/stat) is detail, never an issue
+        let e = eval(one(TaskKind::IoPressure, io_fallback(None, json!([{"name": "sda", "util_pct": 100.0}]))));
+        assert_eq!(e.status, StatusColor::Green);
+        assert_eq!(e.summary.io_pressure_pct, None);
+        // rows written before 0.0.16 (no method/iowait fields) still evaluate
+        let legacy = json!({"available": true, "some": {"avg10": 0.0, "avg60": 30.0, "avg300": 0.0, "total": 1}, "full": null});
+        let e = eval(one(TaskKind::IoPressure, legacy));
+        assert_eq!(e.status, StatusColor::Red);
+        assert_eq!(e.summary.io_pressure_pct, Some(30.0));
     }
 
     #[test]

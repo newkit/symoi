@@ -169,7 +169,7 @@ impl TaskKind {
         match self {
             TaskKind::Cpu => "Load average (1/5/15 min) and number of CPUs from /proc/loadavg.",
             TaskKind::Memory => "RAM and swap usage from /proc/meminfo.",
-            TaskKind::IoPressure => "IO pressure stall information (PSI) from /proc/pressure/io.",
+            TaskKind::IoPressure => "IO pressure from PSI (/proc/pressure/io); on servers without it, iowait (/proc/stat) and per-disk utilization (/proc/diskstats) instead.",
             TaskKind::Disk => "Usage of all local, non-pseudo filesystems (df).",
             TaskKind::DiskIo => "Throughput, IOPS, latency and utilization (busy time) per physical disk, from two samples of /proc/diskstats.",
             TaskKind::NetIo => "Receive/transmit throughput, packets, errors and drops per network interface and utilization of the link speed, from two samples of /proc/net/dev.",
@@ -529,11 +529,31 @@ pub struct PressureLine {
     pub total: u64,
 }
 
+/// Utilization of one whole disk, collected from /proc/diskstats when the
+/// server has no PSI (1 s sample, busiest disk first).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DiskUtil {
+    pub name: String,
+    pub util_pct: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct IoPressureData {
     pub available: bool,
+    /// Interface detected on the server: "psi", "iowait", "diskstats" or
+    /// "none" (empty for data collected before 0.0.16).
+    #[serde(default)]
+    pub method: String,
     pub some: Option<PressureLine>,
     pub full: Option<PressureLine>,
+    /// Share of CPU time spent waiting for IO in %, sampled from /proc/stat
+    /// over one second. `None` unless the method is "iowait".
+    #[serde(default)]
+    pub iowait_pct: Option<f64>,
+    /// Utilization in % of every whole disk, sampled from /proc/diskstats
+    /// over one second (collected as detail whenever PSI is unavailable).
+    #[serde(default)]
+    pub devices: Vec<DiskUtil>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

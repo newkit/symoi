@@ -87,13 +87,79 @@ async fn io_pressure_playbook() {
     }
     let d: IoPressureData = run_typed(TaskKind::IoPressure, json!({})).await;
     let psi = std::path::Path::new("/proc/pressure/io").exists();
-    assert_eq!(d.available, psi);
     if psi {
-        let some = d.some.expect("some line");
+        assert_eq!(d.method, "psi", "{d:?}");
+        assert!(d.available);
+        let some = d.some.as_ref().expect("some line");
         assert!((0.0..=100.0).contains(&some.avg60));
+        // fast path: no fallback sampling next to PSI
+        assert!(d.iowait_pct.is_none() && d.devices.is_empty(), "{d:?}");
     } else {
         assert!(d.some.is_none() && d.full.is_none());
+        assert_io_fallback(&d);
     }
+}
+
+/// Mirrors the playbook's device filter: top-level /sys/block entries
+/// without loop/ram/zram/cdrom noise (empty when /sys is unavailable).
+fn whole_disks() -> Vec<String> {
+    let Ok(rd) = std::fs::read_dir("/sys/block") else { return Vec::new() };
+    let noise = |n: &str| {
+        ["loop", "ram", "zram", "sr", "fd"].iter().any(|p| {
+            n.strip_prefix(p)
+                .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+        })
+    };
+    let mut names: Vec<String> = rd
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| !noise(n))
+        .collect();
+    names.sort();
+    names
+}
+
+/// Check the fallback result against the interfaces this machine exposes.
+fn assert_io_fallback(d: &IoPressureData) {
+    if std::fs::read_to_string("/proc/stat").is_ok() {
+        assert_eq!(d.method, "iowait", "{d:?}");
+        let pct = d.iowait_pct.expect("iowait_pct sampled");
+        assert!((0.0..=100.0).contains(&pct), "{pct}");
+    } else {
+        assert_ne!(d.method, "iowait");
+        assert!(d.iowait_pct.is_none());
+    }
+    let disks = whole_disks();
+    if disks.is_empty() {
+        // no /sys/block: the playbook cannot tell partitions from disks
+        assert!(d.devices.iter().all(|dev| (0.0..=100.0).contains(&dev.util_pct)), "{d:?}");
+    } else {
+        assert!(!d.devices.is_empty(), "expected whole disks {disks:?}, got {:?}", d.devices);
+        for dev in &d.devices {
+            assert!(disks.contains(&dev.name), "device {} is not a whole disk", dev.name);
+            assert!((0.0..=100.0).contains(&dev.util_pct));
+        }
+        // sorted busiest first
+        let utils: Vec<f64> = d.devices.iter().map(|x| x.util_pct).collect();
+        assert!(utils.windows(2).all(|w| w[0] >= w[1]));
+    }
+    assert_eq!(d.available, d.method != "none");
+}
+
+/// Force the fallback chain even on kernels with PSI, like
+/// `symo_force_cli` for packages.yml: `symo_force_fallback` is a test-only
+/// switch that bypasses sanitize_params on purpose.
+#[tokio::test]
+async fn io_pressure_playbook_fallback_chain() {
+    if !ansible_available() {
+        return;
+    }
+    let o = runner().run("io_pressure.yml", &Target::local(), &json!({"symo_force_fallback": true})).await.unwrap();
+    assert!(o.success, "{:?}\n{}", o.error, o.output);
+    let d: IoPressureData =
+        serde_json::from_value(TaskKind::IoPressure.normalize_output(o.result.unwrap()).unwrap()).unwrap();
+    assert!(d.some.is_none() && d.full.is_none(), "no PSI data in fallback mode: {d:?}");
+    assert_io_fallback(&d);
 }
 
 #[tokio::test]

@@ -16,7 +16,9 @@ use symoai::{ansible::Runner, api, config::Config, db, executor::Executor, AppSt
 use tower::ServiceExt;
 
 async fn setup() -> Option<(Router, PgPool, Executor)> {
-    let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
+    // scripts/lib/config.sh exports an empty string when testing.database_url
+    // is unset in config.yaml – skip for both unset and empty.
+    let Some(url) = std::env::var("TEST_DATABASE_URL").ok().filter(|u| !u.is_empty()) else {
         eprintln!("TEST_DATABASE_URL not set – skipping API test");
         return None;
     };

@@ -12,7 +12,7 @@ import { formatDuration, formatKb, formatMs, formatNumber, formatPercent, relati
 import { levelToStatus, metricLevel } from "../../lib/status";
 import { ErrorBox, IssueList, Section, Spinner, StatTile, StatusBadge, StatusLight, Tabs } from "../../components/ui";
 import { useToast } from "../../components/Toast";
-import { CpuTab, DiskTab, IoTab, MemoryTab, NetworkTab } from "./HealthTabs";
+import { CpuTab, DiskTab, IO_METHOD_LABELS, IoTab, MemoryTab, NetworkTab } from "./HealthTabs";
 import { OsTab, PackagesTab, UpdatesTab } from "./InfoTabs";
 import { LogsTab } from "./LogsTab";
 import { RunsTab } from "./RunsTab";
@@ -90,10 +90,10 @@ function Overview({ detail, t, go }: TabProps & { go: (t: TabId) => void }) {
         onClick={() => go("disk")}
       />
       <StatTile
-        label="IO pressure (some, avg60)"
-        value={io && !io.data.available ? "n/a" : formatPercent(s.io_some_avg60)}
-        sub={io ? (io.data.available ? at(io) : "PSI not available on this kernel") : at(io)}
-        status={levelToStatus(metricLevel(s.io_some_avg60, t.io_pressure_warn, t.io_pressure_crit))}
+        label="IO pressure"
+        value={io && !io.data.available ? "n/a" : formatPercent(s.io_pressure_pct)}
+        sub={io ? (io.data.available ? `via ${IO_METHOD_LABELS[io.data.method] ?? "PSI"} · ${at(io)}` : "no IO pressure interface available") : at(io)}
+        status={levelToStatus(metricLevel(s.io_pressure_pct, t.io_pressure_warn, t.io_pressure_crit))}
         onClick={() => go("io")}
       />
       <StatTile

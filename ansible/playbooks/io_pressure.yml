@@ -1,9 +1,22 @@
 ---
-# Health: IO pressure stall information (PSI, kernel >= 4.20 with CONFIG_PSI).
-# Output: {available, some: {avg10, avg60, avg300, total} | null, full: {...} | null}
+# Health: IO pressure. The playbook detects which interface the server
+# exposes and uses the first one that works:
+#   1. psi       - /proc/pressure/io (kernel >= 4.20 with CONFIG_PSI)
+#   2. iowait    - share of CPU time spent waiting for IO, sampled from
+#                  /proc/stat over one second (works on any Linux)
+#   3. diskstats - per-disk utilization from /proc/diskstats over one
+#                  second (only when even /proc/stat is unreadable)
+# Without PSI, per-disk utilization is collected as extra detail in any
+# case. Output: {available, method: psi|iowait|diskstats|none,
+#               some: {avg10, avg60, avg300, total} | null, full: {...} | null,
+#               iowait_pct: number | null, devices: [{name, util_pct}]}
 - name: Collect IO pressure
   hosts: all
   gather_facts: false
+  vars:
+    # tests set this to exercise the fallback chain on hosts that have PSI
+    # (like symo_force_cli in packages.yml); bypasses sanitize_params
+    force_fallback: "{{ symo_force_fallback | default(false) | bool }}"
   tasks:
     - name: Check for /proc/pressure/io
       ansible.builtin.stat:
@@ -15,14 +28,58 @@
       register: pressure
       changed_when: false
       failed_when: false
-      when: psi.stat.exists
+      when: psi.stat.exists and not force_fallback
+
+    # Fallback: sample /proc/stat and /proc/diskstats one second apart and
+    # print "iowait_pct <pct>" plus one "util <device> <pct>" line per disk.
+    - name: Sample iowait and disk utilization (fallback without PSI)
+      ansible.builtin.shell: |
+        # whole disks = top-level entries of /sys/block (no partitions),
+        # without loop/ram/zram/cdrom noise; empty when /sys is unavailable
+        whole=$(ls /sys/block 2>/dev/null | grep -Ev '^(loop|ram|zram|sr|fd)[0-9]+$' || true)
+        sample() {
+          awk '/^cpu /{print "cpu", $2+$3+$4+$5+$6+$7+$8+$9, $6}' /proc/stat 2>/dev/null
+          awk -v keep="$whole" '
+            BEGIN { n = split(keep, k, " "); for (i = 1; i <= n; i++) want[k[i]] = 1 }
+            NF >= 14 {
+              if (n > 0) { if (!($3 in want)) next }
+              else if ($3 ~ /^(loop|ram|zram|sr|fd)[0-9]+$/) next
+              print "disk", $3, $13
+            }' /proc/diskstats 2>/dev/null
+        }
+        a=$(sample)
+        sleep 1
+        b=$(sample)
+        { printf '%s\n' "$a"; echo __SECOND_SAMPLE__; printf '%s\n' "$b"; } | awk '
+          /^__SECOND_SAMPLE__$/ { two = 1; next }
+          /^cpu / { if (two) { t2 = $2; w2 = $3; c2 = 1 } else { t1 = $2; w1 = $3; c1 = 1 } next }
+          /^disk / { if (two) ms2[$2] = $3 + 0; else ms1[$2] = $3 + 0; next }
+          END {
+            # share of CPU time spent waiting for IO during the sample
+            if (c1 && c2 && t2 > t1 && w2 >= w1)
+              printf "iowait_pct %.3f\n", (w2 - w1) * 100 / (t2 - t1)
+            # disk utilization: busy milliseconds delta / 1000 ms sample
+            for (dev in ms2)
+              if (dev in ms1) {
+                u = (ms2[dev] - ms1[dev]) / 10
+                if (u < 0) u = 0
+                if (u > 100) u = 100
+                printf "util %s %.3f\n", dev, u
+              }
+          }'
+      register: fallback
+      changed_when: false
+      failed_when: false
+      timeout: 15
+      when: force_fallback or not psi.stat.exists or (pressure.rc | default(1)) != 0
 
     - name: Build result
       ansible.builtin.set_fact:
         symo_result: >-
-          {%- set r = {'available': false, 'some': none, 'full': none} -%}
-          {%- if psi.stat.exists and (pressure.rc | default(1)) == 0 -%}
-          {%- set _ = r.update({'available': true}) -%}
+          {%- set r = {'available': false, 'method': 'none', 'some': none, 'full': none,
+                       'iowait_pct': none, 'devices': []} -%}
+          {%- if psi.stat.exists and not force_fallback and (pressure.rc | default(1)) == 0 -%}
+          {%- set _ = r.update({'available': true, 'method': 'psi'}) -%}
           {%- for line in pressure.stdout_lines -%}
           {%- set f = line.split() -%}
           {%- set v = {} -%}
@@ -32,6 +89,22 @@
           {%- endfor -%}
           {%- set _ = r.update({f[0]: v}) -%}
           {%- endfor -%}
+          {%- elif (fallback.rc | default(1)) == 0 -%}
+          {%- for line in fallback.stdout_lines -%}
+          {%- set f = line.split() -%}
+          {%- if f | length == 2 and f[0] == 'iowait_pct' -%}
+          {%- set _ = r.update({'iowait_pct': f[1] | float, 'method': 'iowait', 'available': true}) -%}
+          {%- elif f | length == 3 and f[0] == 'util' -%}
+          {%- set _ = r.devices.append({'name': f[1], 'util_pct': f[2] | float}) -%}
+          {%- set _ = r.update({'available': true}) -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {%- if r.iowait_pct is none and r.devices -%}
+          {%- set _ = r.update({'method': 'diskstats'}) -%}
+          {%- endif -%}
+          {%- if r.devices -%}
+          {%- set _ = r.update({'devices': r.devices | sort(attribute='util_pct', reverse=true)}) -%}
+          {%- endif -%}
           {%- endif -%}
           {{ r }}
 

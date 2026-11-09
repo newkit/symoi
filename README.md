@@ -7,7 +7,7 @@ in a web UI with a green / yellow / red status per server.
 |--------|----------------|----------|
 | Health | CPU load (load avg / CPU count) | `cpu.yml` |
 | Health | RAM + swap usage | `memory.yml` |
-| Health | IO pressure (PSI `/proc/pressure/io`) | `io_pressure.yml` |
+| Health | IO pressure (PSI `/proc/pressure/io`; fallback: iowait `/proc/stat`, disk utilization `/proc/diskstats`) | `io_pressure.yml` |
 | Health | Disk usage per filesystem | `disk.yml` |
 | Health | Disk IO load per physical disk: throughput, IOPS, latency, utilization (busy time) | `disk_io.yml` |
 | Health | Network connectivity to a target host (ping, optional TCP port) | `network.yml` |

@@ -61,32 +61,67 @@ pub async fn target_for(pool: &PgPool, s: &ServerRow) -> anyhow::Result<Target> 
     })
 }
 
-/// Create one default task per kind on the very first start.
+/// Kinds that existed before seeding was tracked per kind (versions <= 0.0.8,
+/// which only stored the flag `seeded`).
+const LEGACY_SEEDED: [TaskKind; 9] = [
+    TaskKind::Cpu,
+    TaskKind::Memory,
+    TaskKind::IoPressure,
+    TaskKind::Disk,
+    TaskKind::Network,
+    TaskKind::OsInfo,
+    TaskKind::Packages,
+    TaskKind::Updates,
+    TaskKind::Logs,
+];
+
+/// Create one default task per kind. Kinds added in later versions are seeded
+/// once on existing installations as well; deleted tasks are not recreated.
+/// Seeded kinds are tracked in the setting `seeded_kinds`.
 pub async fn seed_default_tasks(pool: &PgPool) -> anyhow::Result<()> {
-    let seeded: Option<(Value,)> = sqlx::query_as("SELECT value FROM settings WHERE key = 'seeded'")
+    let tracked: Option<(Value,)> = sqlx::query_as("SELECT value FROM settings WHERE key = 'seeded_kinds'")
         .fetch_optional(pool)
         .await?;
-    if seeded.is_some() {
+    let legacy: Option<(Value,)> =
+        sqlx::query_as("SELECT value FROM settings WHERE key = 'seeded'").fetch_optional(pool).await?;
+    let mut done: Vec<String> = match (&tracked, &legacy) {
+        (Some((v,)), _) => serde_json::from_value(v.clone()).unwrap_or_default(),
+        (None, Some(_)) => LEGACY_SEEDED.iter().map(|k| k.as_str().to_string()).collect(),
+        (None, None) => Vec::new(),
+    };
+    let todo: Vec<TaskKind> = TaskKind::ALL.into_iter().filter(|k| !done.iter().any(|d| d == k.as_str())).collect();
+    if todo.is_empty() && tracked.is_some() {
         return Ok(());
     }
+
     let mut tx = pool.begin().await?;
-    for kind in TaskKind::ALL {
+    for kind in &todo {
         let params = kind.sanitize_params(&Value::Null).map_err(anyhow::Error::msg)?;
         sqlx::query(
-            "INSERT INTO tasks (name, kind, description, parameters, interval_seconds)
-             VALUES ($1, $2, $3, $4, $5) ON CONFLICT (name) DO NOTHING",
+            "INSERT INTO tasks (name, kind, description, parameters, interval_seconds, periodic)
+             VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (name) DO NOTHING",
         )
         .bind(kind.label())
         .bind(kind.as_str())
         .bind(kind.description())
         .bind(params)
         .bind(kind.seed_interval())
+        .bind(kind.seed_periodic())
         .execute(&mut *tx)
         .await?;
+        done.push(kind.as_str().to_string());
     }
-    sqlx::query("INSERT INTO settings (key, value) VALUES ('seeded', 'true'::jsonb)").execute(&mut *tx).await?;
+    for (key, value) in [("seeded_kinds", serde_json::json!(done)), ("seeded", serde_json::json!(true))] {
+        sqlx::query("INSERT INTO settings (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value")
+            .bind(key)
+            .bind(value)
+            .execute(&mut *tx)
+            .await?;
+    }
     tx.commit().await?;
-    tracing::info!("seeded default tasks");
+    if !todo.is_empty() {
+        tracing::info!("seeded default tasks: {}", todo.iter().map(TaskKind::as_str).collect::<Vec<_>>().join(", "));
+    }
     Ok(())
 }
 

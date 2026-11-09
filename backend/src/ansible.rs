@@ -116,6 +116,17 @@ impl Runner {
     /// Run `playbook` (file name inside `playbook_dir`) against `target`.
     /// `params` must already be sanitized (see `TaskKind::sanitize_params`).
     pub async fn run(&self, playbook: &str, target: &Target, params: &Value) -> anyhow::Result<Outcome> {
+        self.run_with_timeout(playbook, target, params, self.timeout).await
+    }
+
+    /// Like `run`, with an explicit timeout (e.g. longer for server updates).
+    pub async fn run_with_timeout(
+        &self,
+        playbook: &str,
+        target: &Target,
+        params: &Value,
+        timeout: Duration,
+    ) -> anyhow::Result<Outcome> {
         let playbook_path = self.playbook_dir.join(playbook);
         anyhow::ensure!(playbook_path.is_file(), "playbook not found: {}", playbook_path.display());
         let playbook_path = playbook_path.canonicalize()?;
@@ -180,7 +191,7 @@ impl Runner {
         // Kills the whole group if this future is dropped or times out before
         // ansible-playbook finished.
         let mut group = ProcessGroup::register(child.id());
-        let (exit_code, output) = match tokio::time::timeout(self.timeout, child.wait_with_output()).await {
+        let (exit_code, output) = match tokio::time::timeout(timeout, child.wait_with_output()).await {
             Ok(res) => {
                 group.disarm();
                 let out = res?;
@@ -199,7 +210,7 @@ impl Runner {
                     exit_code: None,
                     output: String::new(),
                     result: None,
-                    error: Some(format!("timed out after {}s", self.timeout.as_secs())),
+                    error: Some(format!("timed out after {}s", timeout.as_secs())),
                     workdir,
                 })
             }

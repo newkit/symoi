@@ -2,14 +2,17 @@ use super::ApiJson;
 use crate::{
     db::{self, SERVER_COLS},
     error::{AppError, AppResult},
-    models::{Server, ServerInput, ServerRow},
+    kinds::TaskKind,
+    models::{Server, ServerInput, ServerRow, TaskRow},
     AppState,
 };
 use axum::{
+    body::Bytes,
     extract::{Path, State},
     http::StatusCode,
     Json,
 };
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 pub async fn list(State(st): State<AppState>) -> AppResult<Json<Vec<Server>>> {
@@ -123,13 +126,47 @@ pub async fn test(State(st): State<AppState>, Path(id): Path<i64>) -> AppResult<
     Ok(Json(json!({ "success": success, "message": message })))
 }
 
-pub async fn run_all(State(st): State<AppState>, Path(id): Path<i64>) -> AppResult<Json<Value>> {
+#[derive(Deserialize, Default)]
+struct RunBody {
+    /// Tasks to run; omitted = all enabled monitoring tasks of the server
+    /// (tasks that change the server, like updates, only run when selected).
+    task_ids: Option<Vec<i64>>,
+}
+
+pub async fn run_all(State(st): State<AppState>, Path(id): Path<i64>, body: Bytes) -> AppResult<Json<Value>> {
+    let body: RunBody = if body.iter().all(u8::is_ascii_whitespace) {
+        RunBody::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|e| AppError::BadRequest(format!("invalid body: {e}")))?
+    };
     let server = load(&st, id).await?;
     let tasks = db::task_rows(&st.pool).await?;
-    let queued = tasks
-        .into_iter()
-        .filter(|t| t.enabled && t.applies_to(server.id))
-        .filter(|t| st.executor.spawn(t.clone(), server.clone()))
-        .count();
+    let selected: Vec<TaskRow> = match body.task_ids {
+        None => tasks
+            .into_iter()
+            .filter(|t| t.enabled && t.applies_to(server.id))
+            .filter(|t| !t.kind.parse::<TaskKind>().is_ok_and(|k| k.is_action()))
+            .collect(),
+        Some(ids) => {
+            if ids.is_empty() {
+                return Err(AppError::BadRequest("no tasks selected".into()));
+            }
+            let mut out = Vec::new();
+            for tid in ids {
+                let t = tasks
+                    .iter()
+                    .find(|t| t.id == tid)
+                    .ok_or_else(|| AppError::NotFound(format!("task {tid} not found")))?;
+                if !t.applies_to(server.id) {
+                    return Err(AppError::BadRequest(format!("task '{}' is not assigned to this server", t.name)));
+                }
+                if !out.iter().any(|o: &TaskRow| o.id == t.id) {
+                    out.push(t.clone());
+                }
+            }
+            out
+        }
+    };
+    let queued = selected.into_iter().filter(|t| st.executor.spawn(t.clone(), server.clone())).count();
     Ok(Json(json!({ "queued": queued })))
 }

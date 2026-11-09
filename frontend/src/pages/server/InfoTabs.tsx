@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { Search } from "lucide-react";
 import { api } from "../../api/client";
-import type { OsInfoData, ResultPoint, UpdatesData } from "../../api/types";
+import type { OsInfoData, ResultPoint, UpdatesData, UpgradeData } from "../../api/types";
 import { useAsync } from "../../lib/useAsync";
 import { formatDateTime, formatDuration, relativeTime } from "../../lib/format";
 import { EmptyState, ErrorBox, Section, Spinner } from "../../components/ui";
@@ -130,7 +130,66 @@ export function PackagesTab({ serverId, detail }: TabProps) {
   );
 }
 
-export function UpdatesTab({ detail }: TabProps) {
+/** Result of the last "Update server" run. */
+function LastUpgrade({ detail }: TabProps) {
+  const u = detail.latest.upgrade as ResultPoint<UpgradeData> | undefined;
+  const [showAll, setShowAll] = useState(false);
+  if (!u) return null;
+  const d = u.data;
+  const rebootedSince = !!detail.latest.os_info && (detail.latest.os_info.data as OsInfoData).boot_id && (detail.latest.os_info.data as OsInfoData).boot_id !== d.boot_id;
+  const shown = showAll ? d.upgraded : d.upgraded.slice(0, 10);
+  return (
+    <Section title={`Last server update · ${relativeTime(u.collected_at)}`}>
+      <div className="flex flex-wrap gap-x-6 gap-y-1 text-sm">
+        <span>
+          <strong>{d.upgraded.length}</strong> package{d.upgraded.length === 1 ? "" : "s"} upgraded
+        </span>
+        {d.removed.length > 0 && (
+          <span>
+            <strong>{d.removed.length}</strong> removed
+          </span>
+        )}
+        <span>
+          <strong>{d.remaining}</strong> still outstanding
+        </span>
+        <span title={formatDateTime(u.collected_at)}>{d.pkg_mgr}</span>
+        {d.rebooted && <span className="text-emerald-700 dark:text-emerald-400">rebooted</span>}
+        {d.reboot_required && !rebootedSince && <span className="font-medium text-amber-600 dark:text-amber-400">reboot required</span>}
+        {d.reboot_required && rebootedSince && <span className="text-emerald-700 dark:text-emerald-400">rebooted since</span>}
+      </div>
+      {d.upgraded.length > 0 && (
+        <div className="mt-3">
+          <table className="table-base">
+            <thead>
+              <tr>
+                <th>Package</th>
+                <th>Version</th>
+                <th>Repository</th>
+              </tr>
+            </thead>
+            <tbody>
+              {shown.map((x) => (
+                <tr key={x.name}>
+                  <td className="font-mono text-xs">{x.name}</td>
+                  <td className="font-mono text-xs">{x.version}</td>
+                  <td className="text-xs text-zinc-500">{x.repo}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {d.upgraded.length > 10 && (
+            <button type="button" className="btn-ghost mt-2 text-xs" onClick={() => setShowAll((s) => !s)}>
+              {showAll ? "Show fewer" : `Show all ${d.upgraded.length}`}
+            </button>
+          )}
+        </div>
+      )}
+    </Section>
+  );
+}
+
+export function UpdatesTab(props: TabProps) {
+  const { detail } = props;
   const p = detail.latest.updates as ResultPoint<UpdatesData> | undefined;
   const [q, setQ] = useState("");
   const list = useMemo(() => {
@@ -139,13 +198,17 @@ export function UpdatesTab({ detail }: TabProps) {
   }, [p, q]);
   if (!p)
     return (
-      <Section>
-        <EmptyState title="No update information collected yet" />
-      </Section>
+      <div className="space-y-4">
+        <Section>
+          <EmptyState title="No update information collected yet" />
+        </Section>
+        <LastUpgrade {...props} />
+      </div>
     );
   const d = p.data;
   return (
     <div className="space-y-4">
+      <LastUpgrade {...props} />
       <Section title={`Upgradable packages (${d.upgradable.length}) · ${d.pkg_mgr} · checked ${relativeTime(p.collected_at)}`}>
         {d.upgradable.length === 0 ? (
           <EmptyState title="System is up to date" />

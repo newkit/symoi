@@ -1,7 +1,10 @@
 //! Pure status evaluation: latest collected data + settings => color + issues.
 
 use crate::{
-    kinds::{CpuData, DiskData, IoPressureData, LogsData, MemoryData, NetworkData, OsInfoData, TaskKind, UpdatesData},
+    kinds::{
+        CpuData, DiskData, IoPressureData, LogsData, MemoryData, NetworkData, OsInfoData, TaskKind, UpdatesData,
+        UpgradeData,
+    },
     settings::Settings,
 };
 use chrono::{DateTime, Utc};
@@ -193,6 +196,15 @@ pub fn evaluate(s: &Settings, input: &StatusInput) -> Evaluation {
         if errors > 0 {
             let files = logs.files.iter().filter(|f| f.error_count > 0).count();
             push(IssueSeverity::Warning, "logs", format!("{errors} error line(s) in {files} log file(s)"));
+        }
+    }
+
+    // last server update needs a reboot – until a new boot id is reported
+    if let Some(up) = get::<UpgradeData>(latest, TaskKind::Upgrade) {
+        let os_boot = get::<OsInfoData>(latest, TaskKind::OsInfo).map(|o| o.boot_id).unwrap_or_default();
+        let rebooted_since = !os_boot.is_empty() && !up.boot_id.is_empty() && os_boot != up.boot_id;
+        if up.reboot_required && !rebooted_since {
+            push(IssueSeverity::Warning, "upgrade", "Reboot required to complete the last server update".into());
         }
     }
 
@@ -431,5 +443,32 @@ mod tests {
             i.unreachable = Some("refused".into());
         });
         assert_eq!(e.status, StatusColor::Unknown);
+    }
+
+    fn upgrade(reboot_required: bool, boot_id: &str) -> Value {
+        json!({"pkg_mgr": "apt", "upgraded": [], "removed": [], "remaining": 0,
+               "reboot_required": reboot_required, "rebooted": false, "boot_id": boot_id})
+    }
+
+    fn os_info(boot_id: &str) -> Value {
+        json!({"distribution": "Debian", "version": "12", "major_version": "12", "release": "", "os_family": "Debian",
+               "kernel": "6.1", "architecture": "x86_64", "hostname": "h", "uptime_seconds": 5, "pkg_mgr": "apt",
+               "boot_id": boot_id})
+    }
+
+    #[test]
+    fn reboot_required_after_upgrade_until_reboot() {
+        // no reboot needed
+        assert_eq!(eval(one(TaskKind::Upgrade, upgrade(false, "a"))).status, StatusColor::Green);
+        // reboot needed, same boot
+        let e = eval(HashMap::from([(TaskKind::Upgrade, upgrade(true, "a")), (TaskKind::OsInfo, os_info("a"))]));
+        assert_eq!(e.status, StatusColor::Yellow);
+        assert_eq!(e.issues[0].category, "upgrade");
+        // rebooted since (new boot id) => fine
+        let e = eval(HashMap::from([(TaskKind::Upgrade, upgrade(true, "a")), (TaskKind::OsInfo, os_info("b"))]));
+        assert_eq!(e.status, StatusColor::Green);
+        // unknown boot id (old os_info data) => still warn
+        let e = eval(HashMap::from([(TaskKind::Upgrade, upgrade(true, "a")), (TaskKind::OsInfo, os_info(""))]));
+        assert_eq!(e.status, StatusColor::Yellow);
     }
 }

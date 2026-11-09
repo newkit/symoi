@@ -16,10 +16,11 @@ pub enum TaskKind {
     Packages,
     Updates,
     Logs,
+    Upgrade,
 }
 
 impl TaskKind {
-    pub const ALL: [TaskKind; 9] = [
+    pub const ALL: [TaskKind; 10] = [
         TaskKind::Cpu,
         TaskKind::Memory,
         TaskKind::IoPressure,
@@ -29,6 +30,7 @@ impl TaskKind {
         TaskKind::Packages,
         TaskKind::Updates,
         TaskKind::Logs,
+        TaskKind::Upgrade,
     ];
 
     pub fn as_str(&self) -> &'static str {
@@ -42,11 +44,36 @@ impl TaskKind {
             TaskKind::Packages => "packages",
             TaskKind::Updates => "updates",
             TaskKind::Logs => "logs",
+            TaskKind::Upgrade => "upgrade",
         }
     }
 
     pub fn playbook(&self) -> String {
         format!("{}.yml", self.as_str())
+    }
+
+    /// Tasks that change the server (instead of only collecting data). They
+    /// are never part of "run all" and the seeded task is not periodic.
+    pub fn is_action(&self) -> bool {
+        matches!(self, TaskKind::Upgrade)
+    }
+
+    pub fn category(&self) -> &'static str {
+        if self.is_action() {
+            "action"
+        } else if self.is_health() {
+            "health"
+        } else {
+            "status"
+        }
+    }
+
+    /// Run timeout for this kind; `None` = the configured RUN_TIMEOUT_SECS.
+    pub fn timeout(&self) -> Option<std::time::Duration> {
+        match self {
+            TaskKind::Upgrade => Some(std::time::Duration::from_secs(3600)),
+            _ => None,
+        }
     }
 
     pub fn is_health(&self) -> bool {
@@ -67,6 +94,7 @@ impl TaskKind {
             TaskKind::Packages => "Installed packages",
             TaskKind::Updates => "Outstanding updates",
             TaskKind::Logs => "Log files",
+            TaskKind::Upgrade => "Update server",
         }
     }
 
@@ -81,10 +109,16 @@ impl TaskKind {
             TaskKind::Packages => "List of installed packages (ansible package_facts).",
             TaskKind::Updates => "Upgradable packages and packages that can be auto-removed (apt/dnf/yum/zypper).",
             TaskKind::Logs => "Transfer log files and the systemd journal, store and analyze them for errors and warnings.",
+            TaskKind::Upgrade => "Install all outstanding package updates (apt/dnf/yum/zypper). Changes the server! Needs sudo/become or root. Optionally removes unneeded packages and reboots if required.",
         }
     }
 
     /// Default interval for seeded tasks (`None` = global default).
+    /// Whether the seeded default task runs periodically.
+    pub fn seed_periodic(&self) -> bool {
+        !self.is_action()
+    }
+
     pub fn seed_interval(&self) -> Option<i32> {
         match self {
             TaskKind::OsInfo | TaskKind::Packages | TaskKind::Updates | TaskKind::Logs => Some(3600),
@@ -115,6 +149,14 @@ impl TaskKind {
                     "Also collect journal entries with priority warning or higher."),
                 ParamSpec::new("journal_lines", "Journal lines", ParamType::Number, json!(2000),
                     "Number of most recent journal entries to collect."),
+            ],
+            TaskKind::Upgrade => vec![
+                ParamSpec::new("refresh_cache", "Refresh package cache", ParamType::Boolean, json!(true),
+                    "Refresh package metadata before upgrading."),
+                ParamSpec::new("autoremove", "Remove unneeded packages", ParamType::Boolean, json!(false),
+                    "Also remove packages that are no longer needed (autoremove)."),
+                ParamSpec::new("reboot_if_required", "Reboot if required", ParamType::Boolean, json!(false),
+                    "Reboot the server when the update requires it (e.g. new kernel)."),
             ],
             _ => vec![],
         }
@@ -160,6 +202,7 @@ impl TaskKind {
             TaskKind::Packages => norm::<PackagesData>(v),
             TaskKind::Updates => norm::<UpdatesData>(v),
             TaskKind::Logs => norm::<LogsPlaybookOutput>(v),
+            TaskKind::Upgrade => norm::<UpgradeData>(v),
         }
     }
 }
@@ -299,7 +342,7 @@ pub fn kind_infos() -> Vec<TaskKindInfo> {
         .map(|k| TaskKindInfo {
             kind: *k,
             label: k.label(),
-            category: if k.is_health() { "health" } else { "status" },
+            category: k.category(),
             description: k.description(),
             playbook: k.playbook(),
             params: k.params(),
@@ -386,6 +429,9 @@ pub struct OsInfoData {
     pub hostname: String,
     pub uptime_seconds: u64,
     pub pkg_mgr: String,
+    /// Changes with every boot (empty for data collected before 0.0.9).
+    #[serde(default)]
+    pub boot_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -419,6 +465,20 @@ pub struct UpdatesData {
     pub pkg_mgr: String,
     pub upgradable: Vec<UpdateEntry>,
     pub removable: Vec<String>,
+}
+
+/// Output of upgrade.yml.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct UpgradeData {
+    pub pkg_mgr: String,
+    pub upgraded: Vec<UpdateEntry>,
+    pub removed: Vec<String>,
+    /// Updates still outstanding afterwards.
+    pub remaining: usize,
+    /// A reboot is required and was not performed.
+    pub reboot_required: bool,
+    pub rebooted: bool,
+    pub boot_id: String,
 }
 
 /// Raw output of logs.yml (before the backend stores the files).
@@ -476,6 +536,30 @@ mod tests {
         for k in TaskKind::ALL {
             assert!(dir.join(k.playbook()).is_file(), "missing playbook {}", k.playbook());
         }
+    }
+
+    #[test]
+    fn upgrade_is_an_action_with_safe_defaults() {
+        assert!(TaskKind::Upgrade.is_action());
+        assert_eq!(TaskKind::Upgrade.category(), "action");
+        assert!(!TaskKind::Upgrade.seed_periodic());
+        assert!(TaskKind::ALL.iter().filter(|k| **k != TaskKind::Upgrade).all(|k| !k.is_action() && k.seed_periodic()));
+        assert_eq!(
+            TaskKind::Upgrade.sanitize_params(&Value::Null).unwrap(),
+            json!({"refresh_cache": true, "autoremove": false, "reboot_if_required": false})
+        );
+        assert!(TaskKind::Upgrade.timeout().unwrap() >= std::time::Duration::from_secs(3600));
+        let out = json!({"pkg_mgr": "apt", "upgraded": [{"name": "bash", "version": "5.2", "repo": "x"}],
+                         "removed": [], "remaining": 0, "reboot_required": true, "rebooted": false, "boot_id": "b"});
+        assert!(TaskKind::Upgrade.normalize_output(out).is_ok());
+    }
+
+    #[test]
+    fn os_info_without_boot_id_still_parses() {
+        let old = json!({"distribution": "Debian", "version": "12", "major_version": "12", "release": "bookworm",
+                         "os_family": "Debian", "kernel": "6.1", "architecture": "x86_64", "hostname": "h",
+                         "uptime_seconds": 5, "pkg_mgr": "apt"});
+        assert_eq!(TaskKind::OsInfo.normalize_output(old).unwrap()["boot_id"], "");
     }
 
     #[test]

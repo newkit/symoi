@@ -131,7 +131,9 @@ impl Executor {
         let kind: TaskKind = task.kind.parse().map_err(anyhow::Error::msg)?;
         let params = kind.sanitize_params(&task.parameters).map_err(anyhow::Error::msg)?;
         let target = db::target_for(pool, server).await?;
-        let outcome = self.inner.runner.run(&kind.playbook(), &target, &params).await?;
+        let runner = &self.inner.runner;
+        let timeout = kind.timeout().map_or(runner.timeout, |t| t.max(runner.timeout));
+        let outcome = runner.run_with_timeout(&kind.playbook(), &target, &params, timeout).await?;
         if !outcome.success {
             let err = outcome.error.clone().unwrap_or_else(|| "unknown error".into());
             return Ok((outcome.output, Err((outcome.unreachable, err))));
@@ -151,7 +153,28 @@ impl Executor {
             .bind(&data)
             .execute(pool)
             .await?;
+        if kind == TaskKind::Upgrade {
+            self.refresh_after_upgrade(server).await;
+        }
         Ok((outcome.output, Ok(())))
+    }
+
+    /// After a server update the collected package data is outdated: queue the
+    /// updates, packages and OS info tasks of this server right away.
+    async fn refresh_after_upgrade(&self, server: &ServerRow) {
+        let follow_up = [TaskKind::Updates, TaskKind::Packages, TaskKind::OsInfo];
+        match db::task_rows(&self.inner.pool).await {
+            Ok(tasks) => {
+                for t in tasks.into_iter().filter(|t| {
+                    t.enabled
+                        && t.applies_to(server.id)
+                        && t.kind.parse::<TaskKind>().is_ok_and(|k| follow_up.contains(&k))
+                }) {
+                    self.spawn(t, server.clone());
+                }
+            }
+            Err(e) => tracing::warn!("could not queue follow-up tasks after upgrade: {e}"),
+        }
     }
 
     /// Read the fetched log files, analyze and store them.

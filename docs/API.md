@@ -10,7 +10,8 @@ The TypeScript types below are the contract between backend (Rust/serde) and fro
 // ---------- common ----------
 export type TaskKind =
   | "cpu" | "memory" | "io_pressure" | "disk" | "network"   // health
-  | "os_info" | "packages" | "updates" | "logs";             // status
+  | "os_info" | "packages" | "updates" | "logs"              // status
+  | "upgrade";                                               // action: changes the server
 
 export type StatusColor = "green" | "yellow" | "red" | "unknown";
 
@@ -67,7 +68,9 @@ export interface ServerInput {
 // PUT    /api/servers/:id       body ServerInput -> Server
 // DELETE /api/servers/:id       -> 204 (cascades results/runs/logs)
 // POST   /api/servers/:id/test  -> { success: boolean; message: string }  (ansible ping, synchronous)
-// POST   /api/servers/:id/run   -> { queued: number }  (run every task applicable to this server now)
+// POST   /api/servers/:id/run   body { task_ids?: number[] } -> { queued: number }
+//        without task_ids: all enabled monitoring tasks of the server (never "action" tasks such as upgrade);
+//        with task_ids: exactly these tasks (each must be assigned to the server; 400 otherwise)
 
 // ---------- Tasks ----------
 export interface TaskParamSpec {
@@ -80,7 +83,7 @@ export interface TaskParamSpec {
 export interface TaskKindInfo {
   kind: TaskKind;
   label: string;            // "CPU load"
-  category: "health" | "status";
+  category: "health" | "status" | "action";   // action = changes the server (never periodic by default, never in "run all")
   description: string;
   playbook: string;         // "cpu.yml"
   params: TaskParamSpec[];  // may be empty
@@ -148,11 +151,13 @@ export interface IoPressureData { available: boolean; some: PressureLine | null;
 export interface Filesystem { device: string; fstype: string; size_kb: number; used_kb: number; available_kb: number; used_percent: number; mount: string }
 export interface DiskData { filesystems: Filesystem[] }
 export interface NetworkData { target: string; transmitted: number; received: number; packet_loss_percent: number; rtt_avg_ms: number | null; reachable: boolean; port: number | null; port_open: boolean | null }
-export interface OsInfoData { distribution: string; version: string; major_version: string; release: string; os_family: string; kernel: string; architecture: string; hostname: string; uptime_seconds: number; pkg_mgr: string }
+export interface OsInfoData { distribution: string; version: string; major_version: string; release: string; os_family: string; kernel: string; architecture: string; hostname: string; uptime_seconds: number; pkg_mgr: string; boot_id?: string }
 export interface Package { name: string; version: string; arch: string }
 export interface PackagesData { count: number; packages: Package[] }
 export interface UpdateEntry { name: string; version: string; repo: string }
 export interface UpdatesData { pkg_mgr: string; upgradable: UpdateEntry[]; removable: string[] }
+// result of the "Update server" task; reboot_required = reboot needed and not performed
+export interface UpgradeData { pkg_mgr: string; upgraded: UpdateEntry[]; removed: string[]; remaining: number; reboot_required: boolean; rebooted: boolean; boot_id: string }
 export interface LogsData { files: { path: string; exists: boolean; size: number; truncated: boolean; log_file_id: number | null; error: string | null; error_count: number; warning_count: number }[] }
 
 export interface ResultPoint<T = unknown> { id: number; collected_at: string; data: T }
@@ -260,6 +265,8 @@ export interface Settings {
 * `yellow` – any warning: thresholds above warn level, packet loss, upgradable
   or removable packages, errors found in log files.
 * `green` – otherwise.
+* After an "Update server" run that needs a reboot, a warning (`upgrade`) is shown until
+  `os_info` reports a different `boot_id`.
 
 Muted issues (category muted on the server, or `*` = all alarms muted) are still
 returned with `muted: true` but are ignored when computing the color.

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
-import { History, Pencil, Play, Plus, Trash2 } from "lucide-react";
+import { AlertTriangle, History, Pencil, Play, Plus, Trash2 } from "lucide-react";
 import { api, errorMessage } from "../api/client";
 import type { Server, Task, TaskInput, TaskKind, TaskKindInfo, TaskParamSpec } from "../api/types";
 import { useAsync } from "../lib/useAsync";
@@ -110,6 +110,8 @@ function TaskFormModal({
       // keep existing parameters when switching back to the task's saved kind
       params: ki ? paramsToForm(ki.params, task && task.kind === kind ? task.parameters : null) : {},
       name: x.name || (ki ? ki.label : ""),
+      // new tasks: periodic by default, except actions that change the server
+      periodic: task ? x.periodic : ki?.category !== "action",
     }));
     setParamErrors({});
   };
@@ -155,6 +157,7 @@ function TaskFormModal({
 
   const health = kinds.filter((k) => k.category === "health");
   const status = kinds.filter((k) => k.category === "status");
+  const actions = kinds.filter((k) => k.category === "action");
 
   return (
     <Modal
@@ -200,6 +203,15 @@ function TaskFormModal({
                   ))}
                 </optgroup>
               )}
+              {actions.length > 0 && (
+                <optgroup label="Actions (change the server)">
+                  {actions.map((k) => (
+                    <option key={k.kind} value={k.kind}>
+                      {k.label}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
             </select>
           </div>
           <div>
@@ -216,6 +228,15 @@ function TaskFormModal({
               Playbook: <code className="font-mono">{info.playbook}</code> · category {info.category}
             </div>
             <PlaybookViewer kind={info.kind} playbook={info.playbook} />
+          </div>
+        )}
+        {info?.category === "action" && (
+          <div className="flex items-start gap-2 rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-700/60 dark:bg-amber-900/20 dark:text-amber-200">
+            <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+            <span>
+              This task <strong>changes the server</strong>. It is never part of “run all”; run it from the server page
+              (Run tasks) or here. Only enable “Run periodically” if unattended changes are intended.
+            </span>
           </div>
         )}
         <div>

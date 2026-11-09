@@ -1,0 +1,145 @@
+---
+# Action: install all outstanding package updates ("update the server").
+# CHANGES THE SERVER. The seeded task is not periodic; it only runs when it
+# is selected explicitly. Needs root or sudo (enable "use sudo" on the server).
+# Supports apt (Debian/Ubuntu), dnf/dnf5/yum (RHEL/Fedora/...), zypper (SUSE).
+# Parameters: refresh_cache (bool), autoremove (bool), reboot_if_required (bool)
+# Output: {pkg_mgr, upgraded: [{name, version, repo}], removed: [name], remaining,
+#          reboot_required, rebooted, boot_id}
+- name: Update the server
+  hosts: all
+  gather_facts: true
+  gather_subset: [min]
+  vars:
+    mgr: "{{ ansible_facts.pkg_mgr | default('unknown') }}"
+    rpm_family: "{{ mgr in ['dnf', 'dnf5', 'yum'] }}"
+    rpm_cmd: "{{ 'yum' if mgr == 'yum' else 'dnf' }}"
+    priv: "{{ use_become | default(false) | bool }}"
+    # listing updates (shared include)
+    remote_timeout: 200
+    task_timeout: 240
+    # the upgrade itself may take long; the backend allows this run 1 hour
+    upgrade_timeout: 3000
+    upgrade_task_timeout: 3300
+  tasks:
+    # nothing is changed before this check
+    - name: Require root or sudo
+      ansible.builtin.fail:
+        msg: "Updating the server needs root privileges – enable 'use sudo' for this server (or log in as root)"
+      when: not (priv | bool) and (ansible_facts.user_uid | default(1) | int) != 0
+
+    - name: List outstanding updates (before)
+      ansible.builtin.import_tasks: includes/list_updates.yml
+
+    - name: Remember updates before the upgrade
+      ansible.builtin.set_fact:
+        symo_before: "{{ symo_updates }}"
+
+    # ---------------- upgrade ----------------
+    - name: Upgrade packages (apt)
+      ansible.builtin.command: >-
+        timeout {{ upgrade_timeout }} apt-get -y -q
+        -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold
+        dist-upgrade
+      environment: {DEBIAN_FRONTEND: noninteractive, LANG: C}
+      become: "{{ priv }}"
+      register: upg
+      changed_when: "'0 upgraded, 0 newly installed' not in upg.stdout"
+      timeout: "{{ upgrade_task_timeout }}"
+      when: mgr == 'apt' and symo_before.upgradable | length > 0
+
+    - name: Upgrade packages (dnf/yum)
+      ansible.builtin.command:
+        argv: [timeout, "{{ upgrade_timeout }}", "{{ rpm_cmd }}", -y, -q, upgrade]
+      environment: {LANG: C}
+      become: "{{ priv }}"
+      timeout: "{{ upgrade_task_timeout }}"
+      when: rpm_family | bool and symo_before.upgradable | length > 0
+
+    - name: Upgrade packages (zypper)
+      ansible.builtin.command: timeout {{ upgrade_timeout }} zypper -n -q update
+      environment: {LANG: C}
+      become: "{{ priv }}"
+      timeout: "{{ upgrade_task_timeout }}"
+      when: mgr == 'zypper' and symo_before.upgradable | length > 0
+
+    - name: Remove unneeded packages (apt)
+      ansible.builtin.command: timeout {{ upgrade_timeout }} apt-get -y -q autoremove
+      environment: {DEBIAN_FRONTEND: noninteractive, LANG: C}
+      become: "{{ priv }}"
+      timeout: "{{ upgrade_task_timeout }}"
+      when: mgr == 'apt' and (autoremove | default(false) | bool)
+
+    - name: Remove unneeded packages (dnf/yum)
+      ansible.builtin.command:
+        argv: [timeout, "{{ upgrade_timeout }}", "{{ rpm_cmd }}", -y, -q, autoremove]
+      environment: {LANG: C}
+      become: "{{ priv }}"
+      timeout: "{{ upgrade_task_timeout }}"
+      when: rpm_family | bool and (autoremove | default(false) | bool)
+
+    - name: List outstanding updates (after)
+      ansible.builtin.import_tasks: includes/list_updates.yml
+      vars:
+        symo_refresh: false
+
+    # ---------------- reboot ----------------
+    - name: Check for required reboot (apt)
+      ansible.builtin.stat:
+        path: /var/run/reboot-required
+      register: reboot_flag
+      when: mgr == 'apt'
+
+    # needs-restarting -r: rc 1 = reboot needed; zypper needs-rebooting: rc 102
+    - name: Check for required reboot (dnf/yum/zypper)
+      ansible.builtin.shell: >-
+        if [ "{{ mgr }}" = zypper ]; then zypper needs-rebooting >/dev/null 2>&1; rc=$?; [ $rc -eq 102 ] && exit 1 || exit 0;
+        elif command -v needs-restarting >/dev/null 2>&1; then needs-restarting -r >/dev/null 2>&1;
+        else {{ rpm_cmd }} needs-restarting -r >/dev/null 2>&1; fi
+      register: reboot_check
+      changed_when: false
+      failed_when: false
+      timeout: "{{ task_timeout }}"
+      when: mgr != 'apt'
+
+    - name: Determine whether a reboot is required
+      ansible.builtin.set_fact:
+        symo_reboot_needed: >-
+          {{ (reboot_flag.stat.exists | default(false)) if mgr == 'apt'
+             else ((reboot_check.rc | default(0)) == 1) }}
+
+    - name: Reboot
+      ansible.builtin.reboot:
+        reboot_timeout: 900
+        msg: "Reboot after package updates (SymoAI)"
+      become: "{{ priv }}"
+      register: reboot_result
+      when: symo_reboot_needed | bool and (reboot_if_required | default(false) | bool)
+
+    - name: Read boot id
+      ansible.builtin.command: cat /proc/sys/kernel/random/boot_id
+      register: boot_id
+      changed_when: false
+
+    - name: Build result
+      ansible.builtin.set_fact:
+        symo_result: >-
+          {%- set after = symo_updates.upgradable | map(attribute='name') | list -%}
+          {%- set after_rm = symo_updates.removable -%}
+          {%- set rebooted = reboot_result.rebooted | default(false) -%}
+          {{ {'pkg_mgr': mgr,
+              'upgraded': symo_before.upgradable | rejectattr('name', 'in', after) | list,
+              'removed': symo_before.removable | reject('in', after_rm) | list
+                         if (autoremove | default(false) | bool) else [],
+              'remaining': after | length,
+              'reboot_required': (symo_reboot_needed | bool) and not rebooted,
+              'rebooted': rebooted,
+              'boot_id': boot_id.stdout | trim} }}
+
+    - name: Write result
+      ansible.builtin.copy:
+        content: "{{ symo_result | to_json }}"
+        dest: "{{ output_file }}"
+        mode: "0600"
+      delegate_to: localhost
+      become: false

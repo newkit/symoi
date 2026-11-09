@@ -272,3 +272,64 @@ async fn failing_playbook_reports_error() {
     assert!(o.unreachable, "{}", o.output);
     assert!(o.error.unwrap().starts_with("unreachable:"));
 }
+
+#[tokio::test]
+async fn upgrade_playbook_refuses_without_privileges() {
+    if !ansible_available() {
+        return;
+    }
+    // Safety: never run the server update for real on the machine running the tests.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("running as root – skipping (would really update this machine)");
+        return;
+    }
+    let params = TaskKind::Upgrade.sanitize_params(&Value::Null).unwrap();
+    let o = runner().run(&TaskKind::Upgrade.playbook(), &Target::local(), &params).await.unwrap();
+    assert!(!o.success);
+    assert!(o.error.as_deref().unwrap_or("").contains("needs root privileges"), "{:?}", o.error);
+    // it stopped before listing or changing anything
+    assert!(!o.output.contains("List upgradable"), "{}", o.output);
+}
+
+/// Real server update against a disposable SSH server. Set
+/// SYMO_TEST_TARGET=host:port:user:password (sudo password = password), e.g.
+/// the container from `make target` (127.0.0.1:2222:symo:symo).
+#[tokio::test]
+async fn upgrade_playbook_on_test_target() {
+    let Ok(spec) = std::env::var("SYMO_TEST_TARGET") else {
+        eprintln!("SYMO_TEST_TARGET not set – skipping real upgrade test");
+        return;
+    };
+    if !ansible_available() {
+        return;
+    }
+    let parts: Vec<&str> = spec.splitn(4, ':').collect();
+    assert_eq!(parts.len(), 4, "SYMO_TEST_TARGET=host:port:user:password");
+    let target = Target {
+        host: parts[0].into(),
+        port: parts[1].parse().unwrap(),
+        user: parts[2].into(),
+        password: Some(parts[3].into()),
+        private_key: None,
+        use_become: true,
+        become_password: Some(parts[3].into()),
+        connection: None,
+    };
+    let params = TaskKind::Upgrade.sanitize_params(&json!({"autoremove": true})).unwrap();
+    let r = runner();
+    let o = r.run_with_timeout("upgrade.yml", &target, &params, Duration::from_secs(1800)).await.unwrap();
+    assert!(o.success, "{:?}\n{}", o.error, o.output);
+    let d: UpgradeData =
+        serde_json::from_value(TaskKind::Upgrade.normalize_output(o.result.unwrap()).unwrap()).unwrap();
+    eprintln!("upgraded {} package(s), reboot required: {}", d.upgraded.len(), d.reboot_required);
+    assert_eq!(d.remaining, 0, "all updates installed");
+    assert!(!d.rebooted, "reboot_if_required is off");
+    assert!(!d.boot_id.is_empty());
+
+    // a second run has nothing left to do
+    let o = r.run_with_timeout("upgrade.yml", &target, &params, Duration::from_secs(1800)).await.unwrap();
+    assert!(o.success, "{:?}", o.error);
+    let d2: UpgradeData = serde_json::from_value(o.result.unwrap()).unwrap();
+    assert!(d2.upgraded.is_empty());
+    assert_eq!(d2.boot_id, d.boot_id);
+}

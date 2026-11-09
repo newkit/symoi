@@ -1,9 +1,10 @@
 import { useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
-import { ArrowLeft, Pencil, Play, RefreshCw } from "lucide-react";
+import { ArrowLeft, Pencil, RefreshCw } from "lucide-react";
 import { api, errorMessage } from "../../api/client";
 import type { CpuData, DiskData, IoPressureData, MemoryData, Mute, MuteCategory, NetworkData, OsInfoData, ServerStatusDetail, Settings, StatusColor, UpdatesData } from "../../api/types";
 import { ActiveMutes, MuteMenu, UnmuteButton } from "../../components/Mute";
+import { RunTasksMenu } from "../../components/RunTasksMenu";
 import { MUTE_ALL, findMute, muteCategoryLabel, muteDurationLabel } from "../../lib/mute";
 import { useAsync } from "../../lib/useAsync";
 import { useThresholds } from "../../lib/settings";
@@ -127,21 +128,6 @@ export function ServerDetailPage() {
   const res = useAsync(() => api.serverStatus(serverId), [serverId], { refreshMs: 30_000, enabled: Number.isFinite(serverId) });
   const t = useThresholds();
   const toast = useToast();
-  const [running, setRunning] = useState(false);
-
-  const runAll = async () => {
-    setRunning(true);
-    try {
-      const r = await api.runServer(serverId);
-      toast.success(`Queued ${r.queued} task run${r.queued === 1 ? "" : "s"}`);
-      window.setTimeout(() => void res.reload(), 3000);
-    } catch (e) {
-      toast.error(errorMessage(e));
-    } finally {
-      setRunning(false);
-    }
-  };
-
   const [muting, setMuting] = useState(false);
   const mute = async (category: MuteCategory, seconds: number) => {
     setMuting(true);
@@ -207,9 +193,7 @@ export function ServerDetailPage() {
             {!d.mutes.some((m) => m.category === MUTE_ALL) && (
               <MuteMenu label="Mute all alarms" durations={t.mute_durations_seconds} onMute={(s) => void mute(MUTE_ALL, s)} disabled={muting} />
             )}
-            <button className="btn-primary" onClick={runAll} disabled={running}>
-              <Play className="size-4" /> {running ? "Queuing…" : "Run all tasks now"}
-            </button>
+            <RunTasksMenu serverId={serverId} serverName={d.server.name} onQueued={() => window.setTimeout(() => void res.reload(), 3000)} />
           </div>
         </div>
         {(d.issues.length > 0 || d.mutes.length > 0) && (

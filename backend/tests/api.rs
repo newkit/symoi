@@ -71,7 +71,10 @@ async fn api_end_to_end() {
     assert_eq!(s, StatusCode::NOT_FOUND);
     assert!(v["error"].is_string());
     let (_, kinds) = call(&app, "GET", "/api/task-kinds", None).await;
-    assert_eq!(kinds.as_array().unwrap().len(), 9);
+    assert_eq!(kinds.as_array().unwrap().len(), 10);
+    let upg = kinds.as_array().unwrap().iter().find(|k| k["kind"] == "upgrade").unwrap();
+    assert_eq!(upg["category"], "action");
+    assert_eq!(upg["playbook"], "upgrade.yml");
     let net = kinds.as_array().unwrap().iter().find(|k| k["kind"] == "network").unwrap();
     assert_eq!(net["category"], "health");
     assert_eq!(net["playbook"], "network.yml");
@@ -87,7 +90,10 @@ async fn api_end_to_end() {
     // ---- seeded tasks ----
     let (_, tasks) = call(&app, "GET", "/api/tasks", None).await;
     let tasks = tasks.as_array().unwrap().clone();
-    assert_eq!(tasks.len(), 9);
+    assert_eq!(tasks.len(), 10);
+    let upgrade_task = tasks.iter().find(|t| t["kind"] == "upgrade").unwrap().clone();
+    assert_eq!(upgrade_task["periodic"], false, "server updates are not run periodically by default");
+    assert_eq!(upgrade_task["parameters"]["reboot_if_required"], false);
     let cpu_task = tasks.iter().find(|t| t["kind"] == "cpu").unwrap();
     assert_eq!(cpu_task["periodic"], true);
     assert_eq!(cpu_task["interval_seconds"], Value::Null);
@@ -140,7 +146,7 @@ async fn api_end_to_end() {
     assert_eq!(web1["port"], 22);
     assert!(web1.get("password").is_none(), "password must never be returned");
     let (s, db1) = call(&app, "POST", "/api/servers", Some(json!({
-        "name": "db1", "hostname": "10.0.0.5", "port": 2222, "username": "admin",
+        "name": "db1", "hostname": "db1.invalid", "port": 2222, "username": "admin",
         "auth_method": "key", "ssh_key_id": key["id"]}))).await;
     assert_eq!(s, StatusCode::CREATED, "{db1}");
     assert_eq!(db1["has_password"], false);
@@ -364,6 +370,47 @@ async fn api_end_to_end() {
     let st = status_of(web1_id).await;
     assert!(st["issues"].as_array().unwrap().iter().all(|i| i["muted"] == false));
     assert!(st["mutes"].as_array().unwrap().is_empty());
+
+    // ---- run tasks on a server (db1.invalid never resolves: runs fail without network access) ----
+    let db1_id = db1["id"].as_i64().unwrap();
+    let upgrade_id = upgrade_task["id"].as_i64().unwrap();
+    let run = |body: Option<Value>| {
+        let app = app.clone();
+        async move { call(&app, "POST", &format!("/api/servers/{db1_id}/run"), body).await }
+    };
+    // no selection: all enabled monitoring tasks, never the server update
+    let enabled_monitoring = sqlx::query_as::<_, (i64,)>(
+        "SELECT count(*) FROM tasks WHERE enabled AND kind <> 'upgrade' AND (server_ids = '{}' OR $1 = ANY(server_ids))",
+    )
+    .bind(db1_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap()
+    .0;
+    let (s, v) = run(None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["queued"], enabled_monitoring, "{v}");
+    // explicit selection, including the update task
+    let (s, v) = run(Some(json!({"task_ids": [upgrade_id, upgrade_id]}))).await;
+    assert_eq!((s, v["queued"].as_i64()), (StatusCode::OK, Some(1)), "{v}");
+    assert_eq!(run(Some(json!({"task_ids": []}))).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(run(Some(json!({"task_ids": [999999]}))).await.0, StatusCode::NOT_FOUND);
+    let (_, only_web1) = call(&app, "POST", "/api/tasks",
+        Some(json!({"name": "web1 only", "kind": "cpu", "server_ids": [web1_id]}))).await;
+    let (s, v) = run(Some(json!({"task_ids": [only_web1["id"]]}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+
+    // ---- seeding on upgrade from <= 0.0.8 (only the flag `seeded`, 9 kinds) ----
+    // new kinds are added once, deleted tasks are not recreated
+    sqlx::query("DELETE FROM settings WHERE key = 'seeded_kinds'").execute(&pool).await.unwrap();
+    sqlx::query("DELETE FROM tasks WHERE kind IN ('upgrade', 'disk')").execute(&pool).await.unwrap();
+    db::seed_default_tasks(&pool).await.unwrap();
+    let kinds_now: Vec<(String, bool)> = sqlx::query_as("SELECT kind, periodic FROM tasks ORDER BY kind").fetch_all(&pool).await.unwrap();
+    assert!(kinds_now.iter().any(|(k, p)| k == "upgrade" && !p), "upgrade task added, not periodic");
+    assert!(!kinds_now.iter().any(|(k, _)| k == "disk"), "deleted task must not come back");
+    db::seed_default_tasks(&pool).await.unwrap();
+    let n: (i64,) = sqlx::query_as("SELECT count(*) FROM tasks WHERE kind = 'upgrade'").fetch_one(&pool).await.unwrap();
+    assert_eq!(n.0, 1, "seeding is idempotent");
 
     // ---- delete server cascades ----
     assert_eq!(call(&app, "DELETE", &format!("/api/servers/{web1_id}"), None).await.0, StatusCode::NO_CONTENT);

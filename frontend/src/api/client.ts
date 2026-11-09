@@ -93,7 +93,9 @@ export const api = {
   updateServer: (id: number, b: ServerInput) => put<Server>(`/servers/${id}`, b),
   deleteServer: (id: number) => del(`/servers/${id}`),
   testServer: (id: number) => post<{ success: boolean; message: string }>(`/servers/${id}/test`),
-  runServer: (id: number) => post<{ queued: number }>(`/servers/${id}/run`),
+  /** taskIds omitted: all enabled monitoring tasks (no actions such as server updates). */
+  runServer: (id: number, taskIds?: number[]) =>
+    post<{ queued: number }>(`/servers/${id}/run`, taskIds ? { task_ids: taskIds } : {}),
 
   // Task kinds / tasks
   listTaskKinds: () => get<TaskKindInfo[]>("/task-kinds"),

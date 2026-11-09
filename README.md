@@ -14,6 +14,7 @@ in a web UI with a green / yellow / red status per server.
 | Status | Installed packages | `packages.yml` |
 | Status | Upgradable + auto-removable packages (apt, dnf/dnf5/yum, zypper) | `updates.yml` |
 | Status | Log files + systemd journal, transferred, stored and analyzed for errors/warnings | `logs.yml` |
+| Action | **Update server**: install all outstanding updates, optionally autoremove and reboot if required | `upgrade.yml` |
 
 Every task kind is exactly one playbook in `ansible/playbooks/` that does that one job and
 writes its result as JSON on the controller. `ping.yml` is used by "Test connection".
@@ -163,10 +164,31 @@ make test
   skipped otherwise.
 * **Frontend** – vitest unit tests for formatters, status mapping, params, time ranges, logs.
 
+### Update server (action)
+
+The *Update server* task changes the server, so it is treated differently from the
+monitoring tasks: the seeded task is **not periodic** (it is added once to existing
+installations, too), it is never part of a run without explicit selection, and the UI asks
+for confirmation. It needs sudo ("use sudo" on the server) or a root login and stops before
+changing anything otherwise. Options: refresh package cache (default on), remove unneeded
+packages, reboot if required (default off). A run may take up to an hour. Afterwards the
+updates, packages and OS info tasks run immediately; if a reboot is required, the status
+shows a warning until the server reports a new boot id.
+
+On the server page, **Run tasks ▾** opens a list of the server's tasks: monitoring tasks are
+preselected, actions have to be ticked explicitly.
+
 `make target` starts a disposable Debian SSH server on `127.0.0.1:2222` (user/password
 `symo`/`symo`, sudo allowed) to try the app end-to-end. Note: inside rootless containers
 `ping` is not permitted, so the network task fails there with a clear message; use a TCP
-port check (`check_port`) or a real host.
+port check (`check_port`) or a real host. For testing the server update, build the target
+from an old point release so that updates are outstanding, and run the real upgrade test:
+
+```bash
+podman build --build-arg BASE=docker.io/library/debian:12.0-slim -t localhost/symoai-testtarget:outdated testenv
+podman run -d --rm --name symoai-target -p 127.0.0.1:2222:22 localhost/symoai-testtarget:outdated
+SYMO_TEST_TARGET=127.0.0.1:2222:symo:symo make test-backend
+```
 
 ## Troubleshooting
 

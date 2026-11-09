@@ -1,6 +1,6 @@
 ---
 # Status: OS vendor, version and patch level (kernel).
-# Output: {distribution, version, major_version, release, os_family, kernel, architecture, hostname, uptime_seconds, pkg_mgr}
+# Output: {distribution, version, major_version, release, os_family, kernel, architecture, hostname, uptime_seconds, pkg_mgr, boot_id}
 - name: Collect OS information
   hosts: all
   gather_facts: true
@@ -9,6 +9,12 @@
     - name: Read uptime
       ansible.builtin.command: cat /proc/uptime
       register: uptime
+      changed_when: false
+
+    # changes with every boot – lets the status detect a reboot after an upgrade
+    - name: Read boot id
+      ansible.builtin.command: cat /proc/sys/kernel/random/boot_id
+      register: boot_id
       changed_when: false
 
     - name: Build result
@@ -23,7 +29,8 @@
               'architecture': ansible_facts.architecture | default(''),
               'hostname': ansible_facts.fqdn | default(ansible_facts.hostname | default('')),
               'uptime_seconds': uptime.stdout.split() | first | float | int,
-              'pkg_mgr': ansible_facts.pkg_mgr | default('unknown')} }}
+              'pkg_mgr': ansible_facts.pkg_mgr | default('unknown'),
+              'boot_id': boot_id.stdout | trim} }}
 
     - name: Write result
       ansible.builtin.copy:

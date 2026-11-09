@@ -25,6 +25,9 @@ for arg in "$@"; do
     esac
 done
 
+# Python dependencies installed by install-deps.sh (ansible-core)
+[[ -x "$ROOT/.venv/bin/ansible-playbook" ]] && export PATH="$ROOT/.venv/bin:$PATH"
+
 step() { printf '\n==> %s\n' "$*"; }
 need() { command -v "$1" >/dev/null 2>&1 || { echo "error: '$1' not found in PATH${2:+ ($2)}" >&2; exit 1; }; }
 

@@ -58,6 +58,19 @@ task per kind is created (all servers, periodic; packages / updates / OS info / 
 * Monitored servers: SSH + Python 3 (standard for Ansible). Optional `sudo` (enable
   "use sudo" on the server to read root-only logs such as `/var/log/messages`).
 
+Install everything with:
+
+```bash
+./install-deps.sh             # OS packages (dnf / apt / zypper, via sudo) + ansible-core into ./.venv
+./install-deps.sh --dry-run   # show what would be done;  --yes: no prompts
+./install-deps.sh --no-os     # only the Python part;     --no-python: only OS packages
+```
+
+The script ends with a version check. Debian 12 / Ubuntu 24.04 ship Rust and Node.js
+versions that are too old – install Rust with [rustup](https://rustup.rs) and Node.js ≥ 20
+from NodeSource there. All dependencies with versions are listed in `requirements.txt`;
+`run.sh` and `build.sh` use `./.venv` automatically.
+
 ## Running
 
 ```bash

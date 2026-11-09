@@ -26,6 +26,9 @@ for arg in "$@"; do
     esac
 done
 
+# Python dependencies installed by install-deps.sh (ansible-core)
+[[ -x "$ROOT/.venv/bin/ansible-playbook" ]] && export PATH="$ROOT/.venv/bin:$PATH"
+
 export DATABASE_URL="${DATABASE_URL:-postgres://symo:symo@127.0.0.1:55433/symoai}"
 export BIND_ADDR="${BIND_ADDR:-127.0.0.1:8080}"
 BACKEND_PORT="${BIND_ADDR##*:}"

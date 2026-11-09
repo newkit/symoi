@@ -1,6 +1,7 @@
 # SymoAI dependencies
 #
-# Python (installable):  pip install -r requirements.txt
+# Install everything (OS packages + this file into ./.venv):  ./install-deps.sh
+# Python only (installable):  pip install -r requirements.txt
 # Everything else is listed as comments below for reference. The authoritative
 # lists for the application code are backend/Cargo.toml (+ Cargo.lock) and
 # frontend/package.json (+ package-lock.json); versions shown are those in use.

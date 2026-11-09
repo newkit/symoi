@@ -317,6 +317,24 @@ Servers can be members of any number of **server groups** (Servers page → *Ser
 in the server dialog). A whole group can run a selection of tasks at once, and the status
 dashboard filters by group.
 
+### Own playbooks
+
+Every task can run its own playbook, edited in the task dialog (YAML editor with syntax
+highlighting, *Check syntax* runs `ansible-playbook --syntax-check`):
+
+* **New tasks** start as kind **Custom playbook** with an empty editor (*Insert example* adds a
+  template). A custom playbook writes any JSON object to `{{ output_file }}` on the controller;
+  optional keys `status` (`ok` / `warning` / `critical`) and `message` set the server status
+  (mute category `custom`), the rest is shown in the server's **Custom** tab – one entry per
+  custom task.
+* **Choosing a built-in kind** puts a copy of its playbook into the editor. Edits are stored
+  with the task (badge *own playbook* in the task list, *Reset to built-in* in the dialog); an
+  unchanged copy is stored as "built-in" and keeps following updates of the built-in playbook.
+  The result must keep the built-in structure (it is validated the same way); the helper
+  scripts (`files/…`) and includes are available to copies.
+
+The playbook is syntax-checked when the task is saved. See the security note below.
+
 ### Task targets
 
 A task runs on **all servers** (also servers added later), on selected **groups** and/or
@@ -409,3 +427,8 @@ same stubs (put on `PATH` through the test-only `symo_env` variable).
 * Task parameters are validated against a per-kind whitelist, so no arbitrary Ansible
   variables can be injected. The UI/API has **no authentication** – run it on a trusted
   network or behind an authenticating reverse proxy.
+* **Own playbooks** (`backend.custom_playbooks`, default `true`): whoever can use the UI can
+  store any playbook and so run any command on the monitored servers (with sudo if enabled)
+  **and on the Symoi host** (`delegate_to: localhost`, as the backend user). Set
+  `custom_playbooks: false` to allow only the built-in playbooks; tasks with a stored playbook
+  then fail instead of running it.

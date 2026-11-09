@@ -22,9 +22,10 @@ import { ContainersTab, VmsTab } from "./VirtTabs";
 import { FirewallTab, ProxmoxTab, WebserverTab } from "./ServiceTabs";
 import { TasksTab } from "./TasksTab";
 import { LvmTab, LxcTab } from "./LvmLxcTabs";
+import { CustomTab } from "./CustomTab";
 import { tabVisible } from "../../lib/tabs";
 
-export type TabId = "overview" | "cpu" | "memory" | "io" | "disk" | "disk_io" | "network" | "net_io" | "os" | "packages" | "updates" | "containers" | "vms" | "lxc" | "lvm" | "proxmox" | "firewall" | "web" | "logs" | "analysis" | "tasks" | "runs";
+export type TabId = "overview" | "cpu" | "memory" | "io" | "disk" | "disk_io" | "network" | "net_io" | "os" | "packages" | "updates" | "containers" | "vms" | "lxc" | "lvm" | "proxmox" | "firewall" | "web" | "custom" | "logs" | "analysis" | "tasks" | "runs";
 
 const TABS: { id: TabId; label: string }[] = [
   { id: "overview", label: "Overview" },
@@ -45,6 +46,7 @@ const TABS: { id: TabId; label: string }[] = [
   { id: "proxmox", label: "Proxmox VE" },
   { id: "firewall", label: "Firewall" },
   { id: "web", label: "Web server" },
+  { id: "custom", label: "Custom" },
   { id: "logs", label: "Logs" },
   { id: "analysis", label: "Analysis" },
   { id: "tasks", label: "Tasks" },
@@ -229,7 +231,7 @@ export function ServerDetailPage() {
   const d = res.data;
   const props: TabProps = { serverId, detail: d, t };
   // tabs for capabilities the server does not have (e.g. Proxmox, firewall, Linux-only data on BSD) are hidden
-  const tabs = TABS.filter((x) => tabVisible(x.id, d.server.capabilities, (k) => !!d.latest[k]));
+  const tabs = TABS.filter((x) => (x.id === "custom" ? (d.custom ?? []).length > 0 : tabVisible(x.id, d.server.capabilities, (k) => !!d.latest[k])));
   const tab: TabId = tabs.some((x) => x.id === requested) ? requested : "overview";
 
   return (
@@ -316,6 +318,7 @@ export function ServerDetailPage() {
       {tab === "proxmox" && <ProxmoxTab {...props} />}
       {tab === "firewall" && <FirewallTab {...props} />}
       {tab === "web" && <WebserverTab {...props} />}
+      {tab === "custom" && <CustomTab {...props} />}
       {tab === "logs" && <LogsTab {...props} />}
       {tab === "analysis" && <AnalysisTab {...props} />}
       {tab === "tasks" && <TasksTab {...props} />}

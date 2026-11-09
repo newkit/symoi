@@ -23,6 +23,15 @@ use tokio::process::Command;
 
 pub const HOST_ALIAS: &str = "target";
 
+/// Which playbook a run uses.
+#[derive(Debug, Clone, Copy)]
+pub enum Playbook<'a> {
+    /// built-in file in the playbook directory
+    File(&'a str),
+    /// a task's own playbook text
+    Inline(&'a str),
+}
+
 #[derive(Debug, Clone)]
 pub struct Target {
     pub host: String,
@@ -58,6 +67,8 @@ pub struct Runner {
     pub playbook_dir: PathBuf,
     pub timeout: Duration,
     pub host_key_checking: bool,
+    /// tasks may run their own playbook text (config backend.custom_playbooks)
+    pub custom_playbooks: bool,
 }
 
 #[derive(Debug)]
@@ -85,6 +96,7 @@ impl Runner {
             playbook_dir: c.playbook_dir.clone(),
             timeout: c.run_timeout,
             host_key_checking: c.host_key_checking,
+            custom_playbooks: c.custom_playbooks,
         }
     }
 
@@ -116,14 +128,14 @@ impl Runner {
     /// Run `playbook` (file name inside `playbook_dir`) against `target`.
     /// `params` must already be sanitized (see `TaskKind::sanitize_params`).
     pub async fn run(&self, playbook: &str, target: &Target, params: &Value) -> anyhow::Result<Outcome> {
-        self.run_inner(playbook, target, params, self.timeout, false).await
+        self.run_inner(Playbook::File(playbook), target, params, self.timeout, false).await
     }
 
     /// Like `run`, but never reuses an SSH connection another run left open
     /// (ControlPersist): for checks that must verify the given credentials
     /// (connection test, capability probe).
     pub async fn run_fresh(&self, playbook: &str, target: &Target, params: &Value) -> anyhow::Result<Outcome> {
-        self.run_inner(playbook, target, params, self.timeout, true).await
+        self.run_inner(Playbook::File(playbook), target, params, self.timeout, true).await
     }
 
     /// Like `run`, with an explicit timeout (e.g. longer for server updates).
@@ -134,23 +146,80 @@ impl Runner {
         params: &Value,
         timeout: Duration,
     ) -> anyhow::Result<Outcome> {
+        self.run_inner(Playbook::File(playbook), target, params, timeout, false).await
+    }
+
+    /// Run a built-in playbook file or a task's own playbook text.
+    pub async fn run_playbook(&self, playbook: Playbook<'_>, target: &Target, params: &Value, timeout: Duration) -> anyhow::Result<Outcome> {
         self.run_inner(playbook, target, params, timeout, false).await
+    }
+
+    /// Write a task's own playbook into `dir`, next to links to the built-in
+    /// helper directories (files/, includes/) so that copies of built-in
+    /// playbooks keep working.
+    async fn write_inline(&self, dir: &Path, content: &str) -> anyhow::Result<PathBuf> {
+        let path = dir.join("task-playbook.yml");
+        write_private(&path, content.as_bytes()).await?;
+        for sub in ["files", "includes"] {
+            let src = self.playbook_dir.join(sub);
+            if src.is_dir() {
+                tokio::fs::symlink(src.canonicalize()?, dir.join(sub)).await?;
+            }
+        }
+        Ok(path)
+    }
+
+    /// `ansible-playbook --syntax-check` of a playbook text (nothing runs on
+    /// any server). Err = the error message.
+    pub async fn syntax_check(&self, content: &str) -> Result<(), String> {
+        let check = async {
+            let workdir = tempfile::Builder::new().prefix("symo-check-").tempdir()?;
+            let path = self.write_inline(workdir.path(), content).await?;
+            let out = Command::new(&self.bin)
+                .arg("--syntax-check")
+                .arg("-i")
+                .arg("localhost,")
+                .arg(&path)
+                .current_dir(workdir.path())
+                .env("ANSIBLE_NOCOLOR", "1")
+                .env("ANSIBLE_DEPRECATION_WARNINGS", "0")
+                .env("ANSIBLE_RETRY_FILES_ENABLED", "0")
+                .stdin(Stdio::null())
+                .kill_on_drop(true)
+                .output();
+            let out = tokio::time::timeout(Duration::from_secs(60), out).await.context("syntax check timed out")??;
+            anyhow::Ok(out)
+        };
+        let out = check.await.map_err(|e| format!("{e:#}"))?;
+        if out.status.success() {
+            return Ok(());
+        }
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout));
+        let msg: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty() && !l.contains("[WARNING]")).collect();
+        Err(msg.join("\n").replace("task-playbook.yml", "playbook").chars().take(2000).collect())
     }
 
     async fn run_inner(
         &self,
-        playbook: &str,
+        playbook: Playbook<'_>,
         target: &Target,
         params: &Value,
         timeout: Duration,
         fresh_connection: bool,
     ) -> anyhow::Result<Outcome> {
-        let playbook_path = self.playbook_dir.join(playbook);
-        anyhow::ensure!(playbook_path.is_file(), "playbook not found: {}", playbook_path.display());
-        let playbook_path = playbook_path.canonicalize()?;
-
         let workdir = tempfile::Builder::new().prefix("symo-run-").tempdir()?;
         let dir = workdir.path();
+        let playbook_path = match playbook {
+            Playbook::File(name) => {
+                let p = self.playbook_dir.join(name);
+                anyhow::ensure!(p.is_file(), "playbook not found: {}", p.display());
+                p.canonicalize()?
+            }
+            Playbook::Inline(content) => {
+                anyhow::ensure!(self.custom_playbooks, "the task has its own playbook, but editing playbooks is disabled on this installation (backend.custom_playbooks)");
+                self.write_inline(dir, content).await?
+            }
+        };
         let out_dir = dir.join("out");
         tokio::fs::create_dir(&out_dir).await?;
 
@@ -383,7 +452,7 @@ mod tests {
     use super::*;
 
     fn runner(hkc: bool) -> Runner {
-        Runner { bin: "ansible-playbook".into(), playbook_dir: ".".into(), timeout: Duration::from_secs(5), host_key_checking: hkc }
+        Runner { bin: "ansible-playbook".into(), playbook_dir: ".".into(), timeout: Duration::from_secs(5), host_key_checking: hkc, custom_playbooks: true }
     }
 
     #[test]

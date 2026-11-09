@@ -180,6 +180,8 @@ pub struct TaskRow {
     /// runs on every server (except the excluded ones)
     pub all_servers: bool,
     pub excluded_server_ids: Vec<i64>,
+    /// own playbook text; None = the built-in playbook of the kind
+    pub playbook: Option<String>,
 }
 
 /// Task targets: all servers / listed servers / members of listed groups,
@@ -270,6 +272,8 @@ pub struct Task {
     pub server_ids: Vec<i64>,
     pub group_ids: Vec<i64>,
     pub excluded_server_ids: Vec<i64>,
+    /// own playbook text; null = the built-in playbook of the kind
+    pub playbook: Option<String>,
     pub periodic: bool,
     pub interval_seconds: Option<i32>,
     pub effective_interval_seconds: i32,
@@ -291,6 +295,8 @@ pub struct TaskInput {
     pub server_ids: Option<Vec<i64>>,
     pub group_ids: Option<Vec<i64>>,
     pub excluded_server_ids: Option<Vec<i64>>,
+    /// own playbook; omitted / null / identical to the built-in one = built-in
+    pub playbook: Option<String>,
     pub periodic: Option<bool>,
     pub interval_seconds: Option<i32>,
     pub enabled: Option<bool>,
@@ -417,7 +423,7 @@ mod tests {
             id: 1, name: "t".into(), kind: "cpu".into(), description: String::new(), parameters: serde_json::json!({}),
             server_ids: servers.to_vec(), group_ids: groups.to_vec(), periodic: true, interval_seconds: None,
             enabled: true, created_at: Utc::now(), updated_at: Utc::now(),
-            all_servers: servers.is_empty() && groups.is_empty(), excluded_server_ids: vec![],
+            all_servers: servers.is_empty() && groups.is_empty(), excluded_server_ids: vec![], playbook: None,
         }
     }
 

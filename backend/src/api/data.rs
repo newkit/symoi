@@ -32,6 +32,8 @@ pub struct ServerStatusDetail {
     #[serde(flatten)]
     base: ServerStatus,
     latest: BTreeMap<TaskKind, ResultPoint>,
+    /// latest result per custom task
+    custom: Vec<db::CustomResult>,
 }
 
 async fn load_server(st: &AppState, id: i64) -> AppResult<ServerRow> {
@@ -69,6 +71,7 @@ pub async fn server_status(State(st): State<AppState>, Path(id): Path<i64>) -> A
             mutes: d.mutes,
         },
         latest: d.latest.into_iter().collect(),
+        custom: d.custom,
     }))
 }
 

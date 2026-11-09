@@ -10,7 +10,7 @@ mod tasks;
 
 use crate::{error::AppError, AppState};
 use axum::{
-    extract::{rejection::JsonRejection, FromRequest},
+    extract::{rejection::JsonRejection, FromRequest, State},
     http::StatusCode,
     response::IntoResponse,
     routing::{delete, get, post, put},
@@ -37,8 +37,13 @@ async fn health() -> Json<serde_json::Value> {
     Json(json!({ "status": "ok", "version": env!("CARGO_PKG_VERSION") }))
 }
 
-async fn version() -> Json<serde_json::Value> {
-    Json(json!({ "name": env!("CARGO_PKG_NAME"), "version": env!("CARGO_PKG_VERSION") }))
+async fn version(State(st): State<AppState>) -> Json<serde_json::Value> {
+    Json(json!({
+        "name": env!("CARGO_PKG_NAME"),
+        "version": env!("CARGO_PKG_VERSION"),
+        // features of this installation the UI adapts to
+        "features": { "custom_playbooks": st.config.custom_playbooks },
+    }))
 }
 
 async fn api_not_found() -> impl IntoResponse {
@@ -78,6 +83,7 @@ pub fn api_router() -> Router<AppState> {
         .route("/tasks", get(tasks::list).post(tasks::create))
         .route("/tasks/{id}", get(tasks::get).put(tasks::update).delete(tasks::delete))
         .route("/tasks/{id}/run", post(tasks::run))
+        .route("/playbooks/check", post(tasks::check_playbook))
         // runs, status, settings
         .route("/runs", get(data::runs))
         .route("/runs/{id}", get(data::run))

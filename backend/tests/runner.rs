@@ -32,6 +32,7 @@ async fn timeout_kills_whole_process_group() {
         playbook_dir: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../ansible/playbooks"),
         timeout: Duration::from_secs(2),
         host_key_checking: false,
+        custom_playbooks: true,
     };
     let outcome = runner.run("cpu.yml", &Target::local(), &json!({})).await.unwrap();
     assert!(!outcome.success);
@@ -62,6 +63,7 @@ async fn kill_all_running_stops_active_runs() {
         playbook_dir: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../ansible/playbooks"),
         timeout: Duration::from_secs(120),
         host_key_checking: false,
+        custom_playbooks: true,
     };
     let run = tokio::spawn(async move { runner.run("cpu.yml", &Target::local(), &json!({})).await.unwrap() });
     // wait until the fake has started its child

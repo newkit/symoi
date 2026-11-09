@@ -34,7 +34,8 @@ pub struct PlaybookSource {
 pub async fn playbook(State(st): State<AppState>, Path(kind): Path<String>) -> AppResult<Json<PlaybookSource>> {
     let kind: TaskKind = kind.parse().map_err(AppError::NotFound)?;
     let Some(playbook) = kind.playbook_file() else {
-        return Err(AppError::NotFound(format!("{} runs inside the backend – there is no playbook", kind.label())));
+        let why = if kind == TaskKind::Custom { "has no built-in playbook (it is stored with each task)" } else { "runs inside the backend – there is no playbook" };
+        return Err(AppError::NotFound(format!("{} {why}", kind.label())));
     };
     let file = st.config.playbook_dir.join(&playbook);
     let content = tokio::fs::read_to_string(&file)
@@ -67,6 +68,7 @@ async fn to_api(st: &AppState, rows: Vec<TaskRow>) -> AppResult<Vec<Task>> {
             server_ids: r.server_ids,
             group_ids: r.group_ids,
             excluded_server_ids: r.excluded_server_ids,
+            playbook: r.playbook,
             periodic: r.periodic,
             interval_seconds: r.interval_seconds,
             enabled: r.enabled,
@@ -121,6 +123,62 @@ fn validate(input: &TaskInput) -> AppResult<Validated> {
     Ok(Validated { kind, params, targets: Targets { all_servers, server_ids, group_ids, excluded_server_ids } })
 }
 
+/// Maximum size of a task's own playbook.
+const MAX_PLAYBOOK_BYTES: usize = 256 * 1024;
+
+fn same_text(a: &str, b: &str) -> bool {
+    let norm = |s: &str| s.replace("\r\n", "\n").lines().map(str::trim_end).collect::<Vec<_>>().join("\n").trim().to_string();
+    norm(a) == norm(b)
+}
+
+/// The playbook to store: `None` = the built-in one (also when the text is an
+/// unchanged copy of it, so the task keeps getting updates); otherwise the
+/// syntax-checked text.
+async fn resolve_playbook(st: &AppState, kind: TaskKind, input: Option<&str>) -> AppResult<Option<String>> {
+    let text = input.map(str::to_string).filter(|t| !t.trim().is_empty());
+    let Some(text) = text else {
+        if kind == TaskKind::Custom {
+            return Err(AppError::BadRequest("the playbook is empty – a custom task needs a playbook".into()));
+        }
+        return Ok(None);
+    };
+    if let Some(file) = kind.playbook_file() {
+        let builtin = tokio::fs::read_to_string(st.config.playbook_dir.join(&file)).await.unwrap_or_default();
+        if same_text(&builtin, &text) {
+            return Ok(None);
+        }
+    } else if kind != TaskKind::Custom {
+        return Err(AppError::BadRequest(format!("{} runs inside the backend – it has no playbook", kind.label())));
+    }
+    if !st.config.custom_playbooks {
+        return Err(AppError::BadRequest("editing playbooks is disabled on this installation (backend.custom_playbooks)".into()));
+    }
+    if text.len() > MAX_PLAYBOOK_BYTES {
+        return Err(AppError::BadRequest(format!("the playbook is larger than {} KiB", MAX_PLAYBOOK_BYTES / 1024)));
+    }
+    st.executor.syntax_check(&text).await.map_err(|e| AppError::BadRequest(format!("playbook syntax error: {e}")))?;
+    Ok(Some(text))
+}
+
+#[derive(Deserialize)]
+pub struct CheckBody {
+    content: String,
+}
+
+/// POST /api/playbooks/check – syntax check of a playbook text (runs nothing).
+pub async fn check_playbook(State(st): State<AppState>, ApiJson(b): ApiJson<CheckBody>) -> AppResult<Json<Value>> {
+    if b.content.trim().is_empty() {
+        return Ok(Json(json!({ "ok": false, "message": "the playbook is empty" })));
+    }
+    if b.content.len() > MAX_PLAYBOOK_BYTES {
+        return Ok(Json(json!({ "ok": false, "message": format!("larger than {} KiB", MAX_PLAYBOOK_BYTES / 1024) })));
+    }
+    Ok(Json(match st.executor.syntax_check(&b.content).await {
+        Ok(()) => json!({ "ok": true, "message": "Syntax OK" }),
+        Err(e) => json!({ "ok": false, "message": e }),
+    }))
+}
+
 async fn check_targets(st: &AppState, t: &Targets) -> AppResult<()> {
     if !t.group_ids.is_empty() {
         let (n,): (i64,) = sqlx::query_as("SELECT count(*) FROM server_groups WHERE id = ANY($1)")
@@ -150,10 +208,11 @@ pub async fn create(
 ) -> AppResult<(StatusCode, Json<Task>)> {
     let v = validate(&input)?;
     check_targets(&st, &v.targets).await?;
+    let playbook = resolve_playbook(&st, v.kind, input.playbook.as_deref()).await?;
     let (id,): (i64,) = sqlx::query_as(
         "INSERT INTO tasks (name, kind, description, parameters, server_ids, periodic, interval_seconds, enabled, group_ids,
-                            all_servers, excluded_server_ids)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id",
+                            all_servers, excluded_server_ids, playbook)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING id",
     )
     .bind(input.name.trim())
     .bind(v.kind.as_str())
@@ -166,6 +225,7 @@ pub async fn create(
     .bind(&v.targets.group_ids)
     .bind(v.targets.all_servers)
     .bind(&v.targets.excluded_server_ids)
+    .bind(playbook)
     .fetch_one(&st.pool)
     .await?;
     Ok((StatusCode::CREATED, Json(one(&st, id).await?)))
@@ -178,10 +238,11 @@ pub async fn update(
 ) -> AppResult<Json<Task>> {
     let v = validate(&input)?;
     check_targets(&st, &v.targets).await?;
+    let playbook = resolve_playbook(&st, v.kind, input.playbook.as_deref()).await?;
     let r = sqlx::query(
         "UPDATE tasks SET name = $2, kind = $3, description = $4, parameters = $5, server_ids = $6,
                 periodic = $7, interval_seconds = $8, enabled = $9, group_ids = $10, all_servers = $11,
-                excluded_server_ids = $12, updated_at = now()
+                excluded_server_ids = $12, playbook = $13, updated_at = now()
          WHERE id = $1",
     )
     .bind(id)
@@ -196,6 +257,7 @@ pub async fn update(
     .bind(&v.targets.group_ids)
     .bind(v.targets.all_servers)
     .bind(&v.targets.excluded_server_ids)
+    .bind(playbook)
     .execute(&st.pool)
     .await?;
     if r.rows_affected() == 0 {

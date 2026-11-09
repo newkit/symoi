@@ -10,6 +10,8 @@ pub struct Config {
     pub run_timeout: Duration,
     pub host_key_checking: bool,
     pub ansible_playbook_bin: String,
+    /// tasks may carry their own (edited / custom) playbook
+    pub custom_playbooks: bool,
 }
 
 fn var(name: &str, default: &str) -> String {
@@ -29,6 +31,7 @@ impl Config {
             run_timeout: Duration::from_secs(var("RUN_TIMEOUT_SECS", "300").parse().unwrap_or(300)),
             host_key_checking: matches!(var("SYMO_HOST_KEY_CHECKING", "false").as_str(), "1" | "true" | "yes"),
             ansible_playbook_bin: var("ANSIBLE_PLAYBOOK", "ansible-playbook"),
+            custom_playbooks: !matches!(var("SYMO_CUSTOM_PLAYBOOKS", "true").as_str(), "0" | "false" | "no"),
         })
     }
 }

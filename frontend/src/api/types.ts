@@ -7,7 +7,8 @@ export type TaskKind =
   | "containers" | "libvirt" | "lxc" | "lvm"
   | "proxmox" | "pfsense" | "opnsense" | "webserver"         // only on servers with that capability
   | "upgrade" | "autoremove" | "cleanup" | "reboot"          // maintenance: changes the server
-  | "log_analysis";                                          // analyze: LLM, runs inside the backend
+  | "log_analysis"                                           // analyze: LLM, runs inside the backend
+  | "custom";                                                // own playbook (Task.playbook)
 
 export type TaskGroup = "monitoring" | "maintenance" | "analyze";
 
@@ -90,7 +91,7 @@ export interface TaskKindInfo {
   kind: TaskKind;
   label: string;            // "CPU load"
   group: TaskGroup;          // monitoring (default selection) | maintenance | analyze
-  category: "health" | "status" | "maintenance" | "analyze";
+  category: "health" | "status" | "maintenance" | "analyze" | "custom";
   changes_server: boolean;   // maintenance: explicit selection + confirmation, never periodic by default
   description: string;
   playbook: string | null;   // "cpu.yml"; null = runs inside the backend (log_analysis)
@@ -116,6 +117,7 @@ export interface Task {
   server_ids: number[];
   group_ids: number[];
   excluded_server_ids: number[];
+  playbook: string | null;           // own playbook (edited copy or custom); null = built-in playbook of the kind
   periodic: boolean;                 // default true
   interval_seconds: number | null;   // null = use default from settings
   effective_interval_seconds: number;
@@ -133,6 +135,7 @@ export interface TaskInput {
   server_ids?: number[];
   group_ids?: number[];
   excluded_server_ids?: number[];
+  playbook?: string | null;          // omitted / null / unchanged copy of the built-in one = built-in; syntax-checked
   periodic?: boolean;                // default true
   interval_seconds?: number | null;  // >= 30 or null
   enabled?: boolean;                 // default true
@@ -374,7 +377,8 @@ export interface MuteInput {
 // DELETE /api/mutes/:id -> 204
 
 // ---------- Version ----------
-export interface VersionInfo { name: string; version: string }
+export interface VersionInfo { name: string; version: string; features?: { custom_playbooks: boolean } }
+// POST /api/playbooks/check  body { content } -> { ok: boolean; message: string }   (ansible-playbook --syntax-check, runs nothing)
 // GET /api/version -> VersionInfo
 export interface StatusSummary {
   os: string | null;                    // "Fedora Linux 42"
@@ -415,7 +419,9 @@ export interface ServerStatus {
 }
 export interface ServerStatusDetail extends ServerStatus {
   latest: Partial<Record<TaskKind, ResultPoint>>;   // newest result per kind; packages data is reduced to { count }
+  custom: CustomResult[];                           // newest result per custom task running on the server
 }
+export interface CustomResult { task_id: number; task_name: string; id: number; collected_at: string; data: Record<string, unknown> }
 // GET /api/status            -> ServerStatus[]
 // GET /api/servers/:id/status -> ServerStatusDetail
 

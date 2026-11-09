@@ -33,6 +33,7 @@ fn runner() -> Runner {
         playbook_dir: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../ansible/playbooks"),
         timeout: Duration::from_secs(600),
         host_key_checking: false,
+        custom_playbooks: true,
     }
 }
 
@@ -940,4 +941,47 @@ fn detect_lvm_and_lxc() {
     std::fs::create_dir_all(root.path().join("sys/block/dm-1/dm")).unwrap();
     std::fs::write(root.path().join("sys/block/dm-1/dm/uuid"), "LVM-abcdef").unwrap();
     assert!(detect(with_stubs).contains(&"lvm".to_string()));
+}
+
+/// A task's own playbook: an edited copy of a built-in one still finds the
+/// helper scripts (files/), a custom one may write any JSON object.
+#[tokio::test]
+async fn inline_playbooks() {
+    if !ansible_available() {
+        return;
+    }
+    let r = runner();
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../ansible/playbooks");
+    let copy = std::fs::read_to_string(dir.join("os_info.yml")).unwrap().replace("Collect OS information", "Collect OS information (my copy)");
+    assert!(r.syntax_check(&copy).await.is_ok());
+    let o = r.run_playbook(symoi::ansible::Playbook::Inline(&copy), &Target::local(), &json!({}), Duration::from_secs(120)).await.unwrap();
+    assert!(o.success, "{:?}\n{}", o.error, o.output);
+    assert!(o.output.contains("(my copy)"), "the edited copy ran");
+    let os: OsInfoData = serde_json::from_value(TaskKind::OsInfo.normalize_output(o.result.unwrap()).unwrap()).unwrap();
+    assert!(os.capabilities.iter().any(|c| c == "linux"));
+
+    let custom = r#"- name: Count my files
+  hosts: all
+  gather_facts: false
+  tasks:
+    - ansible.builtin.command: uname -s
+      register: u
+      changed_when: false
+    - ansible.builtin.copy:
+        content: "{{ {'status': 'warning', 'message': 'kernel ' ~ u.stdout, 'value': 42} | to_json }}"
+        dest: "{{ output_file }}"
+        mode: "0600"
+      delegate_to: localhost
+"#;
+    let o = r.run_playbook(symoi::ansible::Playbook::Inline(custom), &Target::local(), &json!({}), Duration::from_secs(120)).await.unwrap();
+    assert!(o.success, "{:?}\n{}", o.error, o.output);
+    let d = TaskKind::Custom.normalize_output(o.result.unwrap()).unwrap();
+    assert_eq!((d["status"].as_str(), d["value"].as_i64()), (Some("warning"), Some(42)));
+    assert!(d["message"].as_str().unwrap().starts_with("kernel "));
+
+    let err = r.syntax_check("- hosts: all\n  tasks: [oops").await.unwrap_err();
+    assert!(!err.is_empty() && !err.contains("task-playbook.yml"), "{err}");
+    // switched off: inline playbooks are refused
+    let off = Runner { custom_playbooks: false, ..runner() };
+    assert!(off.run_playbook(symoi::ansible::Playbook::Inline(custom), &Target::local(), &json!({}), Duration::from_secs(30)).await.is_err());
 }

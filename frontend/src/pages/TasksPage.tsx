@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { lazy, Suspense, useEffect, useMemo, useState, type FormEvent } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { AlertTriangle, History, Pencil, Play, Plus, Sparkles, Trash2 } from "lucide-react";
 import { api, errorMessage } from "../api/client";
@@ -12,7 +12,10 @@ import { ConfirmDialog, Modal } from "../components/Modal";
 import { useToast } from "../components/Toast";
 import { EmptyState, ErrorBox, PageHeader, RunStatusBadge, Spinner, Toggle } from "../components/ui";
 import { RunsTable } from "../components/RunsTable";
-import { PlaybookViewer } from "../components/PlaybookViewer";
+import { CUSTOM_PLAYBOOK_EXAMPLE, sameText } from "../lib/playbooks";
+
+// CodeMirror is large: load the editor only when a playbook is shown
+const PlaybookEditor = lazy(() => import("../components/PlaybookEditor").then((m) => ({ default: m.PlaybookEditor })));
 
 function ParamInput({ spec, value, error, onChange }: { spec: TaskParamSpec; value: string | boolean; error?: string; onChange: (v: string | boolean) => void }) {
   const id = `p-${spec.key}`;
@@ -56,6 +59,82 @@ interface FormState {
   periodic: boolean;
   interval: string;
   enabled: boolean;
+  /** the task's playbook as edited (copy of the built-in one or custom) */
+  playbook: string;
+}
+
+/** Playbook editor of the task dialog: copy of the built-in playbook or a custom one. */
+function PlaybookSection({
+  kind,
+  value,
+  onChange,
+  builtin,
+  builtinName,
+  canEdit,
+  error,
+  check,
+  onCheck,
+}: {
+  kind: TaskKind;
+  value: string;
+  onChange: (v: string) => void;
+  builtin: string | null;
+  builtinName: string | null;
+  canEdit: boolean;
+  error: string | null;
+  check: { ok: boolean; message: string } | "pending" | null;
+  onCheck: () => void;
+}) {
+  const custom = kind === "custom";
+  const modified = !custom && builtin !== null && !sameText(builtin, value);
+  return (
+    <div>
+      <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
+        <span className="label mb-0 flex items-center gap-2">
+          Playbook
+          {!custom && builtin !== null && (
+            <span className={`rounded px-1.5 py-0.5 text-[10px] font-medium uppercase ${modified ? "bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300" : "bg-zinc-100 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400"}`}>
+              {modified ? "modified copy" : `built-in ${builtinName ?? ""}`}
+            </span>
+          )}
+        </span>
+        <span className="flex items-center gap-3 text-xs">
+          {custom && !value.trim() && canEdit && (
+            <button type="button" className="text-blue-600 hover:underline dark:text-blue-400" onClick={() => onChange(CUSTOM_PLAYBOOK_EXAMPLE)}>
+              Insert example
+            </button>
+          )}
+          {modified && canEdit && (
+            <button type="button" className="text-blue-600 hover:underline dark:text-blue-400" onClick={() => builtin !== null && onChange(builtin)}>
+              Reset to built-in
+            </button>
+          )}
+          <button type="button" className="inline-flex items-center gap-1 text-blue-600 hover:underline disabled:opacity-50 dark:text-blue-400" onClick={onCheck} disabled={check === "pending" || !value.trim()}>
+            {check === "pending" ? "Checking…" : "Check syntax"}
+          </button>
+        </span>
+      </div>
+      {error && <ErrorBox error={error} />}
+      {!custom && builtin === null && !error && !value ? (
+        <div className="text-sm text-zinc-500">Loading the built-in playbook…</div>
+      ) : (
+        <Suspense fallback={<div className="text-sm text-zinc-500">Loading editor…</div>}>
+          <PlaybookEditor value={value} onChange={onChange} readOnly={!canEdit} placeholder={custom ? "Write your Ansible playbook here (YAML) – or insert the example." : undefined} />
+        </Suspense>
+      )}
+      {check && check !== "pending" && (
+        <pre className={`mt-1 whitespace-pre-wrap break-words font-sans text-xs ${check.ok ? "text-emerald-700 dark:text-emerald-400" : "text-red-600 dark:text-red-400"}`}>{check.message}</pre>
+      )}
+      <p className="help">
+        {!canEdit
+          ? "Editing playbooks is disabled on this installation (backend.custom_playbooks in config.yaml)."
+          : custom
+            ? "The playbook must write a JSON object to {{ output_file }} on the controller (copy … delegate_to: localhost). Optional keys “status” (ok / warning / critical) and “message” set the server status; everything else is shown in the server’s Custom tab."
+            : "Edits are stored with this task; an unchanged copy keeps following the built-in playbook. The result must keep the structure of the built-in one. Helper scripts (files/…) are available."}{" "}
+        {canEdit && "Playbooks run with the privileges of Symoi – also on this host (delegate_to: localhost)."}
+      </p>
+    </div>
+  );
 }
 
 function TaskFormModal({
@@ -79,7 +158,8 @@ function TaskFormModal({
 }) {
   const toast = useToast();
   const init = (): FormState => {
-    const kind = task?.kind ?? "";
+    // new tasks start as a custom playbook with an empty editor
+    const kind: TaskKind | "" = task?.kind ?? (kinds.some((k) => k.kind === "custom") ? "custom" : "");
     const info = kinds.find((k) => k.kind === kind);
     return {
       name: task?.name ?? "",
@@ -93,19 +173,43 @@ function TaskFormModal({
       periodic: task?.periodic ?? true,
       interval: task?.interval_seconds != null ? String(task.interval_seconds) : "",
       enabled: task?.enabled ?? true,
+      playbook: task?.playbook ?? "",
     };
   };
   const [f, setF] = useState<FormState>(init);
   const [error, setError] = useState<string | null>(null);
   const [paramErrors, setParamErrors] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
+  // built-in playbook of the selected kind (to show "modified" and reset)
+  const [builtin, setBuiltin] = useState<{ kind: TaskKind; content: string } | null>(null);
+  const [pbError, setPbError] = useState<string | null>(null);
+  const [check, setCheck] = useState<{ ok: boolean; message: string } | "pending" | null>(null);
+  const version = useAsync(() => api.version(), []);
+  const canEdit = version.data?.features?.custom_playbooks !== false;
+
+  /** Load the built-in playbook of `kind`; `fill` = put a copy into the editor. */
+  const loadBuiltin = async (kind: TaskKind, fill: boolean) => {
+    setPbError(null);
+    try {
+      const src = await api.getPlaybook(kind);
+      setBuiltin({ kind, content: src.content });
+      if (fill) setF((x) => (x.kind === kind ? { ...x, playbook: src.content } : x));
+    } catch (e) {
+      setPbError(errorMessage(e));
+    }
+  };
 
   useEffect(() => {
-    if (open) {
-      setF(init());
-      setError(null);
-      setParamErrors({});
-    }
+    if (!open) return;
+    const st = init();
+    setF(st);
+    setError(null);
+    setParamErrors({});
+    setCheck(null);
+    setBuiltin(null);
+    const ki = kinds.find((k) => k.kind === st.kind);
+    // a task without its own playbook shows a copy of the built-in one
+    if (ki?.playbook) void loadBuiltin(ki.kind, !task?.playbook);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, task, kinds]);
 
@@ -114,6 +218,19 @@ function TaskFormModal({
 
   const changeKind = (kind: TaskKind | "") => {
     const ki = kinds.find((k) => k.kind === kind);
+    const edited = f.playbook.trim() !== "" && !(builtin && builtin.kind === f.kind && sameText(builtin.content, f.playbook));
+    if (ki?.playbook) {
+      // a copy of the built-in playbook – unless the user wants to keep their edits
+      if (!edited || window.confirm("Replace the edited playbook with the built-in playbook of this kind?")) {
+        setF((x) => ({ ...x, playbook: "" }));
+        void loadBuiltin(ki.kind, true);
+      } else {
+        void loadBuiltin(ki.kind, false);
+      }
+    } else if (kind !== "custom") {
+      setBuiltin(null);
+    }
+    setCheck(null);
     setF((x) => ({
       ...x,
       kind,
@@ -163,7 +280,10 @@ function TaskFormModal({
       periodic: f.periodic,
       interval_seconds: interval,
       enabled: f.enabled,
+      // the backend stores an unchanged copy of the built-in playbook as "built-in"
+      ...(info.playbook || f.kind === "custom" ? { playbook: f.playbook } : {}),
     };
+    if (f.kind === "custom" && !f.playbook.trim()) return setError("The playbook is empty");
     setSaving(true);
     setError(null);
     try {
@@ -179,6 +299,7 @@ function TaskFormModal({
   };
 
   const kindGroups: { label: string; kinds: TaskKindInfo[] }[] = [
+    { label: "Own playbook", kinds: kinds.filter((k) => k.category === "custom") },
     { label: "Monitoring – health", kinds: kinds.filter((k) => k.category === "health") },
     { label: "Monitoring – status", kinds: kinds.filter((k) => k.category === "status") },
     { label: "Maintenance (changes the server)", kinds: kinds.filter((k) => k.group === "maintenance") },
@@ -250,8 +371,30 @@ function TaskFormModal({
               )}{" "}
               · {groupLabel(info.group)}
             </div>
-            {info.playbook && <PlaybookViewer kind={info.kind} playbook={info.playbook} />}
           </div>
+        )}
+        {info && (info.playbook || info.kind === "custom") && (
+          <PlaybookSection
+            kind={info.kind}
+            value={f.playbook}
+            onChange={(v) => {
+              set("playbook", v);
+              setCheck(null);
+            }}
+            builtin={builtin && builtin.kind === info.kind ? builtin.content : null}
+            builtinName={info.playbook}
+            canEdit={canEdit}
+            error={pbError}
+            check={check}
+            onCheck={async () => {
+              setCheck("pending");
+              try {
+                setCheck(await api.checkPlaybook(f.playbook));
+              } catch (e) {
+                setCheck({ ok: false, message: errorMessage(e) });
+              }
+            }}
+          />
         )}
         {info?.group === "analyze" && (
           <div className="flex items-start gap-2 rounded-md border border-violet-300 bg-violet-50 p-3 text-sm text-violet-900 dark:border-violet-700/60 dark:bg-violet-900/20 dark:text-violet-200">
@@ -521,6 +664,11 @@ export function TasksPage() {
                       <div className="flex items-center gap-2 font-medium">
                         {t.name}
                         {!t.enabled && <span className="rounded bg-zinc-200 px-1.5 py-0.5 text-[10px] uppercase text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400">disabled</span>}
+                        {t.playbook !== null && t.kind !== "custom" && (
+                          <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] uppercase text-amber-800 dark:bg-amber-900/40 dark:text-amber-300" title="Runs an edited copy of the built-in playbook">
+                            own playbook
+                          </span>
+                        )}
                       </div>
                       <div className="text-xs text-zinc-500">
                         {k ? groupLabel(k.group) : ""} · {k?.label ?? t.kind}

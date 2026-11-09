@@ -31,6 +31,8 @@ pub enum TaskKind {
     Cleanup,
     Reboot,
     LogAnalysis,
+    /// user-written playbook (tasks.playbook), any JSON object as result
+    Custom,
 }
 
 /// Task groups: what a task is for (shown and selectable as a group in the UI).
@@ -46,7 +48,7 @@ pub enum TaskGroup {
 }
 
 impl TaskKind {
-    pub const ALL: [TaskKind; 24] = [
+    pub const ALL: [TaskKind; 25] = [
         TaskKind::Cpu,
         TaskKind::Memory,
         TaskKind::IoPressure,
@@ -71,6 +73,7 @@ impl TaskKind {
         TaskKind::Cleanup,
         TaskKind::Reboot,
         TaskKind::LogAnalysis,
+        TaskKind::Custom,
     ];
 
     pub fn as_str(&self) -> &'static str {
@@ -99,12 +102,20 @@ impl TaskKind {
             TaskKind::Autoremove => "autoremove",
             TaskKind::Reboot => "reboot",
             TaskKind::LogAnalysis => "log_analysis",
+            TaskKind::Custom => "custom",
         }
     }
 
     /// Playbook file; `None` for kinds that run inside the backend.
+    /// `None` for kinds that run inside the backend and for custom tasks
+    /// (their playbook is stored with the task).
     pub fn playbook_file(&self) -> Option<String> {
-        (!self.is_internal()).then(|| format!("{}.yml", self.as_str()))
+        (!self.is_internal() && *self != TaskKind::Custom).then(|| format!("{}.yml", self.as_str()))
+    }
+
+    /// A default task of this kind is created on first start.
+    pub fn seeded(&self) -> bool {
+        *self != TaskKind::Custom
     }
 
     pub fn playbook(&self) -> String {
@@ -135,6 +146,7 @@ impl TaskKind {
         match self.group() {
             TaskGroup::Maintenance => "maintenance",
             TaskGroup::Analyze => "analyze",
+            TaskGroup::Monitoring if *self == TaskKind::Custom => "custom",
             TaskGroup::Monitoring if self.is_health() => "health",
             TaskGroup::Monitoring => "status",
         }
@@ -227,6 +239,7 @@ impl TaskKind {
             TaskKind::Autoremove => "Remove unneeded packages",
             TaskKind::Reboot => "Reboot server",
             TaskKind::LogAnalysis => "Log analysis (LLM)",
+            TaskKind::Custom => "Custom playbook",
         }
     }
 
@@ -255,6 +268,7 @@ impl TaskKind {
             TaskKind::Autoremove => "Remove packages that are no longer needed (apt/dnf autoremove, zypper unneeded packages). Changes the server! Needs sudo/become or root.",
             TaskKind::Reboot => "Reboot the server and wait until it is back. Changes the server! Needs sudo/become or root. Optionally only if a reboot is required (e.g. after a kernel update).",
             TaskKind::LogAnalysis => "Let the configured LLM (Settings) analyze the log files collected in a period for suspicious or erroneous behavior. Uses already collected logs – no connection to the server; log lines are sent to the LLM provider.",
+            TaskKind::Custom => "Your own Ansible playbook. It must write a JSON object to {{ output_file }} on the controller (copy with delegate_to: localhost); optional keys \"status\" (ok / warning / critical) and \"message\" set the server status.",
             TaskKind::Upgrade => "Install all outstanding package updates (apt/dnf/yum/zypper). Changes the server! Needs sudo/become or root. Optionally removes unneeded packages and reboots if required.",
         }
     }
@@ -399,6 +413,7 @@ impl TaskKind {
             TaskKind::Autoremove => norm::<AutoremoveData>(v),
             TaskKind::Reboot => norm::<RebootData>(v),
             TaskKind::LogAnalysis => norm::<LogAnalysisData>(v),
+            TaskKind::Custom => norm::<CustomData>(v),
         }
     }
 }
@@ -1220,6 +1235,10 @@ pub struct CleanupData {
     pub steps: Vec<CleanupStep>,
 }
 
+/// Result of a custom playbook: any JSON object. `status` (ok / warning /
+/// critical) and `message` are evaluated when present.
+pub type CustomData = Map<String, Value>;
+
 /// Raw output of logs.yml (before the backend stores the files).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LogsPlaybookOutput {
@@ -1275,7 +1294,7 @@ mod tests {
         for k in TaskKind::ALL {
             match k.playbook_file() {
                 Some(f) => assert!(dir.join(&f).is_file(), "missing playbook {f}"),
-                None => assert!(k.is_internal()),
+                None => assert!(k.is_internal() || k == TaskKind::Custom),
             }
         }
     }
@@ -1386,6 +1405,16 @@ mod tests {
         let x = json!({"managers": [{"manager": "lxc", "available": true, "version": "5", "error": null, "containers": [
             {"name": "web", "type": "container", "state": "running", "autostart": true, "ipv4": ["10.0.3.10"], "memory_bytes": 1, "cpu_seconds": 1.5, "pid": 1}]}]});
         assert!(TaskKind::Lxc.normalize_output(x).is_ok());
+    }
+
+    #[test]
+    fn custom_kind() {
+        let k = TaskKind::Custom;
+        assert_eq!((k.group(), k.category(), k.playbook_file(), k.seeded()), (TaskGroup::Monitoring, "custom", None, false));
+        assert!(k.supported_by(None) && !k.is_action() && !k.is_internal());
+        assert_eq!(k.sanitize_params(&Value::Null).unwrap(), json!({}));
+        assert!(k.normalize_output(json!({"status": "warning", "message": "x", "anything": [1, 2]})).is_ok());
+        assert!(k.normalize_output(json!([1, 2])).is_err(), "must be an object");
     }
 
     #[test]

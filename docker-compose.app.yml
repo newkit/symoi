@@ -16,6 +16,7 @@ services:
       MAX_CONCURRENT_RUNS: ${MAX_CONCURRENT_RUNS:-8}
       RUN_TIMEOUT_SECS: ${RUN_TIMEOUT_SECS:-300}
       SYMO_HOST_KEY_CHECKING: ${SYMO_HOST_KEY_CHECKING:-false}
+      SYMO_CUSTOM_PLAYBOOKS: ${SYMO_CUSTOM_PLAYBOOKS:-true}
     depends_on:
       - db
     ports:

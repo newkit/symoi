@@ -20,7 +20,7 @@ pub const SERVER_SELECT: &str = "SELECT s.id, s.name, s.hostname, s.port, s.user
         s.capabilities \
      FROM servers s";
 pub const TASK_COLS: &str = "id, name, kind, description, parameters, server_ids, group_ids, periodic, interval_seconds, \
-                             enabled, created_at, updated_at, all_servers, excluded_server_ids";
+                             enabled, created_at, updated_at, all_servers, excluded_server_ids, playbook";
 
 pub async fn server_row(pool: &PgPool, id: i64) -> sqlx::Result<Option<ServerRow>> {
     sqlx::query_as(&format!("{SERVER_SELECT} WHERE s.id = $1"))
@@ -94,7 +94,8 @@ pub async fn seed_default_tasks(pool: &PgPool) -> anyhow::Result<()> {
         (None, Some(_)) => LEGACY_SEEDED.iter().map(|k| k.as_str().to_string()).collect(),
         (None, None) => Vec::new(),
     };
-    let todo: Vec<TaskKind> = TaskKind::ALL.into_iter().filter(|k| !done.iter().any(|d| d == k.as_str())).collect();
+    let todo: Vec<TaskKind> =
+        TaskKind::ALL.into_iter().filter(|k| k.seeded() && !done.iter().any(|d| d == k.as_str())).collect();
     if todo.is_empty() && tracked.is_some() {
         return Ok(());
     }
@@ -145,6 +146,18 @@ struct LatestRunRow {
     unreachable: bool,
     error: Option<String>,
     finished_at: Option<DateTime<Utc>>,
+    task_id: i64,
+    task_name: Option<String>,
+}
+
+/// Latest result of one custom task on a server.
+#[derive(Debug, Clone, serde::Serialize, sqlx::FromRow)]
+pub struct CustomResult {
+    pub task_id: i64,
+    pub task_name: String,
+    pub id: i64,
+    pub collected_at: DateTime<Utc>,
+    pub data: Value,
 }
 
 pub struct ServerStatusData {
@@ -152,6 +165,8 @@ pub struct ServerStatusData {
     pub last_contact: Option<DateTime<Utc>>,
     pub latest: HashMap<TaskKind, ResultPoint>,
     pub mutes: Vec<Mute>,
+    /// latest result per custom task that runs on the server
+    pub custom: Vec<CustomResult>,
 }
 
 pub const MUTE_COLS: &str = "id, server_id, category, muted_until, reason, created_at";
@@ -187,9 +202,12 @@ pub async fn server_status(pool: &PgPool, settings: &Settings, s: &ServerRow) ->
     }
 
     let runs: Vec<LatestRunRow> = sqlx::query_as(
-        "SELECT DISTINCT ON (kind) kind, status, unreachable, error, finished_at
-         FROM task_runs WHERE server_id = $1 AND status <> 'running'
-         ORDER BY kind, started_at DESC",
+        // one row per kind – and per task for custom playbooks
+        "SELECT DISTINCT ON (r.kind, CASE WHEN r.kind = 'custom' THEN r.task_id END)
+                r.kind, r.status, r.unreachable, r.error, r.finished_at, r.task_id, t.name AS task_name
+         FROM task_runs r LEFT JOIN tasks t ON t.id = r.task_id
+         WHERE r.server_id = $1 AND r.status <> 'running'
+         ORDER BY r.kind, CASE WHEN r.kind = 'custom' THEN r.task_id END, r.started_at DESC",
     )
     .bind(s.id)
     .fetch_all(pool)
@@ -207,10 +225,26 @@ pub async fn server_status(pool: &PgPool, settings: &Settings, s: &ServerRow) ->
     let unreachable = newest
         .filter(|r| r.status == "failed" && r.unreachable)
         .map(|r| r.error.clone().unwrap_or_else(|| "unreachable".into()));
+    // custom tasks that still run on this server
+    let custom_tasks: Vec<TaskRow> =
+        task_rows(pool).await?.into_iter().filter(|t| t.kind == "custom" && t.runs_on(s)).collect();
+    let failed_custom: HashSet<i64> = runs
+        .iter()
+        .filter(|r| r.kind == "custom" && r.status == "failed" && !r.unreachable)
+        .map(|r| r.task_id)
+        .collect();
     let failed_runs: Vec<(TaskKind, String)> = runs
         .iter()
         .filter(|r| r.status == "failed" && !r.unreachable)
-        .filter_map(|r| Some((r.kind.parse::<TaskKind>().ok()?, r.error.clone().unwrap_or_default())))
+        .filter(|r| r.kind != "custom" || custom_tasks.iter().any(|t| t.id == r.task_id))
+        .filter_map(|r| {
+            let err = r.error.clone().unwrap_or_default();
+            let err = match (&r.task_name, r.kind.as_str()) {
+                (Some(n), "custom") => format!("{n}: {err}"),
+                _ => err,
+            };
+            Some((r.kind.parse::<TaskKind>().ok()?, err))
+        })
         // a capability the server no longer has (e.g. nginx removed): its old
         // failures and data do not count
         .filter(|(k, _)| s.capabilities.is_none() || k.supported_by(s.capabilities.as_deref()))
@@ -221,6 +255,21 @@ pub async fn server_status(pool: &PgPool, settings: &Settings, s: &ServerRow) ->
     // is reported as an issue).
     let mutes = active_mutes(pool, Some(s.id)).await?;
     let muted: HashSet<String> = mutes.iter().map(|m| m.category.clone()).collect();
+
+    let custom: Vec<CustomResult> = sqlx::query_as::<_, CustomResult>(
+        "SELECT DISTINCT ON (r.task_id) r.task_id, t.name AS task_name, r.id, r.collected_at, r.data
+         FROM results r JOIN tasks t ON t.id = r.task_id
+         WHERE r.server_id = $1 AND r.kind = 'custom'
+         ORDER BY r.task_id, r.collected_at DESC",
+    )
+    .bind(s.id)
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .filter(|c| custom_tasks.iter().any(|t| t.id == c.task_id))
+    .collect();
+    let custom_status: Vec<(String, Value)> =
+        custom.iter().filter(|c| !failed_custom.contains(&c.task_id)).map(|c| (c.task_name.clone(), c.data.clone())).collect();
 
     let data: HashMap<TaskKind, Value> = latest
         .iter()
@@ -238,7 +287,9 @@ pub async fn server_status(pool: &PgPool, settings: &Settings, s: &ServerRow) ->
             failed_runs,
             latest: &data,
             muted: &muted,
+            custom: &custom_status,
         },
     );
-    Ok(ServerStatusData { evaluation, last_contact, latest, mutes })
+    latest.remove(&TaskKind::Custom); // per task in `custom`
+    Ok(ServerStatusData { evaluation, last_contact, latest, mutes, custom })
 }

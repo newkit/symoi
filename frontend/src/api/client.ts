@@ -107,6 +107,7 @@ export const api = {
   // Task kinds / tasks
   listTaskKinds: () => get<TaskKindInfo[]>("/task-kinds"),
   getPlaybook: (kind: TaskKind) => get<PlaybookSource>(`/task-kinds/${kind}/playbook`),
+  checkPlaybook: (content: string) => post<{ ok: boolean; message: string }>("/playbooks/check", { content }),
   listTasks: () => get<Task[]>("/tasks"),
   getTask: (id: number) => get<Task>(`/tasks/${id}`),
   createTask: (b: TaskInput) => post<Task>("/tasks", b),

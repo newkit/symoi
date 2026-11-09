@@ -2,7 +2,7 @@
 
 use crate::{
     analysis,
-    ansible::{Outcome, Runner, Target},
+    ansible::{Outcome, Playbook, Runner, Target},
     db,
     kinds::{LogsData, LogsDataFile, LogsPlaybookOutput, OsInfoData, TaskKind},
     llm, logs,
@@ -137,7 +137,13 @@ impl Executor {
         let target = db::target_for(pool, server).await?;
         let runner = &self.inner.runner;
         let timeout = kind.timeout().map_or(runner.timeout, |t| t.max(runner.timeout));
-        let outcome = runner.run_with_timeout(&kind.playbook(), &target, &params, timeout).await?;
+        let file = kind.playbook();
+        let playbook = match task.playbook.as_deref() {
+            Some(text) => Playbook::Inline(text),
+            None if kind == TaskKind::Custom => anyhow::bail!("custom task without a playbook"),
+            None => Playbook::File(&file),
+        };
+        let outcome = runner.run_playbook(playbook, &target, &params, timeout).await?;
         if !outcome.success {
             let err = outcome.error.clone().unwrap_or_else(|| "unknown error".into());
             return Ok((outcome.output, Err((outcome.unreachable, err))));
@@ -300,6 +306,11 @@ impl Executor {
         }
         let v = o.result.ok_or("the probe returned no result")?;
         serde_json::from_value(v).map_err(|e| format!("unexpected probe result: {e}"))
+    }
+
+    /// Syntax check of a playbook text (see `Runner::syntax_check`).
+    pub async fn syntax_check(&self, content: &str) -> Result<(), String> {
+        self.inner.runner.syntax_check(content).await
     }
 
     pub async fn test_connection(&self, target: &Target) -> (bool, String) {

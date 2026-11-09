@@ -38,6 +38,7 @@ async fn setup() -> Option<(Router, PgPool, Executor)> {
         run_timeout: Duration::from_secs(60),
         host_key_checking: false,
         ansible_playbook_bin: "ansible-playbook".into(),
+        custom_playbooks: true,
     };
     let executor = Executor::new(pool.clone(), Runner::from_config(&config), 2);
     let state = AppState { pool: pool.clone(), config: Arc::new(config), executor: executor.clone() };
@@ -73,7 +74,7 @@ async fn api_end_to_end() {
     assert_eq!(s, StatusCode::NOT_FOUND);
     assert!(v["error"].is_string());
     let (_, kinds) = call(&app, "GET", "/api/task-kinds", None).await;
-    assert_eq!(kinds.as_array().unwrap().len(), 24);
+    assert_eq!(kinds.as_array().unwrap().len(), 25);
     let ws = kinds.as_array().unwrap().iter().find(|k| k["kind"] == "webserver").unwrap();
     assert_eq!(ws["requires"], json!(["apache", "nginx"]));
     let cl = kinds.as_array().unwrap().iter().find(|k| k["kind"] == "cleanup").unwrap();
@@ -242,6 +243,36 @@ async fn api_end_to_end() {
     assert_eq!(call(&app, "PUT", &format!("/api/servers/{web1_id}/tasks/999999"), Some(json!({"runs": true}))).await.0, StatusCode::NOT_FOUND);
     assert_eq!(call(&app, "DELETE", &format!("/api/tasks/{tid}"), None).await.0, StatusCode::NO_CONTENT);
     assert_eq!(call(&app, "GET", &format!("/api/tasks/{tid}"), None).await.0, StatusCode::NOT_FOUND);
+
+    // ---- own playbooks ----
+    let (_, ver) = call(&app, "GET", "/api/version", None).await;
+    assert_eq!(ver["features"]["custom_playbooks"], true);
+    let custom_pb = "- hosts: all\n  gather_facts: false\n  tasks:\n    - ansible.builtin.copy:\n        content: '{\"status\": \"ok\"}'\n        dest: \"{{ output_file }}\"\n      delegate_to: localhost\n";
+    let (s, v) = call(&app, "POST", "/api/tasks", Some(json!({"name": "c0", "kind": "custom"}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "custom needs a playbook: {v}");
+    let (s, v) = call(&app, "POST", "/api/tasks", Some(json!({"name": "c1", "kind": "custom", "playbook": "- hosts: all\n  tasks: [oops"}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("syntax"), "{v}");
+    let (s, c) = call(&app, "POST", "/api/tasks", Some(json!({"name": "c2", "kind": "custom", "playbook": custom_pb}))).await;
+    assert_eq!(s, StatusCode::CREATED, "{c}");
+    assert_eq!(c["playbook"], custom_pb);
+    let builtin = std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../ansible/playbooks/cpu.yml")).unwrap();
+    let (s, t) = call(&app, "POST", "/api/tasks", Some(json!({"name": "cpu copy", "kind": "cpu", "playbook": format!("{builtin}\n\n")}))).await;
+    assert_eq!((s, t["playbook"].clone()), (StatusCode::CREATED, Value::Null), "unchanged copy = built-in");
+    let edited = builtin.replace("Collect", "Collect (edited)");
+    assert_ne!(edited, builtin);
+    let (s, t2) = call(&app, "PUT", &format!("/api/tasks/{}", t["id"]), Some(json!({"name": "cpu copy", "kind": "cpu", "playbook": edited}))).await;
+    assert_eq!((s, t2["playbook"].as_str()), (StatusCode::OK, Some(edited.as_str())), "{t2}");
+    let (s, v) = call(&app, "POST", "/api/tasks", Some(json!({"name": "la", "kind": "log_analysis", "playbook": custom_pb}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "internal kinds have no playbook: {v}");
+    let (_, chk) = call(&app, "POST", "/api/playbooks/check", Some(json!({"content": custom_pb}))).await;
+    assert_eq!(chk["ok"], true, "{chk}");
+    let (_, chk) = call(&app, "POST", "/api/playbooks/check", Some(json!({"content": "- hosts: all\n  tasks:\n    - nosuchmodule_xyz: {}\n"}))).await;
+    assert_eq!(chk["ok"], false, "{chk}");
+    assert_eq!(call(&app, "GET", "/api/task-kinds/custom/playbook", None).await.0, StatusCode::NOT_FOUND);
+    for id in [&c["id"], &t["id"]] {
+        assert_eq!(call(&app, "DELETE", &format!("/api/tasks/{id}"), None).await.0, StatusCode::NO_CONTENT);
+    }
 
     // ---- status ----
     let (_, all) = call(&app, "GET", "/api/status", None).await;

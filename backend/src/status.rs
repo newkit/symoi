@@ -96,6 +96,8 @@ pub struct StatusInput<'a> {
     pub latest: &'a HashMap<TaskKind, Value>,
     /// Actively muted issue categories (`MUTE_ALL` mutes everything).
     pub muted: &'a HashSet<String>,
+    /// Latest result of each custom task (task name, data).
+    pub custom: &'a [(String, Value)],
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -543,6 +545,18 @@ pub fn evaluate(s: &Settings, input: &StatusInput) -> Evaluation {
         }
     }
 
+    // custom playbooks: optional {"status": ok|warning|critical, "message": "..."}
+    for (name, data) in input.custom {
+        let status = data.get("status").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+        let msg = data.get("message").and_then(Value::as_str).map(|m| m.chars().take(200).collect::<String>());
+        let text = || format!("{name}: {}", msg.clone().unwrap_or_else(|| status.clone()));
+        match status.as_str() {
+            "critical" | "crit" | "error" => push(IssueSeverity::Critical, "custom", text()),
+            "warning" | "warn" => push(IssueSeverity::Warning, "custom", text()),
+            _ => {}
+        }
+    }
+
     for (kind, err) in &input.failed_runs {
         push(IssueSeverity::Warning, kind.as_str(), format!("Last {} run failed: {err}", kind.label()));
     }
@@ -600,6 +614,7 @@ mod tests {
             failed_runs: vec![],
             latest: &latest,
             muted: &muted,
+            custom: &[],
         };
         f(&mut input);
         evaluate(&Settings::default(), &input)
@@ -953,6 +968,30 @@ mod tests {
             "vgs": [{"name": "vg0", "size_bytes": 10, "free_bytes": 1, "pv_count": 1, "lv_count": 1, "snap_count": 0, "partial": partial, "exported": false, "attr": ""}],
             "pvs": [{"name": "/dev/sda2", "vg": "vg0", "size_bytes": 10, "free_bytes": 1, "missing": missing, "attr": ""}],
             "lvs": lvs})
+    }
+
+    #[test]
+    fn custom_playbook_status() {
+        let custom = vec![
+            ("Backup check".to_string(), json!({"status": "critical", "message": "last backup 3 days old"})),
+            ("Cert check".to_string(), json!({"status": "warning"})),
+            ("Plain".to_string(), json!({"anything": 1})),
+            ("Fine".to_string(), json!({"status": "ok", "message": "all good"})),
+        ];
+        let eval_custom = |custom: &[(String, Value)]| {
+            let (latest, muted) = (HashMap::new(), HashSet::new());
+            let now = Utc::now();
+            evaluate(&Settings::default(), &StatusInput {
+                enabled: true, now, last_contact: Some(now), unreachable: None, failed_runs: vec![],
+                latest: &latest, muted: &muted, custom,
+            })
+        };
+        let e = eval_custom(&custom);
+        assert_eq!(e.status, StatusColor::Red);
+        let msgs: Vec<_> = e.issues.iter().map(|i| (i.category.as_str(), i.message.as_str())).collect();
+        assert_eq!(msgs, vec![("custom", "Backup check: last backup 3 days old"), ("custom", "Cert check: warning")]);
+        let ok = vec![("Fine".to_string(), json!({"status": "ok"}))];
+        assert_eq!(eval_custom(&ok).status, StatusColor::Green);
     }
 
     #[test]

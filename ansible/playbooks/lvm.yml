@@ -1,27 +1,112 @@
 ---
 # Status: LVM – volume groups (size, free, partial), physical volumes (missing),
-# logical volumes (type, state, health, thin pool / snapshot usage)
-# (files/lvm.py, lvm2 report commands). Needs sudo/become or a root login.
+# logical volumes (type, state, health, thin pool / snapshot usage). Uses the
+# column output of the lvm2 report commands (also old lvm2 versions without
+# JSON reports). Needs sudo/become or a root login.
 # Output: {available, version, error, vgs, pvs, lvs}
 - name: Collect LVM status
   hosts: all
-  gather_facts: true
-  gather_subset: [min]
-  # test hook (stub commands on PATH); not settable through task parameters
-  environment: "{{ symo_env | default({}) }}"
+  gather_facts: false
+  environment: "{{ symo_tool_env }}"
+  become: "{{ use_become | default(false) | bool }}"
+  vars:
+    report_args: [--noheadings, --nosuffix, --units, b, --separator, "|", -o]
+    vg_fields: [vg_name, vg_size, vg_free, pv_count, lv_count, snap_count, vg_attr]
+    pv_fields: [pv_name, vg_name, pv_size, pv_free, pv_attr]
+    lv_fields: [vg_name, lv_name, lv_size, lv_attr, segtype, data_percent, metadata_percent, pool_lv, origin]
+    # lv_attr: (1) volume type, (5) state, (9) health – see lvs(8)
+    lv_types: {C: cache, m: mirrored, M: mirrored, o: origin, O: origin, r: raid, R: raid, s: snapshot, S: snapshot,
+               p: pvmove, v: virtual, i: image, I: image, l: log, c: conversion, V: thin, t: thin-pool,
+               T: thin-pool-data, e: metadata, d: vdo-pool, D: vdo-pool-data}
+    lv_states: {a: active, s: suspended, I: invalid snapshot, S: invalid suspended snapshot, m: snapshot merge failed,
+                M: suspended snapshot merge failed, d: mapped device present without tables,
+                i: mapped device present with inactive table, h: historical, c: check needed, X: unknown}
+    lv_health: {p: partial, r: refresh needed, m: mismatches exist, w: writemostly, X: unknown, M: metadata read only,
+                R: needs repair, F: failed, D: data space out, E: dm-writecache error}
   tasks:
-    - name: Run the LVM collector
-      ansible.builtin.script:
-        cmd: files/lvm.py
-        executable: "{{ ansible_facts.python.executable | default('python3') }}"
-      register: out
+    - name: Find the lvm2 tools
+      ansible.builtin.shell: command -v vgs && command -v pvs && command -v lvs
+      register: tools
       changed_when: false
-      timeout: 300
-      become: "{{ use_become | default(false) | bool }}"
+      failed_when: false
+
+    - name: LVM version
+      ansible.builtin.command: lvm version
+      register: version
+      changed_when: false
+      failed_when: false
+      when: tools.rc == 0
+
+    - name: Report volume groups, physical and logical volumes
+      ansible.builtin.command:
+        argv: "{{ [item.0] + report_args + [item.1 | join(',')] }}"
+      loop:
+        - [vgs, "{{ vg_fields }}"]
+        - [pvs, "{{ pv_fields }}"]
+        - [lvs, "{{ lv_fields }}"]
+      register: reports
+      changed_when: false
+      failed_when: false
+      timeout: 120
+      when: tools.rc == 0
+
+    - name: Build result
+      ansible.builtin.set_fact:
+        symo_result: >-
+          {%- macro rows(r, fields) -%}
+            {#- report lines as dicts; empty columns become none -#}
+            {%- set ns = namespace(rows=[]) -%}
+            {%- for line in r.stdout_lines if line | trim -%}
+              {%- set vals = (line | trim).split('|') | map('trim') | list -%}
+              {#- pairs (field, value); missing trailing columns are '' -#}
+              {%- set ns.rows = ns.rows + [fields | zip(vals + [''] * (fields | length)) | list] -%}
+            {%- endfor -%}
+            {{ ns.rows | to_json }}
+          {%- endmacro -%}
+          {%- macro attr(a, i) -%}{{ a[i] if a and a | length > i and a[i] != '-' else '' }}{%- endmacro -%}
+          {%- macro n(v) -%}{{ (v | int) if v not in [none, ''] and v | regex_search('^[\d.]+$') else '' }}{%- endmacro -%}
+          {%- set ns = namespace(error=none, vgs=[], pvs=[], lvs=[]) -%}
+          {%- if tools.rc == 0 -%}
+            {%- set bad = reports.results | rejectattr('rc', 'equalto', 0) | list -%}
+            {%- if bad -%}
+              {%- set msg = ((bad[0].stderr or bad[0].stdout) | trim).splitlines() | last | default('exit code ' ~ bad[0].rc) -%}
+              {%- set ns.error = (bad[0].item[0] ~ ': ' ~ msg)[:500] -%}
+            {%- else -%}
+              {%- for pairs in rows(reports.results[0], vg_fields) | from_json -%}
+                {%- set r = dict(pairs) -%}
+                {%- set a = r.vg_attr -%}
+                {%- set ns.vgs = ns.vgs + [{'name': r.vg_name, 'size_bytes': n(r.vg_size) | int if n(r.vg_size) else none,
+                     'free_bytes': n(r.vg_free) | int if n(r.vg_free) else none, 'pv_count': n(r.pv_count) | int,
+                     'lv_count': n(r.lv_count) | int, 'snap_count': n(r.snap_count) | int,
+                     'partial': attr(a, 3) == 'p', 'exported': attr(a, 2) == 'x', 'attr': a}] -%}
+              {%- endfor -%}
+              {%- for pairs in rows(reports.results[1], pv_fields) | from_json -%}
+                {%- set r = dict(pairs) -%}
+                {%- set ns.pvs = ns.pvs + [{'name': r.pv_name, 'vg': r.vg_name, 'size_bytes': n(r.pv_size) | int if n(r.pv_size) else none,
+                     'free_bytes': n(r.pv_free) | int if n(r.pv_free) else none, 'missing': attr(r.pv_attr, 2) == 'm', 'attr': r.pv_attr}] -%}
+              {%- endfor -%}
+              {%- for pairs in rows(reports.results[2], lv_fields) | from_json -%}
+                {%- set r = dict(pairs) -%}
+                {%- set a = r.lv_attr -%}
+                {%- set seg = r.segtype -%}
+                {%- set ns.lvs = ns.lvs + [{'vg': r.vg_name, 'name': r.lv_name, 'size_bytes': n(r.lv_size) | int if n(r.lv_size) else none,
+                     'type': lv_types[attr(a, 0)] if attr(a, 0) in lv_types else ('linear' if seg in ['linear', 'striped', ''] else seg),
+                     'segtype': seg, 'active': attr(a, 4) == 'a',
+                     'state': lv_states[attr(a, 4)] if attr(a, 4) in lv_states else (attr(a, 4) or 'inactive'),
+                     'health': lv_health[attr(a, 8)] if attr(a, 8) in lv_health else (attr(a, 8) or none),
+                     'data_percent': (r.data_percent | float | round(2)) if r.data_percent else none,
+                     'metadata_percent': (r.metadata_percent | float | round(2)) if r.metadata_percent else none,
+                     'pool': r.pool_lv or none, 'origin': r.origin or none, 'attr': a}] -%}
+              {%- endfor -%}
+            {%- endif -%}
+          {%- endif -%}
+          {{ {'available': tools.rc == 0,
+              'version': (version.stdout | default('') | regex_findall('LVM version:\s*(\S+)') | first | default(none)) if tools.rc == 0 else none,
+              'error': ns.error, 'vgs': ns.vgs, 'pvs': ns.pvs, 'lvs': ns.lvs} }}
 
     - name: Write result
       ansible.builtin.copy:
-        content: "{{ out.stdout | from_json | to_json }}"
+        content: "{{ symo_result | to_json }}"
         dest: "{{ output_file }}"
         mode: "0600"
       delegate_to: localhost

@@ -262,7 +262,7 @@ impl TaskKind {
             TaskKind::Proxmox => "Proxmox VE cluster: quorum, nodes, VMs and containers, storages and the last backup jobs (pvesh). Needs sudo/become or root. Only runs on Proxmox VE hosts.",
             TaskKind::Pfsense => "pfSense firewall: version, packet filter state and state table usage, rules, CARP, gateways (pfSsh.php) and services. Needs sudo/become or root. Only runs on pfSense.",
             TaskKind::Opnsense => "OPNsense firewall: version, packet filter state and state table usage, rules, CARP and gateways. Needs sudo/become or root. Only runs on OPNsense.",
-            TaskKind::Webserver => "Apache httpd and nginx: version, running/enabled, configuration test, listening ports, virtual hosts and TLS certificate expiry. Config test and certificates usually need sudo/become. Only runs where Apache or nginx is installed.",
+            TaskKind::Webserver => "Apache httpd and nginx: version, running/enabled, configuration test, listening ports, virtual hosts, TLS certificate expiry, the access and error logs (stored and analyzed like the log files) and usage statistics of the access logs (requests, status codes, traffic, clients, top paths). Config test, certificates and logs usually need sudo/become. Only runs where Apache or nginx is installed.",
             TaskKind::Cleanup => "Clear the package manager cache (apt/dnf/yum/zypper), vacuum the systemd journal and delete old files in /tmp and /var/tmp. Changes the server! Needs sudo/become or root.",
             TaskKind::Logs => "Transfer log files and the systemd journal, store and analyze them for errors and warnings.",
             TaskKind::Autoremove => "Remove packages that are no longer needed (apt/dnf autoremove, zypper unneeded packages). Changes the server! Needs sudo/become or root.",
@@ -328,6 +328,14 @@ impl TaskKind {
                     "Delete files in /tmp and /var/tmp not modified or accessed for N days (0 = keep temp files)."),
                 ParamSpec::new("dry_run", "Dry run", ParamType::Boolean, json!(false),
                     "Only report what would be freed, change nothing."),
+            ],
+            TaskKind::Webserver => vec![
+                ParamSpec::new("collect_logs", "Collect log files", ParamType::Boolean, json!(true),
+                    "Transfer the access and error logs (shown and analyzed in the Logs tab)."),
+                ParamSpec::new("log_max_bytes", "Max bytes per log file", ParamType::Number, json!(524288),
+                    "Only the last N bytes of each log file are transferred."),
+                ParamSpec::new("stats_lines", "Lines for usage statistics", ParamType::Number, json!(10000),
+                    "Usage statistics are computed from the newest N lines of each access log (1–1000000)."),
             ],
             TaskKind::Autoremove => vec![ParamSpec::new(
                 "purge", "Also remove configuration files", ParamType::Boolean, json!(false),
@@ -440,9 +448,14 @@ fn validate_value(key: &str, v: &Value) -> Result<(), String> {
                 return Err("ping_count must be between 1 and 100".into());
             }
         }
-        "max_bytes" => {
+        "stats_lines" => {
+            if !(1..=1_000_000).contains(&v.as_i64().unwrap_or(0)) {
+                return Err("stats_lines must be between 1 and 1000000".into());
+            }
+        }
+        "max_bytes" | "log_max_bytes" => {
             if !(1024..=50 * 1024 * 1024).contains(&v.as_i64().unwrap_or(0)) {
-                return Err("max_bytes must be between 1024 and 52428800".into());
+                return Err(format!("{key} must be between 1024 and 52428800"));
             }
         }
         "libvirt_uri" => {
@@ -1195,6 +1208,51 @@ pub struct WebCertificate {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CountedPath {
+    pub path: String,
+    pub requests: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CountedClient {
+    pub client: String,
+    pub requests: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct StatusCount {
+    pub code: String,
+    pub count: u64,
+}
+
+/// Usage statistics of the newest lines of one access log.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AccessLogUsage {
+    pub path: String,
+    /// lines read (stats_lines) / requests parsed from them
+    pub lines: u64,
+    pub requests: u64,
+    pub bytes: u64,
+    pub unique_clients: u64,
+    /// timestamps of the first / last analyzed request (log format)
+    pub first: Option<String>,
+    pub last: Option<String>,
+    pub period_seconds: Option<i64>,
+    /// "2xx" -> count, …
+    pub status_classes: std::collections::BTreeMap<String, u64>,
+    pub status_codes: Vec<StatusCount>,
+    pub top_paths: Vec<CountedPath>,
+    pub top_clients: Vec<CountedClient>,
+}
+
+impl AccessLogUsage {
+    /// share of 5xx responses in %
+    pub fn server_error_percent(&self) -> Option<f64> {
+        (self.requests > 0).then(|| self.status_classes.get("5xx").copied().unwrap_or(0) as f64 * 100.0 / self.requests as f64)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct WebServerInfo {
     /// apache | nginx
     pub software: String,
@@ -1209,12 +1267,40 @@ pub struct WebServerInfo {
     pub listen: Vec<String>,
     pub vhosts: Vec<String>,
     pub certificates: Vec<WebCertificate>,
+    /// log files of this web server that exist (empty for data before 0.0.25)
+    #[serde(default)]
+    pub access_logs: Vec<String>,
+    #[serde(default)]
+    pub error_logs: Vec<String>,
+    #[serde(default)]
+    pub usage: Vec<AccessLogUsage>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct WebserverData {
     /// installed web servers only
     pub servers: Vec<WebServerInfo>,
+    /// transferred log files; the playbook output carries `local_file`, the
+    /// stored result the reference into the log store (`log_file_id`)
+    #[serde(default)]
+    pub log_files: Vec<WebLogFile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WebLogFile {
+    pub path: String,
+    pub exists: bool,
+    pub size: u64,
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_file: Option<String>,
+    #[serde(default)]
+    pub log_file_id: Option<i64>,
+    pub error: Option<String>,
+    #[serde(default)]
+    pub error_count: i32,
+    #[serde(default)]
+    pub warning_count: i32,
 }
 
 // ---------------- cleanup ----------------
@@ -1436,7 +1522,16 @@ mod tests {
         for k in [TaskKind::Proxmox, TaskKind::Pfsense, TaskKind::Opnsense, TaskKind::Webserver] {
             assert_eq!((k.group(), k.category()), (TaskGroup::Monitoring, "status"));
             assert!(k.seed_periodic() && !k.is_action());
+        }
+        for k in [TaskKind::Proxmox, TaskKind::Pfsense, TaskKind::Opnsense] {
             assert_eq!(k.sanitize_params(&Value::Null).unwrap(), json!({}));
+        }
+        assert_eq!(
+            TaskKind::Webserver.sanitize_params(&Value::Null).unwrap(),
+            json!({"collect_logs": true, "log_max_bytes": 524288, "stats_lines": 10000})
+        );
+        for bad in [json!({"stats_lines": 0}), json!({"log_max_bytes": 10}), json!({"logs": true})] {
+            assert!(TaskKind::Webserver.sanitize_params(&bad).is_err(), "{bad}");
         }
         let p = json!({"available": true, "error": null, "version": "8.2.4", "node": "pve1", "cluster_name": null, "quorate": null,
             "nodes": [{"name": "pve1", "online": true, "cpu_percent": 5.0, "maxcpu": 8, "mem_bytes": 1, "maxmem_bytes": 2, "uptime_seconds": 3}],

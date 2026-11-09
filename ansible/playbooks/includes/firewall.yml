@@ -1,0 +1,193 @@
+---
+# Shared tasks of pfsense.yml / opnsense.yml (FreeBSD pf firewalls).
+# Needs the variable `flavor` (pfsense | opnsense); sets `symo_result`:
+#   {flavor, available, version, pf_enabled, states_current, states_limit, rules,
+#    carp: [...], gateways: [...] | null, services: [...] | null, errors: [...]}
+# Every part is optional: a missing command gives null values and a note in
+# "errors" instead of failing the whole collection.
+
+- name: Find the firewall commands
+  ansible.builtin.shell: |
+    for c in pfctl ifconfig opnsense-version pfSsh.php php pluginctl configctl; do
+      command -v "$c" >/dev/null 2>&1 && echo "$c"
+    done
+  register: fw_tools
+  changed_when: false
+  failed_when: false
+
+- name: Read the pfSense version
+  ansible.builtin.command:
+    argv: [cat, "{{ fw_root }}/etc/version", "{{ fw_root }}/etc/version.patch"]
+  register: fw_pfsense_version
+  changed_when: false
+  failed_when: false
+  when: flavor == 'pfsense'
+
+- name: Read the OPNsense version
+  ansible.builtin.command: opnsense-version -O
+  register: fw_opnsense_version
+  changed_when: false
+  failed_when: false
+  when: flavor == 'opnsense' and 'opnsense-version' in fw_tools.stdout_lines
+
+- name: Read the OPNsense version (text)
+  ansible.builtin.command: opnsense-version
+  register: fw_opnsense_version_text
+  changed_when: false
+  failed_when: false
+  when: flavor == 'opnsense' and 'opnsense-version' in fw_tools.stdout_lines and fw_opnsense_version.rc != 0
+
+- name: Determine the version
+  ansible.builtin.set_fact:
+    fw_version: >-
+      {%- if flavor == 'pfsense' -%}
+        {#- /etc/version + /etc/version.patch ("0" = no patch) – cat fails if one is missing -#}
+        {%- set lines = fw_pfsense_version.stdout_lines | default([]) | map('trim') | list -%}
+        {%- if lines and lines[0] -%}
+          {{ lines[0] ~ (('-p' ~ lines[1]) if lines | length > 1 and lines[1] not in ['', '0'] else '') }}
+        {%- endif -%}
+      {%- elif fw_opnsense_version.rc | default(1) == 0 -%}
+        {%- set j = fw_opnsense_version.stdout | from_json -%}
+        {{ j.product_version | default(j.CORE_VERSION | default('')) }}
+      {%- elif fw_opnsense_version_text.rc | default(1) == 0 -%}
+        {{ fw_opnsense_version_text.stdout | regex_findall('OPNsense\s+(\S+)') | first | default('') }}
+      {%- endif -%}
+
+- name: Query pf
+  ansible.builtin.command: "pfctl {{ item }}"
+  loop: [-si, -sm, -sr]
+  register: fw_pf
+  changed_when: false
+  failed_when: false
+  timeout: 60
+  when: fw_version != '' and 'pfctl' in fw_tools.stdout_lines
+
+- name: Query the interfaces (CARP)
+  ansible.builtin.command: ifconfig
+  register: fw_ifconfig
+  changed_when: false
+  failed_when: false
+  timeout: 60
+  when: fw_version != '' and 'ifconfig' in fw_tools.stdout_lines
+
+- name: Query the gateways (pfSense)
+  ansible.builtin.command: pfSsh.php playback gatewaystatus
+  register: fw_gw_pfsense
+  changed_when: false
+  failed_when: false
+  timeout: 60
+  when: fw_version != '' and flavor == 'pfsense' and 'pfSsh.php' in fw_tools.stdout_lines
+
+- name: Query the gateways (OPNsense)
+  ansible.builtin.command: pluginctl -r return_gateways_status
+  register: fw_gw_pluginctl
+  changed_when: false
+  failed_when: false
+  timeout: 60
+  when: fw_version != '' and flavor == 'opnsense' and 'pluginctl' in fw_tools.stdout_lines
+
+- name: Query the gateways (OPNsense, configctl)
+  ansible.builtin.command: configctl interface gateways status
+  register: fw_gw_configctl
+  changed_when: false
+  failed_when: false
+  timeout: 60
+  when: >-
+    fw_version != '' and flavor == 'opnsense' and 'configctl' in fw_tools.stdout_lines
+    and fw_gw_pluginctl.rc | default(1) != 0
+
+- name: Query the services (pfSense)
+  ansible.builtin.command:
+    argv:
+      - php
+      - -r
+      - >-
+        require_once("config.inc"); require_once("service-utils.inc"); $o = array();
+        foreach (get_services() as $s) { $o[] = array("name" => $s["name"],
+        "description" => isset($s["description"]) ? $s["description"] : "",
+        "running" => (bool) get_service_status($s)); } echo json_encode($o);
+  register: fw_services
+  changed_when: false
+  failed_when: false
+  timeout: 60
+  when: fw_version != '' and flavor == 'pfsense' and 'php' in fw_tools.stdout_lines
+
+- name: Build result
+  ansible.builtin.set_fact:
+    symo_result: >-
+      {%- macro lastline(r) -%}{{ (((r.stderr | default('')) or (r.stdout | default('')) or ('exit code ' ~ r.rc)) | trim).splitlines() | last }}{%- endmacro -%}
+      {%- macro num(t) -%}{{ (t | string) | regex_findall('[\d.]+') | first | default('') }}{%- endmacro -%}
+      {%- set ns = namespace(errors=[], pf_enabled=none, current=none, limit=none, rules=none, carp=[], iface=none, gateways=none, services=none) -%}
+      {%- set available = fw_version != '' -%}
+      {%- if available -%}
+        {%- if 'pfctl' not in fw_tools.stdout_lines -%}
+          {%- set ns.errors = ns.errors + ['pfctl not found'] -%}
+        {%- else -%}
+          {%- set si, sm, sr = fw_pf.results -%}
+          {%- if si.rc == 0 -%}
+            {%- set st = si.stdout | regex_findall('Status:\s*(\w+)') -%}
+            {%- set ns.pf_enabled = (st[0] | lower == 'enabled') if st else none -%}
+            {%- set cur = si.stdout | regex_findall('current entries\s+(\d+)') -%}
+            {%- set ns.current = (cur[0] | int) if cur else none -%}
+          {%- else -%}{%- set ns.errors = ns.errors + ['pfctl: ' ~ lastline(si)] -%}{%- endif -%}
+          {%- if sm.rc == 0 -%}
+            {%- set lim = sm.stdout | regex_findall('(?m)^states\s+hard limit\s+(\d+)') -%}
+            {%- set ns.limit = (lim[0] | int) if lim else none -%}
+          {%- else -%}{%- set ns.errors = ns.errors + ['pfctl: ' ~ lastline(sm)] -%}{%- endif -%}
+          {%- if sr.rc == 0 -%}
+            {%- set ns.rules = sr.stdout_lines | select('match', '.*\S') | list | length -%}
+          {%- else -%}{%- set ns.errors = ns.errors + ['pfctl: ' ~ lastline(sr)] -%}{%- endif -%}
+        {%- endif -%}
+        {#- ifconfig: "em0: flags=..." followed by "\tcarp: MASTER vhid 1 advbase 1 advskew 0" -#}
+        {%- for line in fw_ifconfig.stdout_lines | default([]) -%}
+          {%- set m = line | regex_findall('^(\S+):\s+flags=') -%}
+          {%- if m -%}{%- set ns.iface = m[0] -%}{%- endif -%}
+          {%- set c = line | regex_findall('carp:\s+(\w+)\s+vhid\s+(\d+)') | first | default([]) -%}
+          {%- if c and ns.iface -%}
+            {%- set ns.carp = ns.carp + [{'interface': ns.iface, 'vhid': c[1] | int, 'state': c[0] | upper}] -%}
+          {%- endif -%}
+        {%- endfor -%}
+        {%- if fw_ifconfig.rc | default(0) != 0 -%}{%- set ns.errors = ns.errors + ['ifconfig: ' ~ lastline(fw_ifconfig)] -%}{%- endif -%}
+        {#- gateways: dpinger status "none" means no alarm (= online) -#}
+        {%- if fw_gw_pfsense.rc is defined -%}
+          {%- if fw_gw_pfsense.rc == 0 -%}
+            {%- set lines = fw_gw_pfsense.stdout_lines | select('match', '.*\S') | list -%}
+            {%- set head = (lines[0].split() | map('lower') | list) if lines else [] -%}
+            {%- if 'name' in head and 'status' in head -%}
+              {%- set ns.gateways = [] -%}
+              {%- for l in lines[1:] -%}
+                {%- set row = dict(head | zip(l.split())) -%}
+                {%- set status = row.status | default('unknown') | lower -%}
+                {%- set ns.gateways = ns.gateways + [{'name': row.name, 'monitor': row.monitor | default(none, true),
+                     'delay_ms': (num(row.delay | default('')) | float) if num(row.delay | default('')) else none,
+                     'loss_percent': (num(row.loss | default('')) | float) if num(row.loss | default('')) else none,
+                     'status': 'online' if status in ['none', 'online', ''] else status}] -%}
+              {%- endfor -%}
+            {%- else -%}{%- set ns.errors = ns.errors + ['unexpected gatewaystatus output'] -%}{%- endif -%}
+          {%- else -%}{%- set ns.errors = ns.errors + ['pfSsh.php: ' ~ lastline(fw_gw_pfsense)] -%}{%- endif -%}
+        {%- endif -%}
+        {%- for gw in [fw_gw_pluginctl | default({}), fw_gw_configctl | default({})] if gw.rc is defined -%}
+          {%- if gw.rc == 0 and ns.gateways is none -%}
+            {%- set data = gw.stdout | from_json -%}
+            {%- set ns.gateways = [] -%}
+            {%- for g in (data.values() | list if data is mapping else data) if g is mapping -%}
+              {%- set status = (g.status | default('unknown')) | lower | trim -%}
+              {%- set ns.gateways = ns.gateways + [{'name': g.name | default(''), 'monitor': g.monitorip | default(g.monitor | default(none), true),
+                   'delay_ms': (num(g.delay | default('')) | float) if num(g.delay | default('')) else none,
+                   'loss_percent': (num(g.loss | default('')) | float) if num(g.loss | default('')) else none,
+                   'status': 'online' if status in ['none', 'online', ''] else status}] -%}
+            {%- endfor -%}
+          {%- elif gw.rc != 0 -%}{%- set ns.errors = ns.errors + [lastline(gw)] -%}{%- endif -%}
+        {%- endfor -%}
+        {%- if fw_services.rc is defined -%}
+          {%- if fw_services.rc == 0 -%}
+            {%- set ns.services = [] -%}
+            {%- for s in fw_services.stdout | from_json -%}
+              {%- set ns.services = ns.services + [{'name': s.name | default(''), 'description': s.description | default(''), 'running': s.running | default(false) | bool}] -%}
+            {%- endfor -%}
+          {%- else -%}{%- set ns.errors = ns.errors + ['php: ' ~ lastline(fw_services)] -%}{%- endif -%}
+        {%- endif -%}
+      {%- endif -%}
+      {{ {'flavor': flavor, 'available': available, 'version': fw_version if available else none,
+          'pf_enabled': ns.pf_enabled, 'states_current': ns.current, 'states_limit': ns.limit, 'rules': ns.rules,
+          'carp': ns.carp, 'gateways': ns.gateways, 'services': ns.services, 'errors': ns.errors} }}

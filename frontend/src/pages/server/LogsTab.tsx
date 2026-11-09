@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, FileText, Scissors, XCircle } from "lucide-react";
+import { useSearchParams } from "react-router-dom";
 import { api } from "../../api/client";
 import type { LogFile } from "../../api/types";
 import { useAsync } from "../../lib/useAsync";
@@ -137,8 +138,10 @@ function LogDetail({ id }: { id: number }) {
 
 export function LogsTab({ serverId, detail }: TabProps) {
   const [history, setHistory] = useState(false);
-  const res = useAsync(() => api.listLogs(serverId, !history), [serverId, history, detail.latest.logs?.id]);
-  const [selected, setSelected] = useState<number | null>(null);
+  const res = useAsync(() => api.listLogs(serverId, !history), [serverId, history, detail.latest.logs?.id, detail.latest.webserver?.id]);
+  // deep link ?tab=logs&log=<id> (e.g. from the Web server tab)
+  const [params] = useSearchParams();
+  const [selected, setSelected] = useState<number | null>(Number(params.get("log")) || null);
   const files = useMemo(
     () => [...(res.data ?? [])].sort((a, b) => (history ? Date.parse(b.collected_at) - Date.parse(a.collected_at) : a.path.localeCompare(b.path))),
     [res.data, history],

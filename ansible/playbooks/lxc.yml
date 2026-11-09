@@ -1,27 +1,131 @@
 ---
-# Status: LXC system containers – classic LXC (lxc-ls / lxc-info), LXD (lxc)
-# and Incus: state, autostart, IPv4 addresses, memory and CPU time
-# (files/lxc.py). Usually needs sudo/become or a root login.
+# Status: LXC system containers – classic LXC (lxc-ls / lxc-info), LXD (client
+# "lxc") and Incus: state, autostart, IPv4 addresses, memory and CPU time.
+# Usually needs sudo/become or a root login.
 # Output: {managers: [{manager, available, version, error, containers}]}
 - name: Collect LXC containers
   hosts: all
-  gather_facts: true
-  gather_subset: [min]
-  # test hook (stub commands on PATH); not settable through task parameters
-  environment: "{{ symo_env | default({}) }}"
+  gather_facts: false
+  environment: "{{ symo_tool_env }}"
+  become: "{{ use_become | default(false) | bool }}"
   tasks:
-    - name: Run the LXC collector
-      ansible.builtin.script:
-        cmd: files/lxc.py
-        executable: "{{ ansible_facts.python.executable | default('python3') }}"
-      register: out
+    - name: Find LXC, LXD and Incus
+      ansible.builtin.shell: |
+        for c in lxc-ls lxc-info lxc incus; do
+          command -v "$c" >/dev/null 2>&1 && echo "$c"
+        done
+      register: tools
       changed_when: false
-      timeout: 300
-      become: "{{ use_become | default(false) | bool }}"
+      failed_when: false
+
+    # ---------------- classic LXC ----------------
+    - name: Classic LXC – version and containers
+      ansible.builtin.command:
+        argv: "{{ item }}"
+      loop:
+        - [lxc-ls, --version]
+        # IPV4 last: a comma separated list that may contain spaces
+        - [lxc-ls, --fancy, --fancy-format, "NAME,STATE,AUTOSTART,IPV4"]
+      register: classic
+      changed_when: false
+      failed_when: false
+      timeout: 60
+      when: "'lxc-ls' in tools.stdout_lines"
+
+    - name: Classic LXC – parse the container list
+      ansible.builtin.set_fact:
+        classic_containers: >-
+          {%- set ns = namespace(list=[]) -%}
+          {%- if classic.results is defined and classic.results[1].rc == 0 -%}
+            {%- for line in classic.results[1].stdout_lines[1:] -%}
+              {%- set f = line.split(none, 3) -%}
+              {%- if f | length >= 3 -%}
+                {%- set ip = (f[3] | trim) if f | length > 3 else '-' -%}
+                {%- set ns.list = ns.list + [{'name': f[0], 'type': 'container', 'state': f[1] | lower,
+                     'autostart': f[2] in ['1', 'YES', 'yes', 'true'],
+                     'ipv4': [] if ip == '-' else ip.split(',') | map('trim') | select | list,
+                     'memory_bytes': none, 'cpu_seconds': none, 'pid': none}] -%}
+              {%- endif -%}
+            {%- endfor -%}
+          {%- endif -%}
+          {{ ns.list }}
+
+    - name: Classic LXC – memory and CPU of running containers
+      # -H: raw values – memory in bytes, CPU time in nanoseconds
+      ansible.builtin.command:
+        argv: [lxc-info, -n, "{{ item.name }}", -H]
+      loop: "{{ classic_containers | selectattr('state', 'equalto', 'running') | list if 'lxc-info' in tools.stdout_lines else [] }}"
+      loop_control:
+        label: "{{ item.name }}"
+      register: lxcinfo
+      changed_when: false
+      failed_when: false
+      timeout: 60
+
+    # ---------------- LXD / Incus ----------------
+    - name: LXD and Incus – version and instances
+      ansible.builtin.command:
+        argv: "{{ item }}"
+      loop: >-
+        {{ ([[ 'lxc', 'version' ], ['lxc', 'list', '--format', 'json']] if 'lxc' in tools.stdout_lines else [])
+           + ([[ 'incus', 'version' ], ['incus', 'list', '--format', 'json']] if 'incus' in tools.stdout_lines else []) }}
+      register: daemons
+      changed_when: false
+      failed_when: false
+      timeout: 120
+
+    - name: Build result
+      ansible.builtin.set_fact:
+        symo_result: >-
+          {%- macro err(r) -%}{{ ((((r.stderr or r.stdout) | trim).splitlines() | last | default('exit code ' ~ r.rc)))[:500] }}{%- endmacro -%}
+          {%- set ns = namespace(managers=[], containers=[]) -%}
+          {%- if 'lxc-ls' in tools.stdout_lines -%}
+            {%- set ns2 = namespace(stats={}) -%}
+            {%- for r in lxcinfo.results | default([]) if r.rc == 0 -%}
+              {%- set mem = r.stdout | regex_findall('(?m)^Memory use:\s*(\d+)') -%}
+              {%- set cpu = r.stdout | regex_findall('(?m)^CPU use:\s*(\d+)') -%}
+              {%- set pid = r.stdout | regex_findall('(?m)^PID:\s*(\d+)') -%}
+              {%- set ns2.stats = ns2.stats | combine({r.item.name: {'memory_bytes': (mem[0] | int) if mem else none,
+                   'cpu_seconds': ((cpu[0] | int) / 1e9) | round(1) if cpu else none, 'pid': (pid[0] | int) if pid else none}}) -%}
+            {%- endfor -%}
+            {%- for c in classic_containers -%}
+              {%- set ns.containers = ns.containers + [c | combine(ns2.stats[c.name] | default({}))] -%}
+            {%- endfor -%}
+            {%- set v, l = classic.results -%}
+            {%- set ns.managers = ns.managers + [{'manager': 'lxc', 'available': true,
+                 'version': (v.stdout | trim or none) if v.rc == 0 else none,
+                 'error': err(l) if l.rc != 0 else (err(v) if v.rc != 0 else none), 'containers': ns.containers}] -%}
+          {%- endif -%}
+          {%- for pair in daemons.results | batch(2) -%}
+            {%- set v, l = pair -%}
+            {%- set name = 'lxd' if v.item[0] == 'lxc' else 'incus' -%}
+            {%- set ns.containers = [] -%}
+            {%- if l.rc == 0 -%}
+              {%- for i in l.stdout | from_json -%}
+                {%- set st = i.state | default({}, true) -%}
+                {%- set ips = namespace(list=[]) -%}
+                {%- for nic, net in (st.network | default({}, true)).items() if nic != 'lo' -%}
+                  {%- set ips.list = ips.list + (net.addresses | default([]) | selectattr('family', 'equalto', 'inet')
+                                       | selectattr('scope', 'equalto', 'global') | map(attribute='address') | list) -%}
+                {%- endfor -%}
+                {%- set cpu = (st.cpu | default({}, true)).usage | default(none) -%}
+                {%- set ns.containers = ns.containers + [{'name': i.name | default(''),
+                     'type': 'vm' if i.type | default('') == 'virtual-machine' else 'container',
+                     'state': (i.status | default('unknown', true)) | lower,
+                     'autostart': ((i.config | default({}, true))['boot.autostart'] | default('') | string | lower) == 'true',
+                     'ipv4': ips.list, 'memory_bytes': (st.memory | default({}, true)).usage | default(none) or none,
+                     'cpu_seconds': (cpu / 1e9) if cpu else none, 'pid': st.pid | default(none) or none}] -%}
+              {%- endfor -%}
+            {%- endif -%}
+            {%- set ver = (v.stdout_lines | last | default('')).split(':', 1) | last | trim if v.rc == 0 else '' -%}
+            {%- set ns.managers = ns.managers + [{'manager': name, 'available': true, 'version': ver or none,
+                 'error': err(l) if l.rc != 0 else (err(v) if v.rc != 0 else none), 'containers': ns.containers}] -%}
+          {%- endfor -%}
+          {{ {'managers': ns.managers} }}
 
     - name: Write result
       ansible.builtin.copy:
-        content: "{{ out.stdout | from_json | to_json }}"
+        content: "{{ symo_result | to_json }}"
         dest: "{{ output_file }}"
         mode: "0600"
       delegate_to: localhost

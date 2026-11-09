@@ -1,25 +1,122 @@
 ---
-# Status: Docker and Podman containers – state, health check, exit code,
-# CPU and memory use (files/containers.py, Python standard library only).
-# With sudo/become root's containers are listed, otherwise those visible to
-# the login user (Docker: docker group; Podman: rootless containers).
+# Status: Docker and Podman containers – state, health check, exit code, CPU
+# and memory use. With sudo/become root's containers are listed, otherwise
+# those visible to the login user (Docker: docker group; Podman: rootless).
 # Output: {engines: [{engine, available, version, error, containers: [...]}]}
 - name: Collect containers
   hosts: all
   gather_facts: false
+  environment: "{{ symo_tool_env }}"
+  become: "{{ use_become | default(false) | bool }}"
+  vars:
+    engines: [docker, podman]
+    # Go template of the CLIs (kept away from Jinja)
+    go_json: "{{ '{{json .}}' }}"
+    go_version: "{{ '{{.Client.Version}}' }}"
+    size_units: {b: 1, kb: 1000, mb: 1000000, gb: 1000000000, tb: 1000000000000,
+                 kib: 1024, mib: 1048576, gib: 1073741824, tib: 1099511627776}
   tasks:
-    - name: Run the container collector
-      ansible.builtin.script:
-        cmd: files/containers.py
-        executable: python3
-      register: out
+    - name: Find the container engines
+      ansible.builtin.shell: |
+        for c in docker podman; do command -v "$c" >/dev/null 2>&1 && echo "$c"; done
+      register: tools
       changed_when: false
-      timeout: 180
-      become: "{{ use_become | default(false) | bool }}"
+      failed_when: false
+
+    - name: Engine versions
+      ansible.builtin.command:
+        argv: ["{{ item }}", version, --format, "{{ go_version }}"]
+      loop: "{{ tools.stdout_lines }}"
+      register: versions
+      changed_when: false
+      failed_when: false
+      timeout: 60
+
+    - name: List the containers
+      # Docker prints one JSON object per line, Podman a JSON array
+      ansible.builtin.command:
+        argv: "{{ [item, 'ps', '-a', '--no-trunc', '--format', go_json] if item == 'docker' else [item, 'ps', '-a', '--format', 'json'] }}"
+      loop: "{{ tools.stdout_lines }}"
+      register: ps
+      changed_when: false
+      failed_when: false
+      timeout: 60
+
+    - name: Resource use (optional, e.g. not available rootless without cgroup delegation)
+      ansible.builtin.command:
+        argv: "{{ [item, 'stats', '--no-stream', '--all', '--format', go_json if item == 'docker' else 'json'] }}"
+      loop: "{{ tools.stdout_lines }}"
+      register: stats
+      changed_when: false
+      failed_when: false
+      timeout: 90
+
+    - name: Build result
+      ansible.builtin.set_fact:
+        symo_result: >-
+          {%- macro records(text) -%}
+            {%- set t = text | trim -%}
+            {{ ((t | from_json) if t.startswith('[') else (t.splitlines() | select | map('from_json') | list)) | to_json if t else '[]' }}
+          {%- endmacro -%}
+          {%- macro size(v) -%}
+            {%- set m = (v | default('') | string | trim) | regex_findall('^([\d.]+)\s*([a-zA-Z]*)$') | first | default([]) -%}
+            {%- if m and (m[1] or 'b') | lower in size_units -%}{{ ((m[0] | float) * size_units[(m[1] or 'b') | lower]) | int }}{%- endif -%}
+          {%- endmacro -%}
+          {%- macro first(d, keys) -%}
+            {%- for k in keys if d[k] is defined and d[k] not in [none, ''] -%}{%- if loop.first -%}{{ d[k] | to_json }}{%- endif -%}{%- endfor -%}
+          {%- endmacro -%}
+          {%- set ns = namespace(engines=[]) -%}
+          {%- for engine in engines -%}
+            {%- if engine not in tools.stdout_lines -%}
+              {%- set ns.engines = ns.engines + [{'engine': engine, 'available': false, 'version': none, 'error': none, 'containers': []}] -%}
+            {%- else -%}
+              {%- set v = versions.results | selectattr('item', 'equalto', engine) | first -%}
+              {%- set p = ps.results | selectattr('item', 'equalto', engine) | first -%}
+              {%- set s = stats.results | selectattr('item', 'equalto', engine) | first -%}
+              {%- set e = namespace(stats={}, containers=[]) -%}
+              {%- if s.rc == 0 -%}
+                {%- for x in records(s.stdout) | from_json -%}
+                  {%- set name = (first(x, ['Name', 'name']) or '""') | from_json -%}
+                  {%- set mem = ((first(x, ['MemUsage', 'mem_usage']) or '""') | from_json).split('/') -%}
+                  {%- set cpu = ((first(x, ['CPUPerc', 'cpu_percent']) or '""') | from_json | string | trim).rstrip('%') -%}
+                  {%- set e.stats = e.stats | combine({name: {
+                       'cpu_percent': (cpu | float | round(2)) if cpu | regex_search('^-?[\d.]+$') else none,
+                       'mem_usage_bytes': (size(mem[0]) | int) if mem[0] | trim and size(mem[0]) else none,
+                       'mem_limit_bytes': (size(mem[1]) | int) if mem | length > 1 and size(mem[1]) else none}}) -%}
+                {%- endfor -%}
+              {%- endif -%}
+              {%- if p.rc == 0 -%}
+                {%- for r in records(p.stdout) | from_json -%}
+                  {%- set names = (first(r, ['Names', 'Name']) or '""') | from_json -%}
+                  {%- set name = names[0] if names is not string and names is iterable else (names | string).split(',')[0] -%}
+                  {%- set status = ((first(r, ['Status']) or '""') | from_json) | string -%}
+                  {%- set state = (((first(r, ['State']) or '"unknown"') | from_json) | string) | lower -%}
+                  {%- set health = status | regex_findall('\((healthy|unhealthy|health: starting)\)') | first | default(none) -%}
+                  {%- set exited = status | regex_findall('Exited \((-?\d+)\)') -%}
+                  {%- set created = (first(r, ['CreatedAt', 'Created']) or 'null') | from_json -%}
+                  {%- set st = e.stats[name] | default({}) if state == 'running' else {} -%}
+                  {%- set e.containers = e.containers + [{
+                       'id': ((first(r, ['ID', 'Id']) or '""') | from_json | string)[:12], 'name': name,
+                       'image': (first(r, ['Image']) or '""') | from_json | string, 'state': state, 'status': status,
+                       'health': ('starting' if health == 'health: starting' else health),
+                       'exit_code': (r.ExitCode | default(none)) if engine == 'podman' and state == 'exited'
+                                    else ((exited[0] | int) if exited else none),
+                       'created': (created | string) if created is not none else none,
+                       'cpu_percent': st.cpu_percent | default(none), 'mem_usage_bytes': st.mem_usage_bytes | default(none),
+                       'mem_limit_bytes': st.mem_limit_bytes | default(none)}] -%}
+                {%- endfor -%}
+              {%- endif -%}
+              {%- set err = (((p.stderr or p.stdout) | trim).splitlines() | last | default('exit code ' ~ p.rc))[:500] if p.rc != 0 else none -%}
+              {%- set ns.engines = ns.engines + [{'engine': engine, 'available': true,
+                   'version': (v.stdout | trim or none) if v.rc == 0 else none, 'error': err,
+                   'containers': e.containers | sort(attribute='name')}] -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {{ {'engines': ns.engines} }}
 
     - name: Write result
       ansible.builtin.copy:
-        content: "{{ out.stdout | from_json | to_json }}"
+        content: "{{ symo_result | to_json }}"
         dest: "{{ output_file }}"
         mode: "0600"
       delegate_to: localhost

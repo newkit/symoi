@@ -1,28 +1,374 @@
 ---
-# Status: Apache httpd / nginx – version, running, configuration test,
-# listening ports, virtual hosts and TLS certificate expiry
-# (files/webserver.py). The configuration test usually needs sudo/become.
+# Status: Apache httpd and nginx – version, running / enabled, configuration
+# test, listening ports, virtual hosts, TLS certificate expiry, the web
+# server log files (transferred and analyzed like the "Log files" task) and
+# usage statistics of the access logs (requests, status codes, traffic,
+# clients, top paths). The configuration test, certificates and logs usually
+# need sudo/become.
+# Parameters: collect_logs (bool, true), log_max_bytes (int, 524288),
+#             stats_lines (int, 10000 – newest lines of each access log)
 # Output: {servers: [{software, installed, version, running, enabled, config_ok, config_error,
-#          listen, vhosts, certificates: [{path, subject, not_after, days_left, error}]}]}
+#          listen, vhosts, certificates, access_logs, error_logs, usage: [...]}],
+#          log_files: [{path, exists, size, truncated, local_file, error}]}
 - name: Collect web server status
   hosts: all
   gather_facts: true
   gather_subset: [min]
-  # test hook (stub commands on PATH); not settable through task parameters
-  environment: "{{ symo_env | default({}) }}"
+  environment: "{{ symo_tool_env }}"
+  become: "{{ use_become | default(false) | bool }}"
+  vars:
+    priv: "{{ use_become | default(false) | bool }}"
+    limit: "{{ log_max_bytes | default(524288) | int }}"
+    lines: "{{ stats_lines | default(10000) | int }}"
+    # log locations used when the configuration names none
+    default_logs:
+      nginx: {access: [/var/log/nginx/access.log], error: [/var/log/nginx/error.log]}
+      apache:
+        access: [/var/log/apache2/access.log, /var/log/httpd/access_log, /var/log/apache2/other_vhosts_access.log]
+        error: [/var/log/apache2/error.log, /var/log/httpd/error_log]
   tasks:
-    - name: Run the web server collector
-      ansible.builtin.script:
-        cmd: files/webserver.py
-        executable: "{{ ansible_facts.python.executable | default('python3') }}"
-      register: out
+    - name: Find the web server commands
+      ansible.builtin.shell: |
+        for c in apache2ctl apachectl apache2 httpd nginx openssl systemctl; do
+          command -v "$c" >/dev/null 2>&1 && echo "$c"
+        done
+        true
+      register: tools
       changed_when: false
-      timeout: 300
-      become: "{{ use_become | default(false) | bool }}"
+
+    - name: Choose the commands
+      ansible.builtin.set_fact:
+        # apachectl / apache2ctl set the environment the binary needs (Debian: envvars)
+        apache_tool: "{{ (tools.stdout_lines | intersect(['apache2ctl', 'apachectl', 'apache2', 'httpd'])) | first | default('') }}"
+        has_nginx: "{{ 'nginx' in tools.stdout_lines }}"
+
+    # ---------------- Apache ----------------
+    - name: Apache – version, configuration test, virtual hosts, included files
+      ansible.builtin.command:
+        argv: "{{ [apache_tool] + item }}"
+      loop: [[-v], [-t], [-S], [-t, -D, DUMP_INCLUDES]]
+      register: apache
+      changed_when: false
+      failed_when: false
+      timeout: 60
+      when: apache_tool != ''
+
+    - name: Apache – directives of the configuration files
+      vars:
+        # "  (*) /etc/apache2/apache2.conf" and "    (146) /etc/apache2/ports.conf"
+        included: "{{ apache.results[3].stdout | regex_findall('(?m)^\\s*\\((?:\\*|\\d+)\\)\\s+(/\\S+)') }}"
+      ansible.builtin.shell: >-
+        {% if included %}
+        grep -hiE '^[[:space:]]*(Listen|SSLCertificateFile|CustomLog|ErrorLog|ServerRoot)[[:space:]]' {{ included | map('quote') | join(' ') }}
+        {% else %}
+        find /etc/apache2 /etc/httpd /usr/local/etc/apache24 -name '*.conf' -exec grep -hiE
+        '^[[:space:]]*(Listen|SSLCertificateFile|CustomLog|ErrorLog|ServerRoot)[[:space:]]' {} + 2>/dev/null
+        {% endif %}
+        ; true
+      register: apache_conf
+      changed_when: false
+      when: apache_tool != ''
+
+    # ---------------- nginx ----------------
+    - name: nginx – version, configuration test, full configuration
+      ansible.builtin.command: "nginx {{ item }}"
+      loop: [-v, -t, -T]
+      register: nginx
+      changed_when: false
+      failed_when: false
+      timeout: 60
+      when: has_nginx | bool
+
+    # ---------------- both ----------------
+    - name: Running processes and boot units
+      ansible.builtin.shell: |
+        ps -eo comm= 2>/dev/null || ps -axo comm=
+        echo '##units'
+        if command -v systemctl >/dev/null 2>&1; then
+          for u in apache2 httpd nginx; do echo "$u $(systemctl is-enabled "$u" 2>/dev/null || true)"; done
+        fi
+      register: procs
+      changed_when: false
+
+    - name: Parse the configuration
+      ansible.builtin.set_fact:
+        parsed: >-
+          {%- macro unq(v) -%}{{ v | trim | regex_replace('^"|"$', '') }}{%- endmacro -%}
+          {%- set out = {} -%}
+          {%- if apache_tool != '' -%}
+            {%- set conf = apache_conf.stdout_lines | map('regex_replace', '#.*$', '') | map('trim') | select | list -%}
+            {%- set sroot = apache.results[2].stdout | regex_findall('ServerRoot:\\s*"([^"]+)"') | first
+                 | default(conf | select('match', '(?i)^ServerRoot\\s') | map('regex_replace', '(?i)^ServerRoot\\s+', '') | map('regex_replace', '"', '') | first | default('/etc/httpd')) -%}
+            {%- set ns = namespace(access=[], error=[]) -%}
+            {%- for l in conf -%}
+              {%- set m = l | regex_findall('(?i)^(CustomLog|ErrorLog)\\s+("[^"]+"|\\S+)') | first | default([]) -%}
+              {%- if m -%}
+                {%- set p = unq(m[1]) | replace('${APACHE_LOG_DIR}', '/var/log/apache2') -%}
+                {%- if not (p.startswith('|') or p.startswith('syslog') or p.startswith('/dev/')) -%}
+                  {%- set p = p if p.startswith('/') else sroot ~ '/' ~ p -%}
+                  {%- if m[0] | lower == 'customlog' -%}{%- set ns.access = ns.access + [p] -%}{%- else -%}{%- set ns.error = ns.error + [p] -%}{%- endif -%}
+                {%- endif -%}
+              {%- endif -%}
+            {%- endfor -%}
+            {%- set sout = apache.results[2].stdout ~ '\n' ~ apache.results[2].stderr -%}
+            {%- set vhosts = (sout | regex_findall('(?:namevhost|server)\\s+(\\S+)\\s+\\(')) + (sout | regex_findall('(?m)^\\S+:\\d+\\s+(\\S+)\\s+\\(/')) -%}
+            {%- set out = out | combine({'apache': {
+                 'listen': conf | select('match', '(?i)^Listen\\s') | map('regex_replace', '(?i)^Listen\\s+', '') | map('trim') | unique | sort,
+                 'vhosts': vhosts | reject('equalto', 'default') | unique | sort,
+                 'certs': conf | select('match', '(?i)^SSLCertificateFile\\s') | map('regex_replace', '(?i)^SSLCertificateFile\\s+', '') | map('regex_replace', '"', '') | map('trim') | unique | list,
+                 'access': ns.access | unique | list, 'error': ns.error | unique | list}}) -%}
+          {%- endif -%}
+          {%- if has_nginx | bool -%}
+            {%- set dump = nginx.results[2] -%}
+            {%- set conf = (dump.stdout_lines | map('regex_replace', '#.*$', '') | join('\n')) if dump.rc == 0 else '' -%}
+            {%- set names = conf | regex_findall('(?m)^\\s*server_name\\s+([^;]+);') | map('split') | flatten | reject('in', ['_', '""']) | list -%}
+            {%- set logs = conf | regex_findall('(?m)^\\s*(access_log|error_log)\\s+([^\\s;]+)') -%}
+            {%- set usable = logs | rejectattr('1', 'in', ['off', 'stderr']) | rejectattr('1', 'match', '^(syslog:|/dev/)') | list -%}
+            {%- set out = out | combine({'nginx': {
+                 'listen': conf | regex_findall('(?m)^\\s*listen\\s+([^;]+);') | map('trim') | unique | sort,
+                 'vhosts': names | unique | sort,
+                 'certs': conf | regex_findall('(?m)^\\s*ssl_certificate\\s+([^;]+);') | map('trim') | map('regex_replace', '"', '')
+                          | reject('match', '^data:') | unique | list,
+                 'access': usable | selectattr('0', 'equalto', 'access_log') | map(attribute='1') | unique | list,
+                 'error': usable | selectattr('0', 'equalto', 'error_log') | map(attribute='1') | unique | list}}) -%}
+          {%- endif -%}
+          {{ out }}
+
+    - name: Candidate log files (configured, or the default locations)
+      ansible.builtin.set_fact:
+        log_candidates: >-
+          {%- set ns = namespace(list=[]) -%}
+          {%- for sw, p in parsed.items() -%}
+            {%- for kind in ['access', 'error'] -%}
+              {%- for path in (p[kind] if p[kind] else default_logs[sw][kind]) -%}
+                {%- set ns.list = ns.list + [{'software': sw, 'kind': kind, 'path': path, 'configured': p[kind] | length > 0}] -%}
+              {%- endfor -%}
+            {%- endfor -%}
+          {%- endfor -%}
+          {{ ns.list | unique(attribute='path') | list }}
+
+    - name: Stat the log files
+      ansible.builtin.stat:
+        path: "{{ item.path }}"
+        get_checksum: false
+      loop: "{{ log_candidates }}"
+      loop_control:
+        label: "{{ item.path }}"
+      register: log_stat
+      # e.g. /etc/httpd/logs is only readable for root
+      failed_when: false
+
+    - name: Normalize the file information
+      ansible.builtin.set_fact:
+        log_info: >-
+          {%- set ns = namespace(l=[]) -%}
+          {%- for r in log_stat.results -%}
+            {%- set st = r.stat | default({}) -%}
+            {%- set ns.l = ns.l + [{'item': r.item, 'denied': r.stat is not defined and 'denied' in (r.msg | default('') | lower),
+                 'exists': st.exists | default(false), 'isreg': st.isreg | default(false),
+                 'readable': st.readable | default(false), 'size': st.size | default(0)}] -%}
+          {%- endfor -%}
+          {{ ns.l }}
+
+    - name: Usage statistics of the access logs
+      # newest `lines` lines; combined / common / vhost_combined format:
+      #   [vhost:port] client - user [time] "METHOD /path PROTO" status bytes ...
+      ansible.builtin.shell: |
+        set -e
+        tmp=$(mktemp)
+        trap 'rm -f "$tmp"' EXIT
+        tail -n {{ lines }} -- {{ item.item.path | quote }} | awk -v out="$tmp" '
+          {
+            if (!match($0, /"[A-Z]+ [^ "]+[^"]*" [0-9][0-9][0-9] [0-9-]+/)) next
+            req = substr($0, RSTART + 1, RLENGTH - 1)
+            n = split(req, a, " ")
+            path = a[2]; sub(/"$/, "", path); sub(/\?.*/, "", path)
+            client = ($2 == "-") ? $1 : $2
+            t = ""
+            if (match($0, /\[[^]]+\]/)) { t = substr($0, RSTART + 1, RLENGTH - 2); gsub(/ /, "_", t) }
+            print a[n - 1], (a[n] == "-" ? 0 : a[n]), client, path, t > out
+          }
+          END { print "lines", NR }'
+        echo "requests $(wc -l < "$tmp")"
+        awk '{b += $2} END {print "bytes", b + 0}' "$tmp"
+        echo "first $(head -n 1 "$tmp" | cut -d' ' -f5)"
+        echo "last $(tail -n 1 "$tmp" | cut -d' ' -f5)"
+        echo "unique $(cut -d' ' -f3 "$tmp" | sort -u | wc -l)"
+        echo '##codes';   cut -d' ' -f1 "$tmp" | sort | uniq -c | sort -rn
+        echo '##clients'; cut -d' ' -f3 "$tmp" | sort | uniq -c | sort -rn | head -n 10
+        echo '##paths';   cut -d' ' -f4 "$tmp" | sort | uniq -c | sort -rn | head -n 10
+      loop: "{{ log_info }}"
+      loop_control:
+        label: "{{ item.item.path }}"
+      when: item.item.kind == 'access' and item.exists and item.isreg and (item.readable or priv | bool)
+      register: usage
+      changed_when: false
+      failed_when: false
+      timeout: 120
+
+    - name: Create a remote staging directory for the logs
+      ansible.builtin.tempfile:
+        state: directory
+        suffix: symo
+      register: stage
+      when: collect_logs | default(true) | bool and log_info | selectattr('exists') | list
+
+    - name: Copy the tail of each log file to staging
+      ansible.builtin.shell: "tail -c {{ limit }} -- {{ item.item.path | quote }} > {{ stage.path }}/web-{{ idx }}.log"
+      loop: "{{ log_info }}"
+      loop_control:
+        index_var: idx
+        label: "{{ item.item.path }}"
+      when: stage is not skipped and item.exists and item.isreg and (item.readable or priv | bool)
+      register: tails
+      changed_when: false
+      failed_when: false
+      timeout: 120
+
+    - name: Fetch the staged log files
+      ansible.builtin.fetch:
+        src: "{{ stage.path }}/web-{{ idx }}.log"
+        dest: "{{ output_dir }}/web-{{ idx }}.log"
+        flat: true
+      loop: "{{ tails.results | default([]) }}"
+      loop_control:
+        index_var: idx
+        label: "{{ item.item.item.path | default('') }}"
+      when: item.rc is defined and item.rc == 0
+
+    - name: Remove the staging directory
+      ansible.builtin.file:
+        path: "{{ stage.path }}"
+        state: absent
+      when: stage is not skipped
+
+    - name: Read the TLS certificates
+      ansible.builtin.shell: |
+        [ -e {{ item | quote }} ] || { echo "file not found" >&2; exit 3; }
+        command -v openssl >/dev/null 2>&1 || { echo "openssl not installed" >&2; exit 4; }
+        openssl x509 -in {{ item | quote }} -noout -enddate -subject
+      loop: "{{ parsed.values() | map(attribute='certs') | flatten | unique | sort }}"
+      register: certs
+      changed_when: false
+      failed_when: false
+      timeout: 60
+
+    - name: Build result
+      ansible.builtin.set_fact:
+        symo_result: >-
+          {%- macro config_result(r) -%}
+            {%- set text = ((r.stderr | default('')) ~ '\n' ~ (r.stdout | default(''))) | trim -%}
+            {%- if r.rc == 0 -%}{{ [true, none] | to_json }}
+            {%- elif 'permission denied' in text | lower -%}{{ [none, 'configuration test needs sudo/become (permission denied)'] | to_json }}
+            {%- else -%}{{ [false, ((text.splitlines() | select('match', '.*\\S') | list)[-3:] | join('\n'))[:500] or 'configuration test failed'] | to_json }}
+            {%- endif -%}
+          {%- endmacro -%}
+          {%- set procs_out = procs.stdout.split('##units') -%}
+          {%- set running = procs_out[0].splitlines() | map('trim') | map('regex_replace', '^.*/', '') | list -%}
+          {%- set units = dict(procs_out[1] | regex_findall('(?m)^(\\S+) (\\S+)$')) if procs_out | length > 1 else {} -%}
+          {%- macro enabled(names) -%}
+            {%- set ns = namespace(v=none) -%}
+            {%- for u in names if ns.v is none and u in units -%}
+              {%- if units[u] in ['enabled', 'enabled-runtime', 'static', 'alias'] -%}{%- set ns.v = true -%}
+              {%- elif units[u] in ['disabled', 'masked'] -%}{%- set ns.v = false -%}{%- endif -%}
+            {%- endfor -%}
+            {{ ns.v | to_json }}
+          {%- endmacro -%}
+          {#- certificates by path -#}
+          {%- set cns = namespace(by={}) -%}
+          {%- for r in certs.results -%}
+            {%- set c = {'path': r.item, 'subject': none, 'not_after': none, 'days_left': none, 'error': none} -%}
+            {%- set end = r.stdout | regex_findall('notAfter=(.+)') -%}
+            {%- if r.rc != 0 or not end -%}
+              {%- set c = c | combine({'error': ((r.stderr | trim).splitlines() | last | default('cannot read certificate'))[:200]}) -%}
+            {%- else -%}
+              {%- set dt = (end[0] | trim | regex_replace('\\s+', ' ')) | to_datetime('%b %d %H:%M:%S %Y %Z') -%}
+              {%- set subj = r.stdout | regex_findall('subject=\\s*(.+)') | first | default('') -%}
+              {%- set cn = subj | regex_findall('CN\\s*=\\s*([^,/]+)') | first | default(subj) -%}
+              {%- set c = c | combine({'not_after': dt.strftime('%Y-%m-%dT%H:%M:%SZ'), 'days_left': (dt - now(utc=true)).days,
+                                       'subject': (cn | trim) or none}) -%}
+            {%- endif -%}
+            {%- set cns.by = cns.by | combine({r.item: c}) -%}
+          {%- endfor -%}
+          {%- macro top(pairs, key) -%}
+            {%- set t = namespace(l=[]) -%}
+            {%- for n, v in pairs -%}{%- set t.l = t.l + [{key: v, 'requests': n | int}] -%}{%- endfor -%}
+            {{ t.l | to_json }}
+          {%- endmacro -%}
+          {#- usage statistics by path -#}
+          {%- set uns = namespace(by={}) -%}
+          {%- for r in usage.results | default([]) if r.rc is defined and r.rc == 0 -%}
+            {%- set parts = r.stdout.split('##') -%}
+            {%- set head = dict(parts[0] | regex_findall('(?m)^(\\w+) ?(.*)$')) -%}
+            {#- sections "codes", "clients", "paths": lines "<count> <value>" (uniq -c) -#}
+            {%- set sect = namespace(d={}) -%}
+            {%- for p in parts[1:] -%}
+              {%- set sect.d = sect.d | combine({p.splitlines()[0] | trim: p | regex_findall('(?m)^\\s*(\\d+)\\s+(\\S.*)$')}) -%}
+            {%- endfor -%}
+            {%- set cls = namespace(c={}, codes=[]) -%}
+            {%- for n, code in sect.d.codes | default([]) -%}
+              {%- set k = code[:1] ~ 'xx' -%}
+              {%- set cls.c = cls.c | combine({k: (cls.c[k] | default(0)) + (n | int)}) -%}
+              {%- set cls.codes = cls.codes + [{'code': code, 'count': n | int}] -%}
+            {%- endfor -%}
+            {%- set first, last = head.first | default('') | replace('_', ' '), head.last | default('') | replace('_', ' ') -%}
+            {%- set period = none -%}
+            {%- if first and last -%}
+              {%- set period = ((last | to_datetime('%d/%b/%Y:%H:%M:%S %z')) - (first | to_datetime('%d/%b/%Y:%H:%M:%S %z'))).total_seconds() | int -%}
+            {%- endif -%}
+            {%- set uns.by = uns.by | combine({r.item.item.path: {'path': r.item.item.path, 'lines': head.lines | default(0) | int,
+                 'requests': head.requests | default(0) | int, 'bytes': head.bytes | default(0) | int,
+                 'unique_clients': head.unique | default(0) | int, 'first': first or none, 'last': last or none,
+                 'period_seconds': period, 'status_classes': cls.c, 'status_codes': cls.codes,
+                 'top_paths': top(sect.d.paths | default([]), 'path') | from_json,
+                 'top_clients': top(sect.d.clients | default([]), 'client') | from_json}}) -%}
+          {%- endfor -%}
+          {#- servers -#}
+          {%- set ns = namespace(servers=[]) -%}
+          {%- for sw in ['apache', 'nginx'] if sw in parsed -%}
+            {%- set p = parsed[sw] -%}
+            {%- if sw == 'apache' -%}
+              {%- set ver = (apache.results[0].stdout ~ apache.results[0].stderr) | regex_findall('Apache/(\\S+)') | first | default(none) -%}
+              {%- set cfg = config_result(apache.results[1]) | from_json -%}
+              {%- set run = running | intersect(['apache2', 'httpd']) | length > 0 -%}
+              {%- set en = enabled(['apache2', 'httpd']) | from_json -%}
+            {%- else -%}
+              {%- set ver = (nginx.results[0].stderr ~ nginx.results[0].stdout) | regex_findall('nginx/(\\S+)') | first | default(none) -%}
+              {%- set cfg = config_result(nginx.results[1]) | from_json -%}
+              {%- set run = 'nginx' in running -%}
+              {%- set en = enabled(['nginx']) | from_json -%}
+            {%- endif -%}
+            {%- set mine = log_info | selectattr('item.software', 'equalto', sw) | selectattr('exists') | list -%}
+            {%- set ns.servers = ns.servers + [{'software': sw, 'installed': true, 'version': ver, 'running': run, 'enabled': en,
+                 'config_ok': cfg[0], 'config_error': cfg[1], 'listen': p.listen, 'vhosts': p.vhosts,
+                 'certificates': p.certs | unique | sort | map('extract', cns.by) | list,
+                 'access_logs': mine | selectattr('item.kind', 'equalto', 'access') | map(attribute='item.path') | list,
+                 'error_logs': mine | selectattr('item.kind', 'equalto', 'error') | map(attribute='item.path') | list,
+                 'usage': mine | selectattr('item.kind', 'equalto', 'access') | map(attribute='item.path') | select('in', uns.by) | map('extract', uns.by) | list}] -%}
+          {%- endfor -%}
+          {#- log files for the log store (like logs.yml) -#}
+          {%- set lns = namespace(files=[]) -%}
+          {%- if collect_logs | default(true) | bool -%}
+            {#- tails.results has the same order as log_info (same loop) -#}
+            {%- for r in log_info -%}
+              {%- set idx = loop.index0 -%}
+              {%- set t = (tails.results | default([]))[idx] | default({}) -%}
+              {%- set ok = t.rc is defined and t.rc == 0 -%}
+              {%- set size = r.size | int -%}
+              {%- if r.exists or r.denied or r.item.configured -%}
+              {%- set lns.files = lns.files + [{'path': r.item.path, 'exists': r.exists, 'size': size,
+                   'truncated': ok and size > (limit | int), 'local_file': ('web-%d.log' | format(idx)) if ok else none,
+                   'error': none if ok else ('permission denied (enable sudo/become)' if r.denied else ('not found' if not r.exists else
+                            ('not a regular file' if not r.isreg else
+                            ('permission denied (enable sudo/become)' if not (r.readable or priv | bool) else (t.stderr | default('copy failed'))))))}] -%}
+              {%- endif -%}
+            {%- endfor -%}
+          {%- endif -%}
+          {{ {'servers': ns.servers, 'log_files': lns.files} }}
 
     - name: Write result
       ansible.builtin.copy:
-        content: "{{ out.stdout | from_json | to_json }}"
+        content: "{{ symo_result | to_json }}"
         dest: "{{ output_file }}"
         mode: "0600"
       delegate_to: localhost

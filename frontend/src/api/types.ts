@@ -276,8 +276,24 @@ export interface WebServerInfo {
   enabled: boolean | null;       // enabled at boot (systemd)
   config_ok: boolean | null;     // null = config test could not run (permissions)
   config_error: string | null; listen: string[]; vhosts: string[]; certificates: WebCertificate[];
+  access_logs?: string[];        // existing log files of this web server
+  error_logs?: string[];
+  usage?: AccessLogUsage[];      // per access log
 }
-export interface WebserverData { servers: WebServerInfo[] }   // installed web servers only
+// usage statistics of the newest `stats_lines` lines of an access log
+export interface AccessLogUsage {
+  path: string; lines: number; requests: number; bytes: number; unique_clients: number;
+  first: string | null; last: string | null; period_seconds: number | null;   // timestamps in log format
+  status_classes: Record<string, number>;          // "2xx" -> count
+  status_codes: { code: string; count: number }[];
+  top_paths: { path: string; requests: number }[];
+  top_clients: { client: string; requests: number }[];
+}
+export interface WebserverData {
+  servers: WebServerInfo[];      // installed web servers only
+  // transferred log files (stored like the "Log files" task; open them via log_file_id)
+  log_files?: { path: string; exists: boolean; size: number; truncated: boolean; log_file_id: number | null; error: string | null; error_count: number; warning_count: number }[];
+}
 // result of "Clear cache and temp files"
 export interface CleanupData { dry_run: boolean; freed_bytes: number; steps: { name: string; freed_bytes: number; detail: string }[] }
 export interface AutoremoveData { pkg_mgr: string; removed: string[]; remaining: number }

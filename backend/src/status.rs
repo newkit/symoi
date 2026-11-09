@@ -512,6 +512,18 @@ pub fn evaluate(s: &Settings, input: &StatusInput) -> Evaluation {
                 let e = x.config_error.as_deref().unwrap_or("").chars().take(160).collect::<String>();
                 push(IssueSeverity::Warning, "webserver", format!("{name} configuration test failed: {e}"));
             }
+            for u in &x.usage {
+                // at least 50 requests, so that a few errors on a quiet server do not alarm
+                if let Some(pct) = u.server_error_percent().filter(|_| u.requests >= 50) {
+                    let file = u.path.rsplit('/').next().unwrap_or(&u.path);
+                    let msg = || format!("{name}: {pct:.1}% of {} requests failed with 5xx ({file})", u.requests);
+                    if pct >= 25.0 {
+                        push(IssueSeverity::Critical, "webserver", msg());
+                    } else if pct >= 5.0 {
+                        push(IssueSeverity::Warning, "webserver", msg());
+                    }
+                }
+            }
             for c in &x.certificates {
                 match c.days_left {
                     Some(d) if d < 0 => push(IssueSeverity::Critical, "webserver", format!("{name}: certificate {} expired {} day(s) ago", c.path, -d)),
@@ -1093,6 +1105,23 @@ mod tests {
         assert_eq!(eval(one(TaskKind::Webserver, web(true, None, None, Some(20)))).status, StatusColor::Yellow);
         assert_eq!(eval(one(TaskKind::Webserver, web(true, None, None, Some(3)))).status, StatusColor::Red);
         assert!(eval(one(TaskKind::Webserver, web(true, None, None, Some(-2)))).issues[0].message.contains("expired 2 day(s) ago"));
+    }
+
+    #[test]
+    fn webserver_usage_rules() {
+        let with_usage = |requests: u64, e5: u64| {
+            let mut w = web(true, Some(true), Some(true), None);
+            w["servers"][0]["usage"] = json!([{"path": "/var/log/nginx/access.log", "lines": requests, "requests": requests, "bytes": 1,
+                "unique_clients": 1, "first": null, "last": null, "period_seconds": null,
+                "status_classes": {"2xx": requests - e5, "5xx": e5}, "status_codes": [], "top_paths": [], "top_clients": []}]);
+            eval(one(TaskKind::Webserver, w))
+        };
+        assert_eq!(with_usage(1000, 10).status, StatusColor::Green, "1%");
+        let e = with_usage(1000, 60);
+        assert_eq!(e.status, StatusColor::Yellow);
+        assert!(e.issues[0].message.contains("6.0% of 1000 requests failed with 5xx (access.log)"), "{:?}", e.issues);
+        assert_eq!(with_usage(1000, 300).status, StatusColor::Red);
+        assert_eq!(with_usage(20, 20).status, StatusColor::Green, "too few requests to judge");
     }
 
     #[test]

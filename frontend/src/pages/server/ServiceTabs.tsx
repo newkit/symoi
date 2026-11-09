@@ -1,9 +1,11 @@
 import type { ReactNode } from "react";
-import type { FirewallData, FwGateway, PveGuest, PveNode, PveStorage, ProxmoxData, ResultPoint, Settings, WebCertificate, WebserverData } from "../../api/types";
+import { Link } from "react-router-dom";
+import type { AccessLogUsage, WebServerInfo, FirewallData, FwGateway, PveGuest, PveNode, PveStorage, ProxmoxData, ResultPoint, Settings, WebCertificate, WebserverData } from "../../api/types";
 import { EmptyState, ErrorBox, Section, UsageBar } from "../../components/ui";
 import { SortTh } from "../../components/SortTh";
 import { formatBytes, formatDateTime, formatDuration, formatNumber, relativeTime } from "../../lib/format";
 import { useSort } from "../../lib/sort";
+import { requestRate } from "../../lib/webUsage";
 import type { TabProps } from "./ServerDetailPage";
 import { StateBadge } from "./VirtTabs";
 
@@ -465,9 +467,124 @@ export function WebserverTab({ detail }: TabProps) {
               <CertTable certs={w.certificates} />
             </div>
           )}
+          <WebLogFiles server={w} files={p.data.log_files ?? []} />
         </Section>
       ))}
-      <p className="help">Configuration test and certificates usually need sudo/become (root-only configuration and key files).</p>
+      {p.data.servers.flatMap((w) => (w.usage ?? []).map((u) => <UsageSection key={`${w.software}-${u.path}`} software={w.software} u={u} />))}
+      <p className="help">
+        Configuration test, certificates and logs usually need sudo/become (root-only files). Usage statistics are computed from the newest lines of each access
+        log (task parameter “Lines for usage statistics”).
+      </p>
+    </div>
+  );
+}
+
+const STATUS_CLASS_COLORS: Record<string, string> = {
+  "2xx": "bg-emerald-500",
+  "3xx": "bg-sky-500",
+  "4xx": "bg-amber-500",
+  "5xx": "bg-red-500",
+};
+
+function UsageSection({ software, u }: { software: string; u: AccessLogUsage }) {
+  const e5 = u.status_classes["5xx"] ?? 0;
+  const e5pct = u.requests ? (e5 * 100) / u.requests : 0;
+  const rate = requestRate(u.requests, u.period_seconds);
+  const classes = Object.entries(u.status_classes).sort(([a], [b]) => a.localeCompare(b));
+  return (
+    <Section title={`Usage · ${software === "nginx" ? "nginx" : "Apache"} · ${u.path}`}>
+      <Facts
+        items={[
+          ["Requests", `${formatNumber(u.requests, 0)}${u.lines > u.requests ? ` (of ${formatNumber(u.lines, 0)} lines)` : ""}`],
+          ["Rate", rate ?? "–"],
+          ["Traffic", formatBytes(u.bytes)],
+          ["Clients", formatNumber(u.unique_clients, 0)],
+          ["Period", u.first && u.last ? `${u.first} – ${u.last}` : "–"],
+          ["Server errors (5xx)", <span key="e5" className={e5pct >= 25 ? bad : e5pct >= 5 ? warnCls : ""}>{u.requests ? `${formatNumber(e5pct, 1)}% (${e5})` : "–"}</span>],
+        ]}
+      />
+      {u.requests > 0 && (
+        <div className="mt-4">
+          <div className="mb-1 text-xs font-medium uppercase tracking-wide text-zinc-400">Status codes</div>
+          <div className="flex h-3 overflow-hidden rounded-full bg-zinc-200 dark:bg-zinc-800" role="img" aria-label="Status code distribution">
+            {classes.map(([k, n]) => (
+              <div key={k} className={STATUS_CLASS_COLORS[k] ?? "bg-zinc-400"} style={{ width: `${(n * 100) / u.requests}%` }} title={`${k}: ${n}`} />
+            ))}
+          </div>
+          <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-xs text-zinc-600 dark:text-zinc-400">
+            {u.status_codes.map((c) => (
+              <span key={c.code} className="inline-flex items-center gap-1">
+                <span className={`size-2 rounded-full ${STATUS_CLASS_COLORS[`${c.code[0]}xx`] ?? "bg-zinc-400"}`} />
+                {c.code}: {formatNumber(c.count, 0)}
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
+      <div className="mt-4 grid gap-4 lg:grid-cols-2">
+        <TopTable title="Top paths" rows={u.top_paths.map((p) => ({ key: p.path, requests: p.requests }))} total={u.requests} label="Path" />
+        <TopTable title="Top clients" rows={u.top_clients.map((c) => ({ key: c.client, requests: c.requests }))} total={u.requests} label="Client" />
+      </div>
+    </Section>
+  );
+}
+
+function TopTable({ title, rows, total, label }: { title: string; rows: { key: string; requests: number }[]; total: number; label: string }) {
+  const [sorted, sort] = useSort(rows, { key: (r) => r.key, requests: (r) => r.requests }, { key: "requests", dir: "desc" });
+  if (rows.length === 0) return null;
+  return (
+    <div>
+      <div className="mb-1 text-xs font-medium uppercase tracking-wide text-zinc-400">{title}</div>
+      <table className="table-base tabular">
+        <thead>
+          <tr>
+            <SortTh sort={sort} k="key">{label}</SortTh>
+            <SortTh sort={sort} k="requests" numeric>Requests</SortTh>
+          </tr>
+        </thead>
+        <tbody>
+          {sorted.map((r) => (
+            <tr key={r.key}>
+              <td className="max-w-xs truncate font-mono text-xs" title={r.key}>
+                {r.key}
+              </td>
+              <td className="text-right">
+                {formatNumber(r.requests, 0)} <span className="text-xs text-zinc-500">({formatNumber((r.requests * 100) / (total || 1), 1)}%)</span>
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+/** Access / error logs of one web server, linked to the Logs tab. */
+function WebLogFiles({ server, files }: { server: WebServerInfo; files: NonNullable<WebserverData["log_files"]> }) {
+  const paths = [...(server.access_logs ?? []), ...(server.error_logs ?? [])];
+  const mine = files.filter((f) => paths.includes(f.path) || (!f.exists && f.error));
+  if (mine.length === 0) return null;
+  return (
+    <div className="mt-4">
+      <div className="mb-1 text-xs font-medium uppercase tracking-wide text-zinc-400">Log files</div>
+      <ul className="space-y-1 text-sm">
+        {mine.map((f) => (
+          <li key={f.path} className="flex flex-wrap items-center gap-2">
+            <span className="text-xs text-zinc-500">{(server.error_logs ?? []).includes(f.path) ? "error" : "access"}</span>
+            {f.log_file_id ? (
+              <Link className="font-mono text-xs text-sky-700 hover:underline dark:text-sky-300" to={`?tab=logs&log=${f.log_file_id}`}>
+                {f.path}
+              </Link>
+            ) : (
+              <span className="font-mono text-xs">{f.path}</span>
+            )}
+            {f.exists && <span className="text-xs text-zinc-500">{formatBytes(f.size)}{f.truncated ? " (tail)" : ""}</span>}
+            {f.error_count > 0 && <span className={`text-xs ${bad}`}>{f.error_count} errors</span>}
+            {f.warning_count > 0 && <span className={`text-xs ${warnCls}`}>{f.warning_count} warnings</span>}
+            {f.error && <span className="text-xs text-zinc-400">{f.error}</span>}
+          </li>
+        ))}
+      </ul>
     </div>
   );
 }

@@ -834,6 +834,10 @@ async fn webserver_cleanup_and_detection_on_prepared_test_target() {
     assert!(nginx.vhosts.iter().any(|v| v == "test.example"), "{:?}", nginx.vhosts);
     let cert = nginx.certificates.iter().find(|c| c.path == "/etc/ssl/symo/test.crt").expect("certificate");
     assert!(matches!(cert.days_left, Some(9..=10)), "{cert:?}");
+    // real nginx access log (prepared with 50 requests, 5 of them 502)
+    let u = nginx.usage.iter().find(|u| u.path == "/var/log/nginx/access.log").expect("nginx access log usage");
+    assert!(u.requests >= 50 && u.status_classes.get("5xx").copied().unwrap_or(0) >= 5, "{u:?}");
+    assert!(w.log_files.iter().any(|l| l.path == "/var/log/nginx/error.log" && l.local_file.is_some()), "{:?}", w.log_files);
     let apache = w.servers.iter().find(|s| s.software == "apache").expect("apache");
     assert!(apache.running && apache.config_ok == Some(true), "{apache:?}");
     assert!(apache.listen.iter().any(|l| l.contains("8081")), "{:?}", apache.listen);
@@ -919,32 +923,132 @@ async fn lxc_playbook_with_stub_commands() {
     assert!(incus.containers.iter().any(|c| c.name == "win" && c.kind == "vm" && c.state == "stopped" && c.autostart));
 }
 
-/// lvm/lxc capability detection (detect.py): LVM only when an active logical
-/// volume exists (device-mapper uuid "LVM-…" in sysfs), LXC with any manager.
-#[test]
-fn detect_lvm_and_lxc() {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../ansible/playbooks/files/detect.py");
-    let stubs = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../testenv/stubs");
+/// Capability detection (os_info.yml): LVM only when an active logical volume
+/// exists (device-mapper uuid "LVM-…" in sysfs), LXC and libvirt with their
+/// commands, pfSense / OPNsense / Proxmox with theirs.
+#[tokio::test]
+async fn detect_capabilities_with_stub_commands() {
+    if !ansible_available() {
+        return;
+    }
     let root = tempfile::tempdir().unwrap();
-    let detect = |path: String| -> Vec<String> {
-        let out = Command::new("python3").arg(&dir).env("PATH", path).env("SYMO_ROOT", root.path()).output().unwrap();
-        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-        serde_json::from_value(v["capabilities"].clone()).unwrap()
+    let detect = |root: String| async move {
+        let o = runner().run("os_info.yml", &Target::local(), &stub_env(json!({"SYMO_ROOT": root}))).await.unwrap();
+        assert!(o.success, "{:?}\n{}", o.error, o.output);
+        let os: OsInfoData = serde_json::from_value(TaskKind::OsInfo.normalize_output(o.result.unwrap()).unwrap()).unwrap();
+        os.capabilities
     };
-    let with_stubs = format!("{}:/usr/bin:/bin", stubs.display());
-    // no device-mapper device: lvm2 installed but not in use
+    let root_s = root.path().display().to_string();
+    // no device-mapper device with an LVM uuid: lvm2 installed but not in use
     std::fs::create_dir_all(root.path().join("sys/block/dm-0/dm")).unwrap();
     std::fs::write(root.path().join("sys/block/dm-0/dm/uuid"), "CRYPT-LUKS2-abc").unwrap();
-    let caps = detect(with_stubs.clone());
-    assert!(caps.contains(&"lxc".to_string()), "{caps:?}");
-    assert!(!caps.contains(&"lvm".to_string()), "no active LV: {caps:?}");
+    let caps = detect(root_s.clone()).await;
+    for c in ["linux", "lxc", "libvirt", "proxmox", "opnsense"] {
+        assert!(caps.iter().any(|x| x == c), "{c} missing: {caps:?}");
+    }
+    assert!(!caps.iter().any(|x| x == "lvm"), "no active LV: {caps:?}");
     std::fs::create_dir_all(root.path().join("sys/block/dm-1/dm")).unwrap();
     std::fs::write(root.path().join("sys/block/dm-1/dm/uuid"), "LVM-abcdef").unwrap();
-    assert!(detect(with_stubs).contains(&"lvm".to_string()));
+    assert!(detect(root_s).await.iter().any(|x| x == "lvm"));
+}
+
+/// The collectors are plain Ansible playbooks – no helper scripts copied to
+/// the servers.
+#[test]
+fn collectors_are_native_playbooks() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../ansible/playbooks");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
+    files.extend(std::fs::read_dir(dir.join("includes")).unwrap().map(|e| e.unwrap().path()));
+    for f in files.iter().filter(|p| p.extension().is_some_and(|e| e == "yml")) {
+        let text = std::fs::read_to_string(f).unwrap();
+        for forbidden in ["ansible.builtin.script", "script:", "files/"] {
+            assert!(!text.contains(forbidden), "{} uses {forbidden}", f.display());
+        }
+    }
+    assert!(!dir.join("files").exists(), "no helper script directory");
+}
+
+#[tokio::test]
+async fn libvirt_playbook_with_stub_virsh() {
+    if !ansible_available() {
+        return;
+    }
+    let o = runner().run("libvirt.yml", &Target::local(), &stub_env(json!({}))).await.unwrap();
+    assert!(o.success, "{:?}\n{}", o.error, o.output);
+    let d: LibvirtData = serde_json::from_value(TaskKind::Libvirt.normalize_output(o.result.unwrap()).unwrap()).unwrap();
+    assert!(d.available && d.error.is_none(), "{:?}", d.error);
+    assert_eq!((d.uri.as_str(), d.version.as_deref()), ("qemu:///system", Some("9.0.0")));
+    let web = d.domains.iter().find(|x| x.name == "web").unwrap();
+    assert_eq!((web.state.as_str(), web.vcpus, web.max_memory_kb, web.used_memory_kb, web.autostart, web.persistent),
+               ("running", Some(2), Some(2_097_152), Some(1_048_576), Some(true), Some(true)));
+    assert!(d.domains.iter().any(|x| x.name == "broken" && x.state == "crashed" && x.autostart == Some(false)));
+    let pool = &d.pools[0];
+    assert_eq!((pool.name.as_str(), pool.capacity_bytes, pool.allocation_bytes, pool.autostart), ("default", Some(107_374_182_400), Some(96_636_764_160), Some(true)));
+    assert!(d.networks.iter().any(|n| n.name == "default" && n.active && n.bridge.as_deref() == Some("virbr0")));
+    assert!(d.networks.iter().any(|n| n.name == "isolated" && !n.active && n.autostart));
+}
+
+/// Log discovery, log transfer and usage statistics against a stub nginx
+/// whose configuration points to a generated access log.
+#[tokio::test]
+async fn webserver_logs_and_usage_with_stub_nginx() {
+    if !ansible_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let access = dir.path().join("access.log");
+    let error = dir.path().join("error.log");
+    let mut log = String::new();
+    for i in 0..120 {
+        let (status, path) = match i % 12 {
+            0 => (503, "/api/slow?x=1"),
+            1 | 2 => (404, "/missing"),
+            _ => (200, if i % 2 == 0 { "/" } else { "/index.html" }),
+        };
+        let ip = format!("10.0.0.{}", i % 7);
+        log += &format!("{ip} - - [09/Nov/2026:10:{:02}:00 +0000] \"GET {path} HTTP/1.1\" {status} 1000 \"-\" \"curl/8\"\n", i / 2);
+    }
+    log += "this line is not in the log format\n";
+    std::fs::write(&access, log).unwrap();
+    std::fs::write(&error, "2026/11/09 10:00:00 [error] 12#12: *1 upstream timed out\n").unwrap();
+    let bin = tempfile::tempdir().unwrap();
+    let conf = format!("server {{\n  listen 80;\n  server_name example.org www.example.org;\n  access_log {} combined;\n  error_log {} warn;\n}}\n",
+                       access.display(), error.display());
+    std::fs::write(bin.path().join("nginx"), format!(
+        "#!/bin/sh\ncase \"$1\" in\n  -v) echo 'nginx version: nginx/1.25.3' >&2 ;;\n  -t) echo 'nginx: configuration file test is successful' >&2 ;;\n  -T) cat <<'CONF'\n{conf}CONF\n ;;\nesac\n")).unwrap();
+    std::fs::set_permissions(bin.path().join("nginx"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.path().display(), std::env::var("PATH").unwrap());
+    let params = TaskKind::Webserver.sanitize_params(&json!({"stats_lines": 1000})).unwrap();
+    let mut vars = params.as_object().unwrap().clone();
+    vars.insert("symo_env".into(), json!({"PATH": path}));
+    let o = runner().run("webserver.yml", &Target::local(), &Value::Object(vars)).await.unwrap();
+    assert!(o.success, "{:?}\n{}", o.error, o.output);
+    let d: WebserverData = serde_json::from_value(TaskKind::Webserver.normalize_output(o.result.clone().unwrap()).unwrap()).unwrap();
+    let nginx = d.servers.iter().find(|s| s.software == "nginx").expect("nginx");
+    assert_eq!((nginx.version.as_deref(), nginx.config_ok), (Some("1.25.3"), Some(true)));
+    assert_eq!(nginx.vhosts, vec!["example.org", "www.example.org"]);
+    assert_eq!(nginx.access_logs, vec![access.display().to_string()]);
+    assert_eq!(nginx.error_logs, vec![error.display().to_string()]);
+    let u = &nginx.usage[0];
+    assert_eq!((u.lines, u.requests, u.bytes, u.unique_clients), (121, 120, 120_000, 7));
+    assert_eq!((u.status_classes.get("2xx"), u.status_classes.get("4xx"), u.status_classes.get("5xx")), (Some(&90), Some(&20), Some(&10)));
+    assert_eq!(u.status_codes[0], StatusCount { code: "200".into(), count: 90 });
+    assert_eq!(u.top_paths.iter().find(|p| p.path == "/api/slow").map(|p| p.requests), Some(10), "query string removed");
+    assert_eq!(u.top_clients.len(), 7);
+    assert_eq!((u.first.as_deref(), u.last.as_deref()), (Some("09/Nov/2026:10:00:00 +0000"), Some("09/Nov/2026:10:59:00 +0000")));
+    assert_eq!(u.period_seconds, Some(59 * 60));
+    assert!((u.server_error_percent().unwrap() - 8.33).abs() < 0.01);
+    // both log files were transferred for the log store
+    for f in [&access, &error] {
+        let lf = d.log_files.iter().find(|l| l.path == f.display().to_string()).expect("log file entry");
+        assert!(lf.exists && lf.error.is_none(), "{lf:?}");
+        let local = lf.local_file.as_deref().expect("transferred");
+        assert!(o.output_dir().join(local).is_file(), "{local} fetched");
+    }
 }
 
 /// A task's own playbook: an edited copy of a built-in one still finds the
-/// helper scripts (files/), a custom one may write any JSON object.
+/// shared variables (group_vars/), a custom one may write any JSON object.
 #[tokio::test]
 async fn inline_playbooks() {
     if !ansible_available() {

@@ -1,0 +1,12 @@
+---
+# Shared by all playbooks (loaded automatically, next to the playbooks).
+
+# Commands in sbin and snap directories are also found for non-root logins.
+symo_tool_path: /usr/local/sbin:/usr/local/bin:/usr/sbin:/sbin:/usr/bin:/bin:/snap/bin
+
+# Play environment of the collectors: symo_env (test hook: stub commands on
+# PATH, SYMO_ROOT) first, then the tool path. Not settable through task
+# parameters (they are whitelisted per task kind).
+symo_tool_env: >-
+  {{ (symo_env | default({})) | combine({'PATH':
+       (((symo_env | default({})).PATH ~ ':') if (symo_env | default({})).PATH is defined else '') ~ symo_tool_path}) }}

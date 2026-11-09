@@ -24,6 +24,14 @@ server {
 CONF
 nginx -t >/dev/null 2>&1 && (nginx || true)
 
+# access log entries for the usage statistics: 45 x 200, 5 x 502
+i=0
+while [ $i -lt 50 ]; do
+  status=200; [ $((i % 10)) -eq 9 ] && status=502
+  echo "10.0.0.$((i % 4)) - - [09/Nov/2026:10:$((10 + i)):00 +0000] \"GET /page$((i % 3)) HTTP/1.1\" $status 512 \"-\" \"test\"" >> /var/log/nginx/access.log
+  i=$((i + 1))
+done
+
 # apache on 8081 (nginx owns 80)
 sed -i 's/^Listen 80$/Listen 8081/' /etc/apache2/ports.conf
 sed -i 's/<VirtualHost \*:80>/<VirtualHost *:8081>/' /etc/apache2/sites-enabled/000-default.conf

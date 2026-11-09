@@ -1,41 +1,153 @@
 ---
-# Maintenance: clear package caches, old systemd journal entries and old files
-# in /tmp and /var/tmp (files/cleanup.py).
-# CHANGES THE SERVER (unless dry_run). The seeded task is not periodic; it only
-# runs when it is selected explicitly. Needs root or sudo (enable "use sudo").
-# Parameters: package_cache (bool), journal_days (int, 0 = skip),
-#             tmp_days (int, 0 = skip), dry_run (bool)
+# Maintenance: clear the package manager cache, vacuum the systemd journal and
+# delete old temp files. Changes the server! Needs sudo/become or root.
+# Temp files: regular files and symlinks in /tmp and /var/tmp whose
+# modification AND access time are older than tmp_days, afterwards empty
+# directories of that age. Stays on the filesystem of the temp directory and
+# skips sockets, pipes, devices and paths of systemd / X11 / snap / PostgreSQL.
+# Parameters: package_cache (bool, true), journal_days (int, 30; 0 = keep),
+#             tmp_days (int, 10; 0 = keep), dry_run (bool, false)
 # Output: {dry_run, freed_bytes, steps: [{name, freed_bytes, detail}]}
 - name: Clear cache and temp files
   hosts: all
   gather_facts: true
   gather_subset: [min]
+  environment: "{{ symo_tool_env }}"
   vars:
     priv: "{{ use_become | default(false) | bool }}"
+    dry: "{{ dry_run | default(false) | bool }}"
+    jdays: "{{ journal_days | default(30) | int }}"
+    tdays: "{{ tmp_days | default(10) | int }}"
+    tmp_minutes: "{{ tdays | int * 1440 }}"
+    # package manager -> cache directories and clean command
+    caches:
+      apt: {paths: [/var/cache/apt/archives], cmd: [apt-get, -o, "DPkg::Lock::Timeout=300", clean], shown: apt-get clean}
+      dnf: {paths: [/var/cache/dnf, /var/cache/libdnf5], cmd: [dnf, clean, all], shown: dnf clean all}
+      dnf5: {paths: [/var/cache/dnf, /var/cache/libdnf5], cmd: [dnf, clean, all], shown: dnf clean all}
+      yum: {paths: [/var/cache/yum], cmd: [yum, clean, all], shown: yum clean all}
+      zypper: {paths: [/var/cache/zypp/packages], cmd: [zypper, --non-interactive, clean, --all], shown: zypper clean --all}
+    pkg: "{{ caches[ansible_facts.pkg_mgr] | default(none) }}"
+    # find(1) tests that keep files of running services
+    keep: >-
+      ! -path '*/.X11-unix*' ! -path '*/.ICE-unix*' ! -path '*/.XIM-unix*' ! -path '*/.font-unix*'
+      ! -path '*/.Test-unix*' ! -path '*/systemd-private-*' ! -path '*/snap-private-tmp*' ! -path '*/.s.PGSQL*'
+  become: "{{ priv }}"
   tasks:
-    # nothing is changed before this check
     - name: Require root or sudo
       ansible.builtin.fail:
         msg: "Clearing caches needs root privileges – enable 'use sudo' for this server (or log in as root)"
       when: not (priv | bool) and (ansible_facts.user_uid | default(1) | int) != 0
 
-    - name: Clear caches and temp files
-      ansible.builtin.script:
-        cmd: >-
-          files/cleanup.py
-          {{ 1 if (package_cache | default(true) | bool) else 0 }}
-          {{ journal_days | default(30) | int }}
-          {{ tmp_days | default(10) | int }}
-          {{ 1 if (dry_run | default(false) | bool) else 0 }}
-        executable: "{{ ansible_facts.python.executable | default('python3') }}"
-      register: out
+    # ---------------- package cache ----------------
+    - name: Package cache size before
+      ansible.builtin.shell: "du -sb {{ pkg.paths | map('quote') | join(' ') }} 2>/dev/null | awk '{s+=$1} END {print s+0}'"
+      register: cache_before
       changed_when: false
-      timeout: 1800
-      become: "{{ priv }}"
+      when: package_cache | default(true) | bool and pkg is not none
+
+    - name: Clear the package cache
+      ansible.builtin.command:
+        argv: "{{ pkg.cmd }}"
+      register: cache_clean
+      changed_when: true
+      failed_when: false
+      timeout: 900
+      when: package_cache | default(true) | bool and pkg is not none and not dry | bool
+
+    - name: Package cache size after
+      ansible.builtin.shell: "du -sb {{ pkg.paths | map('quote') | join(' ') }} 2>/dev/null | awk '{s+=$1} END {print s+0}'"
+      register: cache_after
+      changed_when: false
+      when: cache_clean is not skipped and cache_clean.rc | default(1) == 0
+
+    # ---------------- journal ----------------
+    - name: Journal disk usage before
+      ansible.builtin.command: journalctl --disk-usage
+      register: journal_before
+      changed_when: false
+      failed_when: false
+      when: jdays | int > 0
+
+    - name: Vacuum the journal
+      ansible.builtin.command: "journalctl --vacuum-time={{ jdays }}d"
+      register: journal_vacuum
+      changed_when: true
+      failed_when: false
+      timeout: 900
+      when: jdays | int > 0 and journal_before.rc | default(1) == 0 and not dry | bool
+
+    - name: Journal disk usage after
+      ansible.builtin.command: journalctl --disk-usage
+      register: journal_after
+      changed_when: false
+      failed_when: false
+      when: journal_vacuum is not skipped and journal_vacuum.rc | default(1) == 0
+
+    # ---------------- temp files ----------------
+    - name: "{{ 'Find' if dry | bool else 'Delete' }} old temp files"
+      ansible.builtin.shell: >-
+        find /tmp /var/tmp -xdev \( -type f -o -type l \) -mmin +{{ tmp_minutes }} -amin +{{ tmp_minutes }} {{ keep }}
+        -printf '%s\n' {{ '' if dry | bool else '-delete' }} 2>/dev/null | awk '{n++; s+=$1} END {print n+0, s+0}'
+      register: tmp_files
+      changed_when: not dry | bool and (tmp_files.stdout.split() | first | int) > 0
+      timeout: 900
+      when: tdays | int > 0
+
+    - name: "{{ 'Find' if dry | bool else 'Delete' }} old empty directories"
+      ansible.builtin.shell: >-
+        find /tmp /var/tmp -xdev -mindepth 1 -depth -type d -empty -mmin +{{ tmp_minutes }} {{ keep }}
+        -printf 'x\n' {{ '' if dry | bool else '-delete' }} 2>/dev/null | wc -l
+      register: tmp_dirs
+      changed_when: not dry | bool and (tmp_dirs.stdout | int) > 0
+      timeout: 900
+      when: tdays | int > 0
+
+    - name: Build result
+      ansible.builtin.set_fact:
+        symo_result: >-
+          {%- macro jsize(r) -%}
+            {%- set m = ((r.stdout | default('')) ~ (r.stderr | default(''))) | regex_findall('take up ([\d.]+)\s*([KMGT]?)B?') | first | default([]) -%}
+            {%- if m -%}{{ ((m[0] | float) * {'': 1, 'K': 1024, 'M': 1048576, 'G': 1073741824, 'T': 1099511627776}[m[1]]) | int }}{%- endif -%}
+          {%- endmacro -%}
+          {%- macro tail(r) -%}{{ ((r.stderr or r.stdout) | trim)[-300:] }}{%- endmacro -%}
+          {%- set ns = namespace(steps=[]) -%}
+          {%- if package_cache | default(true) | bool -%}
+            {%- if pkg is none -%}
+              {%- set ns.steps = ns.steps + [{'name': 'package cache', 'freed_bytes': 0, 'detail': 'no supported package manager'}] -%}
+            {%- elif dry | bool -%}
+              {%- set ns.steps = ns.steps + [{'name': 'package cache', 'freed_bytes': cache_before.stdout | int, 'detail': 'would run: ' ~ pkg.shown}] -%}
+            {%- elif cache_clean.rc != 0 -%}
+              {%- set ns.steps = ns.steps + [{'name': 'package cache', 'freed_bytes': 0, 'detail': pkg.shown ~ ' failed: ' ~ tail(cache_clean)}] -%}
+            {%- else -%}
+              {%- set ns.steps = ns.steps + [{'name': 'package cache', 'freed_bytes': [0, (cache_before.stdout | int) - (cache_after.stdout | int)] | max, 'detail': pkg.shown}] -%}
+            {%- endif -%}
+          {%- endif -%}
+          {%- if jdays | int > 0 -%}
+            {%- if journal_before.rc | default(1) != 0 -%}
+              {%- set ns.steps = ns.steps + [{'name': 'journal', 'freed_bytes': 0, 'detail': 'no systemd journal'}] -%}
+            {%- elif dry | bool -%}
+              {%- set ns.steps = ns.steps + [{'name': 'journal', 'freed_bytes': 0,
+                   'detail': 'would run: journalctl --vacuum-time=%sd (journal uses %s bytes)' | format(jdays, jsize(journal_before) or 'unknown')}] -%}
+            {%- elif journal_vacuum.rc != 0 -%}
+              {%- set ns.steps = ns.steps + [{'name': 'journal', 'freed_bytes': 0, 'detail': 'journalctl --vacuum-time failed: ' ~ tail(journal_vacuum)}] -%}
+            {%- else -%}
+              {%- set b, a = jsize(journal_before), jsize(journal_after) -%}
+              {%- set ns.steps = ns.steps + [{'name': 'journal', 'freed_bytes': ([0, (b | int) - (a | int)] | max) if b and a else 0,
+                   'detail': 'journalctl --vacuum-time=%sd' | format(jdays)}] -%}
+            {%- endif -%}
+          {%- endif -%}
+          {%- if tdays | int > 0 -%}
+            {%- set files, freed = tmp_files.stdout.split() | map('int') | list -%}
+            {%- set dirs = tmp_dirs.stdout | int -%}
+            {%- set ns.steps = ns.steps + [{'name': 'temp files', 'freed_bytes': freed,
+                 'detail': '%s %d file(s) and %d empty director%s older than %d days in /tmp and /var/tmp'
+                           | format('would remove' if dry | bool else 'removed', files, dirs, 'y' if dirs == 1 else 'ies', tdays | int)}] -%}
+          {%- endif -%}
+          {{ {'dry_run': dry | bool, 'freed_bytes': ns.steps | map(attribute='freed_bytes') | sum, 'steps': ns.steps} }}
 
     - name: Write result
       ansible.builtin.copy:
-        content: "{{ out.stdout | from_json | to_json }}"
+        content: "{{ symo_result | to_json }}"
         dest: "{{ output_file }}"
         mode: "0600"
       delegate_to: localhost

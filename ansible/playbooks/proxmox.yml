@@ -1,27 +1,98 @@
 ---
 # Status: Proxmox VE – version, cluster quorum, nodes, VMs/containers,
-# storages and the last backup jobs (files/proxmox.py, pvesh). Needs sudo/become
-# or a root login.
+# storages and the last backup jobs of the node (pvesh, JSON output).
+# Needs sudo/become or a root login.
 # Output: {available, error, version, node, cluster_name, quorate, nodes, guests, storages, backups}
 - name: Collect Proxmox VE status
   hosts: all
   gather_facts: true
   gather_subset: [min]
-  # test hook (stub commands on PATH); not settable through task parameters
-  environment: "{{ symo_env | default({}) }}"
+  environment: "{{ symo_tool_env }}"
+  become: "{{ use_become | default(false) | bool }}"
   tasks:
-    - name: Run the Proxmox collector
-      ansible.builtin.script:
-        cmd: files/proxmox.py
-        executable: "{{ ansible_facts.python.executable | default('python3') }}"
-      register: out
+    - name: Find pvesh
+      ansible.builtin.shell: command -v pvesh
+      register: pvesh
       changed_when: false
-      timeout: 600
-      become: "{{ use_become | default(false) | bool }}"
+      failed_when: false
+
+    - name: Query the cluster
+      ansible.builtin.command:
+        argv: [pvesh, get, "{{ item }}", --output-format, json]
+      loop: [/version, /cluster/status, /cluster/resources]
+      register: api
+      changed_when: false
+      failed_when: false
+      timeout: 120
+      when: pvesh.rc == 0
+
+    - name: Determine the local node
+      ansible.builtin.set_fact:
+        api_ok: "{{ pvesh.rc == 0 and api.results | rejectattr('rc', 'equalto', 0) | list | length == 0 }}"
+        pve_node: >-
+          {%- set local = [] -%}
+          {%- if pvesh.rc == 0 and api.results[1].rc == 0 -%}
+            {%- set local = api.results[1].stdout | from_json | selectattr('type', 'equalto', 'node') | selectattr('local', 'defined')
+                            | selectattr('local') | map(attribute='name') | list -%}
+          {%- endif -%}
+          {{ local[0] if local else ansible_facts.hostname | default('') | regex_replace('\..*$', '') }}
+
+    - name: Query the last backup jobs
+      ansible.builtin.command:
+        argv: [pvesh, get, "/nodes/{{ pve_node }}/tasks", --typefilter, vzdump, --limit, "10", --output-format, json]
+      register: backups
+      changed_when: false
+      failed_when: false
+      timeout: 120
+      when: api_ok | bool
+
+    - name: Build result
+      ansible.builtin.set_fact:
+        symo_result: >-
+          {%- set ns = namespace(error=none, version=none, cluster=none, quorate=none, nodes=[], guests=[], storages=[], backups=[]) -%}
+          {%- if pvesh.rc == 0 and not api_ok | bool -%}
+            {%- set bad = api.results | rejectattr('rc', 'equalto', 0) | first -%}
+            {%- set ns.error = (((bad.stderr or bad.stdout or 'pvesh failed') | trim).splitlines() | last)[:500] -%}
+          {%- elif api_ok | bool -%}
+            {%- set status = api.results[1].stdout | from_json -%}
+            {%- set cluster = status | selectattr('type', 'equalto', 'cluster') | list -%}
+            {%- set ns.version = (api.results[0].stdout | from_json).version | default(none) -%}
+            {%- set ns.cluster = cluster[0].name if cluster else none -%}
+            {%- set ns.quorate = (cluster[0].quorate | bool) if cluster else none -%}
+            {%- for r in api.results[2].stdout | from_json -%}
+              {%- set cpu = ((r.cpu * 100) | round(1)) if r.cpu is defined and r.cpu is number else none -%}
+              {%- if r.type == 'node' -%}
+                {%- set ns.nodes = ns.nodes + [{'name': r.node | default(''), 'online': r.status | default('') == 'online',
+                     'cpu_percent': cpu, 'maxcpu': r.maxcpu | default(none), 'mem_bytes': r.mem | default(none),
+                     'maxmem_bytes': r.maxmem | default(none), 'uptime_seconds': r.uptime | default(none)}] -%}
+              {%- elif r.type in ['qemu', 'lxc'] -%}
+                {%- set ns.guests = ns.guests + [{'vmid': r.vmid | default(none), 'name': r.name | default(r.vmid | string),
+                     'kind': r.type, 'node': r.node | default(''), 'status': r.status | default('unknown'),
+                     'template': r.template | default(0) | bool, 'cpu_percent': cpu, 'maxcpu': r.maxcpu | default(none),
+                     'mem_bytes': r.mem | default(none), 'maxmem_bytes': r.maxmem | default(none),
+                     'uptime_seconds': r.uptime | default(none)}] -%}
+              {%- elif r.type == 'storage' -%}
+                {%- set ns.storages = ns.storages + [{'name': r.storage | default(''), 'node': r.node | default(''),
+                     'kind': r.plugintype | default(none), 'status': r.status | default('unknown'),
+                     'shared': r.shared | default(0) | bool, 'total_bytes': r.maxdisk | default(none),
+                     'used_bytes': r.disk | default(none)}] -%}
+              {%- endif -%}
+            {%- endfor -%}
+            {%- if backups.rc | default(1) == 0 -%}
+              {%- for t in backups.stdout | from_json -%}
+                {#- finished jobs carry a status: "OK", "job errors", an error text, ... -#}
+                {%- set ns.backups = ns.backups + [{'starttime': t.starttime | default(none), 'endtime': t.endtime | default(none),
+                     'status': t.status | default('running', true), 'id': t.id | default('', true)}] -%}
+              {%- endfor -%}
+            {%- endif -%}
+          {%- endif -%}
+          {{ {'available': pvesh.rc == 0, 'error': ns.error, 'version': ns.version, 'node': pve_node if api_ok | bool else none,
+              'cluster_name': ns.cluster, 'quorate': ns.quorate, 'nodes': ns.nodes,
+              'guests': ns.guests | sort(attribute='vmid'), 'storages': ns.storages, 'backups': ns.backups} }}
 
     - name: Write result
       ansible.builtin.copy:
-        content: "{{ out.stdout | from_json | to_json }}"
+        content: "{{ symo_result | to_json }}"
         dest: "{{ output_file }}"
         mode: "0600"
       delegate_to: localhost

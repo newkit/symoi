@@ -1,0 +1,21 @@
+#!/bin/sh
+# stub: virsh -c URI … – a running VM, a crashed VM, a pool and two networks
+shift 2   # -c URI
+case "$1" in
+  version) printf 'Compiled against library: libvirt 9.0.0\nUsing library: libvirt 9.0.0\nUsing API: QEMU 9.0.0\n' ;;
+  list) printf 'web\nbroken\n\n' ;;
+  dominfo)
+    case "$2" in
+      web) printf 'Id:             1\nName:           web\nState:          running\nCPU(s):         2\nMax memory:     2097152 KiB\nUsed memory:    1048576 KiB\nPersistent:     yes\nAutostart:      enable\n' ;;
+      broken) printf 'Id:             -\nName:           broken\nState:          crashed\nCPU(s):         1\nMax memory:     524288 KiB\nUsed memory:    0 KiB\nPersistent:     yes\nAutostart:      disable\n' ;;
+    esac ;;
+  pool-list) printf 'default\n' ;;
+  pool-info) printf 'Name:           default\nState:          running\nAutostart:      yes\nCapacity:       107374182400\nAllocation:     96636764160\nAvailable:      10737418240\n' ;;
+  net-list) printf 'default\nisolated\n' ;;
+  net-info)
+    case "$2" in
+      default) printf 'Name:           default\nActive:         yes\nPersistent:     yes\nAutostart:      yes\nBridge:         virbr0\n' ;;
+      *) printf 'Name:           isolated\nActive:         no\nPersistent:     yes\nAutostart:      yes\nBridge:         virbr1\n' ;;
+    esac ;;
+  *) echo "virsh stub: unknown command $1" >&2; exit 1 ;;
+esac

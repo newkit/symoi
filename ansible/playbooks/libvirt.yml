@@ -1,25 +1,123 @@
 ---
-# Status: libvirt virtual machines, storage pools and networks via virsh
-# (files/libvirt.py, Python standard library only). qemu:///system needs
-# sudo/become or the libvirt group.
-# Parameters: libvirt_uri (string, default qemu:///system)
+# Status: libvirt virtual machines, storage pools and networks via virsh.
+# qemu:///system needs sudo/become or the libvirt group.
+# Parameters: libvirt_uri (string, default qemu:///system; test:///default = mock driver)
 # Output: {available, uri, version, error, domains: [...], pools: [...], networks: [...]}
 - name: Collect libvirt virtual machines
   hosts: all
   gather_facts: false
+  environment: "{{ symo_tool_env }}"
+  become: "{{ use_become | default(false) | bool }}"
+  vars:
+    uri: "{{ libvirt_uri | default('qemu:///system') }}"
   tasks:
-    - name: Run the libvirt collector
-      ansible.builtin.script:
-        cmd: "files/libvirt.py {{ libvirt_uri | default('qemu:///system') | quote }}"
-        executable: python3
-      register: out
+    - name: Find virsh
+      ansible.builtin.shell: command -v virsh
+      register: virsh
       changed_when: false
-      timeout: 180
-      become: "{{ use_become | default(false) | bool }}"
+      failed_when: false
+
+    - name: Connect (version) and list the objects
+      ansible.builtin.command:
+        argv: "{{ ['virsh', '-c', uri] + item }}"
+      loop:
+        - [version]
+        - [list, --all, --name]
+        - [pool-list, --all, --name]
+        - [net-list, --all, --name]
+      register: lists
+      changed_when: false
+      failed_when: false
+      timeout: 60
+      when: virsh.rc == 0
+
+    - name: Set the object names
+      ansible.builtin.set_fact:
+        connected: "{{ virsh.rc == 0 and lists.results[0].rc == 0 and lists.results[1].rc == 0 }}"
+        domain_names: "{{ lists.results[1].stdout_lines | map('trim') | select | list if virsh.rc == 0 and lists.results[1].rc == 0 else [] }}"
+        pool_names: "{{ lists.results[2].stdout_lines | map('trim') | select | list if virsh.rc == 0 and lists.results[2].rc == 0 else [] }}"
+        net_names: "{{ lists.results[3].stdout_lines | map('trim') | select | list if virsh.rc == 0 and lists.results[3].rc == 0 else [] }}"
+
+    - name: Domain details
+      ansible.builtin.command:
+        argv: [virsh, -c, "{{ uri }}", dominfo, "{{ item }}"]
+      loop: "{{ domain_names if connected | bool else [] }}"
+      register: dominfo
+      changed_when: false
+      failed_when: false
+      timeout: 60
+
+    - name: Storage pool details
+      ansible.builtin.command:
+        argv: [virsh, -c, "{{ uri }}", pool-info, --bytes, "{{ item }}"]
+      loop: "{{ pool_names if connected | bool else [] }}"
+      register: poolinfo
+      changed_when: false
+      failed_when: false
+      timeout: 60
+
+    - name: Network details
+      ansible.builtin.command:
+        argv: [virsh, -c, "{{ uri }}", net-info, "{{ item }}"]
+      loop: "{{ net_names if connected | bool else [] }}"
+      register: netinfo
+      changed_when: false
+      failed_when: false
+      timeout: 60
+
+    - name: Build result
+      ansible.builtin.set_fact:
+        symo_result: >-
+          {%- macro kv(lines) -%}
+            {%- set ns = namespace(d={}) -%}
+            {%- for l in lines if ':' in l -%}
+              {%- set k, v = l.split(':', 1) -%}
+              {%- set ns.d = ns.d | combine({k | trim | lower: v | trim}) -%}
+            {%- endfor -%}
+            {{ ns.d | to_json }}
+          {%- endmacro -%}
+          {%- macro num(v) -%}{{ (v | default('') | string) | regex_findall('^\s*(\d+)') | first | default('') }}{%- endmacro -%}
+          {%- set yes = ['yes', 'enable', 'enabled', 'true'] -%}
+          {%- set ns = namespace(error=none, version=none, domains=[], pools=[], networks=[]) -%}
+          {%- if virsh.rc == 0 and not connected | bool -%}
+            {%- set bad = lists.results[:2] | rejectattr('rc', 'equalto', 0) | first -%}
+            {%- set ns.error = (((bad.stderr or bad.stdout or 'virsh failed') | trim).splitlines() | last)[:500] -%}
+          {%- elif connected | bool -%}
+            {%- set ns.version = lists.results[0].stdout | regex_findall('Using library: libvirt ([\w.]+)') | first | default(none) -%}
+            {%- for r in dominfo.results -%}
+              {%- if r.rc == 0 -%}
+                {%- set i = kv(r.stdout_lines) | from_json -%}
+                {%- set ns.domains = ns.domains + [{'name': r.item, 'state': i.state | default('unknown'),
+                     'vcpus': (num(i['cpu(s)']) | int) if num(i['cpu(s)']) else none,
+                     'max_memory_kb': (num(i['max memory']) | int) if num(i['max memory']) else none,
+                     'used_memory_kb': (num(i['used memory']) | int) if num(i['used memory']) else none,
+                     'autostart': (i.autostart | lower in yes) if i.autostart is defined else none,
+                     'persistent': (i.persistent | lower in yes) if i.persistent is defined else none}] -%}
+              {%- else -%}
+                {%- set ns.domains = ns.domains + [{'name': r.item, 'state': ('error: ' ~ (((r.stderr or r.stdout) | trim).splitlines() | last | default('')))[:207],
+                     'vcpus': none, 'max_memory_kb': none, 'used_memory_kb': none, 'autostart': none, 'persistent': none}] -%}
+              {%- endif -%}
+            {%- endfor -%}
+            {%- for r in poolinfo.results -%}
+              {%- set i = (kv(r.stdout_lines) | from_json) if r.rc == 0 else {} -%}
+              {%- set ns.pools = ns.pools + [{'name': r.item, 'state': i.state | default('unknown'),
+                   'autostart': (i.autostart | lower in yes) if i.autostart is defined else none,
+                   'capacity_bytes': (num(i.capacity) | int) if num(i.capacity) else none,
+                   'allocation_bytes': (num(i.allocation) | int) if num(i.allocation) else none,
+                   'available_bytes': (num(i.available) | int) if num(i.available) else none}] -%}
+            {%- endfor -%}
+            {%- for r in netinfo.results -%}
+              {%- set i = (kv(r.stdout_lines) | from_json) if r.rc == 0 else {} -%}
+              {%- set ns.networks = ns.networks + [{'name': r.item, 'active': i.active | default('') | lower in yes,
+                   'autostart': i.autostart | default('') | lower in yes, 'bridge': i.bridge | default(none, true)}] -%}
+            {%- endfor -%}
+          {%- endif -%}
+          {{ {'available': virsh.rc == 0, 'uri': uri, 'version': ns.version, 'error': ns.error,
+              'domains': ns.domains, 'pools': ns.pools, 'networks': ns.networks} }}
 
     - name: Write result
       ansible.builtin.copy:
-        content: "{{ out.stdout | from_json | to_json }}"
+        content: "{{ symo_result | to_json }}"
         dest: "{{ output_file }}"
         mode: "0600"
       delegate_to: localhost

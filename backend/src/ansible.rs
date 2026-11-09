@@ -155,12 +155,12 @@ impl Runner {
     }
 
     /// Write a task's own playbook into `dir`, next to links to the built-in
-    /// helper directories (files/, includes/) so that copies of built-in
-    /// playbooks keep working.
+    /// helper directories (includes/, group_vars/) so that copies of
+    /// built-in playbooks keep working.
     async fn write_inline(&self, dir: &Path, content: &str) -> anyhow::Result<PathBuf> {
         let path = dir.join("task-playbook.yml");
         write_private(&path, content.as_bytes()).await?;
-        for sub in ["files", "includes"] {
+        for sub in ["files", "includes", "group_vars"] {
             let src = self.playbook_dir.join(sub);
             if src.is_dir() {
                 tokio::fs::symlink(src.canonicalize()?, dir.join(sub)).await?;

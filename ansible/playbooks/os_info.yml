@@ -1,6 +1,6 @@
 ---
 # Status: OS vendor, version and patch level (kernel), plus the capabilities of
-# the server (files/detect.py) that decide which tasks run on it.
+# the server that decide which tasks run on it.
 # Output: {distribution, version, major_version, release, os_family, kernel, architecture, hostname,
 #          uptime_seconds, pkg_mgr, boot_id, capabilities}
 - name: Collect OS information
@@ -8,15 +8,67 @@
   gather_facts: true
   gather_subset: [min]
   tasks:
-    # capabilities (decide which tasks/tabs apply), uptime and boot id – works on
-    # Linux and BSD (pfSense, OPNsense)
+    # capabilities decide which tasks run and which tabs are shown:
+    #   linux | freebsd/openbsd/netbsd + bsd | proxmox | pfsense | opnsense |
+    #   apache | nginx | docker | podman | libvirt | lvm | lxc
     - name: Detect capabilities
-      ansible.builtin.script:
-        cmd: files/detect.py
-        executable: "{{ ansible_facts.python.executable | default('python3') }}"
+      ansible.builtin.shell: |
+        for c in pvesh opnsense-version apache2 httpd apachectl nginx docker podman virsh lvs lxc-ls lxc incus; do
+          command -v "$c" >/dev/null 2>&1 && echo "bin:$c"
+        done
+        [ -d /etc/pve ] && echo pve-dir
+        grep -qi pfsense /etc/platform 2>/dev/null && echo pfsense-platform
+        [ -e /usr/local/sbin/pfSsh.php ] && echo pfssh
+        # active logical volumes: device-mapper uuid "LVM-…" (readable without root)
+        for u in "${SYMO_ROOT:-}"/sys/block/dm-*/dm/uuid; do
+          grep -q '^LVM-' "$u" 2>/dev/null && { echo lvm-active; break; }
+        done
+        true
       register: detect
       changed_when: false
-      timeout: 60
+      environment: "{{ symo_tool_env }}"
+
+    - name: Uptime and boot id (Linux)
+      ansible.builtin.command: cat /proc/uptime /proc/sys/kernel/random/boot_id
+      register: linux_boot
+      changed_when: false
+      failed_when: false
+      when: ansible_facts.system == 'Linux'
+
+    - name: Boot time (BSD)
+      # kern.boottime = "{ sec = 1699999999, usec = 123 } ..."
+      ansible.builtin.command: sysctl -n kern.boottime
+      register: bsd_boot
+      changed_when: false
+      failed_when: false
+      when: ansible_facts.system != 'Linux'
+
+    - name: Evaluate the detection
+      ansible.builtin.set_fact:
+        detected: >-
+          {%- set found = detect.stdout_lines -%}
+          {%- set has = found | select('match', '^bin:') | map('regex_replace', '^bin:', '') | list -%}
+          {%- set system = ansible_facts.system | default('') | lower -%}
+          {%- set caps = (['linux'] if system == 'linux' else ([system, 'bsd'] if 'bsd' in system else []))
+              + (['proxmox'] if 'pve-dir' in found or 'pvesh' in has else [])
+              + (['pfsense'] if 'pfsense-platform' in found or 'pfssh' in found else [])
+              + (['opnsense'] if 'opnsense-version' in has else [])
+              + (['apache'] if has | intersect(['apache2', 'httpd', 'apachectl']) else [])
+              + (['nginx'] if 'nginx' in has else [])
+              + (['docker'] if 'docker' in has else []) + (['podman'] if 'podman' in has else [])
+              + (['libvirt'] if 'virsh' in has else [])
+              + (['lvm'] if 'lvs' in has and 'lvm-active' in found else [])
+              + (['lxc'] if has | intersect(['lxc-ls', 'lxc', 'incus']) else []) -%}
+          {%- if linux_boot.rc | default(1) == 0 -%}
+            {%- set uptime = (linux_boot.stdout_lines[0].split() | first | float) | int -%}
+            {%- set boot_id = linux_boot.stdout_lines[1] | trim -%}
+          {%- else -%}
+            {%- set sec = (bsd_boot.stdout | default('')) | regex_findall('sec\s*=\s*(\d+)') + ((bsd_boot.stdout | default('') | trim) | regex_findall('^(\d+)')) -%}
+            {%- set boot = (sec | first | int) if sec else 0 -%}
+            {%- set uptime = ((now(utc=true).timestamp() | int) - boot) if boot else 0 -%}
+            {%- set boot_id = (boot | string) if boot else '' -%}
+          {%- endif -%}
+          {{ {'capabilities': caps, 'uptime_seconds': uptime, 'boot_id': boot_id} }}
 
     - name: Build result
       ansible.builtin.set_fact:
@@ -29,10 +81,10 @@
               'kernel': ansible_facts.kernel | default(''),
               'architecture': ansible_facts.architecture | default(''),
               'hostname': ansible_facts.fqdn | default(ansible_facts.hostname | default('')),
-              'uptime_seconds': (detect.stdout | from_json).uptime_seconds,
+              'uptime_seconds': detected.uptime_seconds,
               'pkg_mgr': ansible_facts.pkg_mgr | default('unknown'),
-              'boot_id': (detect.stdout | from_json).boot_id,
-              'capabilities': (detect.stdout | from_json).capabilities} }}
+              'boot_id': detected.boot_id,
+              'capabilities': detected.capabilities} }}
 
     - name: Write result
       ansible.builtin.copy:

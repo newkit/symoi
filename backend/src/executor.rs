@@ -4,7 +4,7 @@ use crate::{
     analysis,
     ansible::{Outcome, Playbook, Runner, Target},
     db,
-    kinds::{LogsData, LogsDataFile, LogsPlaybookOutput, OsInfoData, TaskKind},
+    kinds::{LogsData, LogsDataFile, LogsPlaybookFile, LogsPlaybookOutput, OsInfoData, TaskKind},
     llm, logs,
     models::{ServerRow, TaskRow},
 };
@@ -153,7 +153,11 @@ impl Executor {
             Ok(d) => d,
             Err(e) => return Ok((outcome.output, Err((false, e)))),
         };
-        let data = if kind == TaskKind::Logs { self.store_logs(server.id, run_id, data, &outcome).await? } else { data };
+        let data = match kind {
+            TaskKind::Logs => self.store_logs(server.id, run_id, data, &outcome).await?,
+            TaskKind::Webserver => self.store_web_logs(server.id, run_id, data, &outcome).await?,
+            _ => data,
+        };
 
         self.store_result(server.id, task.id, run_id, kind, &data).await?;
         match kind {
@@ -246,9 +250,24 @@ impl Executor {
     /// Read the fetched log files, analyze and store them.
     async fn store_logs(&self, server_id: i64, run_id: i64, data: Value, outcome: &Outcome) -> anyhow::Result<Value> {
         let out: LogsPlaybookOutput = serde_json::from_value(data)?;
+        let files = self.store_log_files(server_id, run_id, out.files, outcome).await?;
+        Ok(serde_json::to_value(LogsData { files })?)
+    }
+
+    /// Web server logs: store the transferred files like the "Log files"
+    /// task (Logs tab, analysis) and keep only the references in the result.
+    async fn store_web_logs(&self, server_id: i64, run_id: i64, mut data: Value, outcome: &Outcome) -> anyhow::Result<Value> {
+        let raw = data.get_mut("log_files").map(Value::take).unwrap_or(Value::Array(vec![]));
+        let files: Vec<LogsPlaybookFile> = serde_json::from_value(raw)?;
+        let stored = self.store_log_files(server_id, run_id, files, outcome).await?;
+        data["log_files"] = serde_json::to_value(stored)?;
+        Ok(data)
+    }
+
+    async fn store_log_files(&self, server_id: i64, run_id: i64, input: Vec<LogsPlaybookFile>, outcome: &Outcome) -> anyhow::Result<Vec<LogsDataFile>> {
         let out_dir = outcome.output_dir();
         let mut files = Vec::new();
-        for f in out.files {
+        for f in input {
             let mut entry = LogsDataFile {
                 path: f.path.clone(),
                 exists: f.exists,
@@ -293,7 +312,7 @@ impl Executor {
             }
             files.push(entry);
         }
-        Ok(serde_json::to_value(LogsData { files })?)
+        Ok(files)
     }
 
     /// Check connectivity with the ping playbook.

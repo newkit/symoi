@@ -22,7 +22,7 @@ in a web UI with a green / yellow / red status per server.
 | Status | Proxmox VE: quorum, nodes, VMs/containers, storages, last backup jobs (`pvesh`) | `proxmox.yml` |
 | Status | pfSense: version, pf state/state table, rules, CARP, gateways, services | `pfsense.yml` |
 | Status | OPNsense: version, pf state/state table, rules, CARP, gateways | `opnsense.yml` |
-| Status | Apache / nginx: version, running/enabled, config test, ports, vhosts, TLS certificate expiry | `webserver.yml` |
+| Status | Apache / nginx: version, running/enabled, config test, ports, vhosts, TLS certificate expiry, access/error logs, usage statistics | `webserver.yml` |
 | Status | Log files + systemd journal, transferred, stored and analyzed for errors/warnings | `logs.yml` |
 | Maintenance | **Update server**: install all outstanding updates, optionally autoremove and reboot if required | `upgrade.yml` |
 | Maintenance | **Remove unneeded packages**: apt/dnf autoremove, zypper unneeded packages (optionally purge configs on apt) | `autoremove.yml` |
@@ -31,7 +31,10 @@ in a web UI with a green / yellow / red status per server.
 | Analyze | **Log analysis (LLM)**: let a configurable LLM analyze the logs collected in a period | – (runs in the backend) |
 
 Every task kind is exactly one playbook in `ansible/playbooks/` that does that one job and
-writes its result as JSON on the controller. `ping.yml` is used by "Test connection".
+writes its result as JSON on the controller. The playbooks are plain Ansible – modules and
+standard commands, parsed with Jinja in the playbook; no helper scripts are copied to the
+servers. `group_vars/all.yml` holds what all of them share (search path for commands in
+`sbin`/`snap` directories). `ping.yml` is used by "Test connection".
 
 **Network Analysis** (sidebar → Network) is not a periodic task: it runs tshark (Wireshark)
 or tcpdump on one or more of the defined servers on demand and streams the output live into
@@ -218,7 +221,7 @@ make test
 
 ### Capabilities: which tasks run where
 
-The *OS information* task detects what a server offers (`ansible/playbooks/files/detect.py`):
+The *OS information* task detects what a server offers:
 `linux` or `freebsd`/`openbsd`/`netbsd` + `bsd`, `proxmox`, `pfsense`, `opnsense`, `apache`,
 `nginx`, `docker`, `podman`, `libvirt`, `lvm` (an active logical volume exists), `lxc` (LXC, LXD or
 Incus installed). Every task kind declares what it needs
@@ -247,15 +250,25 @@ runs hourly by default).
 
 ### Proxmox VE, pfSense / OPNsense, web servers
 
-All three run a small Python script (standard library only) and need "use sudo" (or root):
-`pvesh` and `pfctl` require root, the web server config test and certificates are usually root
-only. *Proxmox VE* reports the cluster quorum, all nodes, VMs and containers (CPU, memory,
+All three need "use sudo" (or root): `pvesh` and `pfctl` require root, the web server config
+test, certificates and logs are usually root only. *Proxmox VE* reports the cluster quorum, all nodes, VMs and containers (CPU, memory,
 uptime), storages and the last vzdump jobs of the node. *pfSense / OPNsense* report the packet
 filter state, state table usage, rule count, CARP VIPs, gateway status (pfSense:
 `pfSsh.php playback gatewaystatus`, OPNsense: `pluginctl -r return_gateways_status`) and on
 pfSense the service status. *Web server* checks Apache (`apachectl -t/-S/-D DUMP_INCLUDES`) and
 nginx (`nginx -t/-T`): running and enabled at boot, configuration test, `Listen`/`listen`
 ports, virtual hosts and the expiry of the configured TLS certificates (`openssl x509`).
+
+The web server task also handles the **log files**: the access and error logs named in the
+configuration (`CustomLog`/`ErrorLog`, `access_log`/`error_log`; the distribution's default
+locations if none are configured) are transferred – the last `log_max_bytes` of each, as with
+the *Log files* task – stored, analyzed for errors and warnings, shown in the *Logs* tab (linked
+from the *Web server* tab) and included in the LLM log analysis (`collect_logs` = off skips
+this). **Usage statistics** come from the newest `stats_lines` lines (default 10 000) of each
+access log (combined, common and vhost_combined format), computed on the server with
+`awk`/`sort`: requests, request rate, traffic, distinct clients, status codes, top 10 paths
+(without query string) and top 10 clients. Alarm: 5xx responses ≥ 5 % (warning) or ≥ 25 %
+(critical) of at least 50 requests.
 
 ### Clear cache and temp files
 
@@ -290,7 +303,7 @@ errors (e.g. missing permissions); critical: containers in an error state.
 
 *Containers* lists Docker and Podman containers, *Virtual machines* the libvirt domains,
 storage pools and networks (`virsh`, connection URI configurable, default `qemu:///system`).
-Both run a small Python script on the server (standard library only). With "use sudo" root's
+With "use sudo" root's
 containers / the system libvirt instance are visible; without it only what the login user may
 see (Docker: `docker` group, Podman: rootless containers, libvirt: `libvirt` group). Warnings:
 unhealthy, restarting or dead containers, unreachable engines; crashed (critical) or paused
@@ -335,8 +348,8 @@ highlighting, *Check syntax* runs `ansible-playbook --syntax-check`):
 * **Choosing a built-in kind** puts a copy of its playbook into the editor. Edits are stored
   with the task (badge *own playbook* in the task list, *Reset to built-in* in the dialog); an
   unchanged copy is stored as "built-in" and keeps following updates of the built-in playbook.
-  The result must keep the built-in structure (it is validated the same way); the helper
-  scripts (`files/…`) and includes are available to copies.
+  The result must keep the built-in structure (it is validated the same way); the shared
+  variables (`group_vars/`) and includes are available to copies.
 
 The playbook is syntax-checked when the task is saved. See the security note below.
 

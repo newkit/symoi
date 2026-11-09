@@ -458,6 +458,65 @@ export interface Settings {
 // PUT /api/settings body Settings -> Settings
 ```
 
+## Network analysis (live capture)
+
+Runs tshark (Wireshark's CLI) or tcpdump on one or more of the defined
+servers over SSH and streams the output live to the browser. tshark/tcpdump
+need root on the server – set "use sudo" on servers whose login user is not
+root. Password authentication additionally requires `sshpass` on the
+controller (like Ansible). Captures auto-stop after 15 minutes.
+
+```typescript
+// ---------- Network analysis (live capture) ----------
+export type NetTool = "auto" | "tshark" | "tcpdump";
+export interface NetAnalysisPrefs { server_id: number; filter: string; interface: string; tool: NetTool; updated_at: string }
+export interface NetPrefsInput { filter?: string; interface?: string; tool?: NetTool }
+export interface NetInterface { name: string; addresses: string[] }        // e.g. { name: "ens3", addresses: ["192.168.1.5/24"] }
+export interface NetTools { tshark: boolean; tcpdump: boolean }
+export interface NetProbe { interfaces: NetInterface[]; tools: NetTools; error: string | null }
+export interface NetCaptureState {
+  server_id: number;
+  server_name: string;
+  tool: string;               // resolved tool: tshark | tcpdump
+  interface: string;
+  filter: string;
+  started_at: string;
+}
+export interface NetStartItem extends NetPrefsInput { server_id: number }
+export interface NetStartResult {
+  started: { server_id: number; server_name: string; tool: string }[];
+  errors: { server_id: number; error: string }[];
+}
+/** One capture output line, streamed via /api/net-analysis/stream (SSE). */
+export interface NetLine {
+  server_id: number;
+  server_name: string;
+  tool: string;
+  err: boolean;               // stderr: banners and errors
+  text: string;
+  ts: string;                 // receive time on the controller (RFC3339, ms)
+  seq: number;                // global order, used to replay history
+}
+export type NetEvent =
+  | ({ type: "line" } & NetLine)
+  | { type: "status"; server_id: number; server_name: string; state: "running" | "stopped" | "error" | "timeout"; detail: string };
+// GET  /api/net-analysis/prefs          -> NetAnalysisPrefs[]   (stored settings per server)
+// PUT  /api/net-analysis/prefs/:id      body NetPrefsInput -> NetAnalysisPrefs (omitted fields are kept)
+// POST /api/net-analysis/probe/:id      -> NetProbe            (interfaces with subnets + available tools, via SSH)
+// POST /api/net-analysis/start          body { servers: NetStartItem[] } -> NetStartResult (persists the settings)
+// POST /api/net-analysis/stop           body { server_ids: number[] } -> { stopped: number[] }  (empty = all)
+// GET  /api/net-analysis/state          -> NetCaptureState[]
+// GET  /api/net-analysis/stream         -> SSE stream of NetEvent (history of running captures first)
+```
+
+* `filter` is a capture filter (BPF) executed on the server, e.g. `port 443` –
+  it is single-quoted, so no shell metacharacters can escape.
+* Starting a server that is already capturing restarts it with the new
+  settings. Lines are timestamped with the controller receive time (one
+  clock, sortable across servers); the remote packet timestamp is part of
+  the line text.
+
+
 ## Status rules
 
 * `unknown` – server never contacted successfully (or disabled).

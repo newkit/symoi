@@ -6,6 +6,7 @@
 pub mod analysis;
 pub mod ansible;
 pub mod api;
+pub mod capture;
 pub mod config;
 pub mod db;
 pub mod error;
@@ -26,4 +27,6 @@ pub struct AppState {
     pub pool: sqlx::PgPool,
     pub config: Arc<config::Config>,
     pub executor: executor::Executor,
+    /// live packet captures of the Network Analysis page
+    pub net: capture::CaptureManager,
 }

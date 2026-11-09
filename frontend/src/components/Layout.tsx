@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { NavLink, Outlet } from "react-router-dom";
-import { Activity, ListChecks, Menu, Server, Settings, X } from "lucide-react";
+import { Activity, ListChecks, Menu, Network, Radio, Server, Settings, X } from "lucide-react";
 import { api } from "../api/client";
 import { useAsync } from "../lib/useAsync";
 import { healthColors, healthLabel, overallHealth, setFavicon, type OverallHealth } from "../lib/favicon";
@@ -10,6 +10,14 @@ const NAV = [
   { to: "/servers", label: "Servers", icon: Server, end: false },
   { to: "/tasks", label: "Tasks", icon: ListChecks, end: false },
   { to: "/settings", label: "Settings", icon: Settings, end: false },
+];
+
+/** Grouped navigation items (rendered below the main navigation). */
+const NAV_SECTIONS: { label: string; items: { to: string; label: string; icon: typeof Radio; end: boolean }[] }[] = [
+  {
+    label: "Network",
+    items: [{ to: "/network-analysis", label: "Network Analysis", icon: Radio, end: false }],
+  },
 ];
 
 function NavItems({ onNavigate }: { onNavigate?: () => void }) {
@@ -32,6 +40,32 @@ function NavItems({ onNavigate }: { onNavigate?: () => void }) {
           <Icon className="size-4" />
           {label}
         </NavLink>
+      ))}
+      {NAV_SECTIONS.map((section) => (
+        <div key={section.label} className="mt-3">
+          <div className="flex items-center gap-2 px-3 pb-1 pt-2 text-[11px] font-semibold tracking-wide text-zinc-400 uppercase">
+            <Network className="size-3" />
+            {section.label}
+          </div>
+          {section.items.map(({ to, label, icon: Icon, end }) => (
+            <NavLink
+              key={to}
+              to={to}
+              end={end}
+              onClick={onNavigate}
+              className={({ isActive }) =>
+                `flex items-center gap-2.5 rounded-md px-3 py-2 text-sm font-medium transition-colors ${
+                  isActive
+                    ? "bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900"
+                    : "text-zinc-600 hover:bg-zinc-200/60 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+                }`
+              }
+            >
+              <Icon className="size-4" />
+              {label}
+            </NavLink>
+          ))}
+        </div>
       ))}
     </nav>
   );

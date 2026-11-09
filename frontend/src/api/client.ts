@@ -8,6 +8,12 @@ import type {
   LogFileDetail,
   Mute,
   MuteInput,
+  NetAnalysisPrefs,
+  NetPrefsInput,
+  NetProbe,
+  NetStartItem,
+  NetStartResult,
+  NetCaptureState,
   VersionInfo,
   PlaybookSource,
   PackagesData,
@@ -153,6 +159,14 @@ export const api = {
   createMute: (b: MuteInput) => post<Mute>("/mutes", b),
   deleteMute: (id: number) => del(`/mutes/${id}`),
   putSettings: (b: Settings) => put<Settings>("/settings", b),
+
+  // Network analysis (live capture)
+  netPrefs: () => get<NetAnalysisPrefs[]>("/net-analysis/prefs"),
+  putNetPrefs: (serverId: number, b: NetPrefsInput) => put<NetAnalysisPrefs>(`/net-analysis/prefs/${serverId}`, b),
+  netProbe: (serverId: number) => post<NetProbe>(`/net-analysis/probe/${serverId}`, {}),
+  netStart: (servers: NetStartItem[]) => post<NetStartResult>("/net-analysis/start", { servers }),
+  netStop: (serverIds: number[] = []) => post<{ stopped: number[] }>("/net-analysis/stop", { server_ids: serverIds }),
+  netState: () => get<NetCaptureState[]>("/net-analysis/state"),
 };
 
 export function errorMessage(e: unknown): string {

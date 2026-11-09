@@ -33,6 +33,11 @@ in a web UI with a green / yellow / red status per server.
 Every task kind is exactly one playbook in `ansible/playbooks/` that does that one job and
 writes its result as JSON on the controller. `ping.yml` is used by "Test connection".
 
+**Network Analysis** (sidebar → Network) is not a periodic task: it runs tshark (Wireshark)
+or tcpdump on one or more of the defined servers on demand and streams the output live into
+the browser – per server or merged and sorted by time, with per-server capture filters,
+selectable interfaces (shown with their configured subnets) and colored output.
+
 ## Architecture
 
 ```

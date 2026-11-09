@@ -41,7 +41,7 @@ async fn setup() -> Option<(Router, PgPool, Executor)> {
         custom_playbooks: true,
     };
     let executor = Executor::new(pool.clone(), Runner::from_config(&config), 2);
-    let state = AppState { pool: pool.clone(), config: Arc::new(config), executor: executor.clone() };
+    let state = AppState { pool: pool.clone(), config: Arc::new(config), executor: executor.clone(), net: symoi::capture::CaptureManager::new() };
     Some((api::router(state), pool, executor))
 }
 
@@ -189,6 +189,49 @@ async fn api_end_to_end() {
     let (pw,): (Option<String>,) =
         sqlx::query_as("SELECT password FROM servers WHERE id = $1").bind(web1_id).fetch_one(&pool).await.unwrap();
     assert_eq!(pw.as_deref(), Some("s3cret"));
+
+    // ---- network analysis (live capture) ----
+    let (s, v) = call(&app, "GET", "/api/net-analysis/prefs", None).await;
+    assert_eq!((s, v.as_array().unwrap().len()), (StatusCode::OK, 0), "{v}");
+    let (s, _) = call(&app, "PUT", "/api/net-analysis/prefs/99999", Some(json!({"filter": "port 443"}))).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "unknown server");
+    let (s, _) = call(&app, "PUT", &format!("/api/net-analysis/prefs/{web1_id}"), Some(json!({"tool": "nmap"}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "invalid tool");
+    let (s, _) = call(&app, "PUT", &format!("/api/net-analysis/prefs/{web1_id}"), Some(json!({"filter": "a\nb"}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "filter with control characters");
+    let (s, v) = call(&app, "PUT", &format!("/api/net-analysis/prefs/{web1_id}"),
+        Some(json!({"filter": "port 443", "interface": "eth0", "tool": "auto"}))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!((v["filter"].as_str(), v["interface"].as_str(), v["tool"].as_str()), (Some("port 443"), Some("eth0"), Some("auto")));
+    let (s, v) = call(&app, "PUT", &format!("/api/net-analysis/prefs/{web1_id}"), Some(json!({"tool": "tcpdump"}))).await;
+    assert_eq!((s, v["filter"].as_str(), v["tool"].as_str()), (StatusCode::OK, Some("port 443"), Some("tcpdump")), "omitted = keep");
+    let (s, v) = call(&app, "GET", "/api/net-analysis/prefs", None).await;
+    assert_eq!(v.as_array().unwrap().len(), 1);
+
+    // start: no interface selected is rejected before connecting anywhere
+    let (s, _) = call(&app, "PUT", &format!("/api/net-analysis/prefs/{web1_id}"), Some(json!({"interface": ""}))).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, v) = call(&app, "POST", "/api/net-analysis/start", Some(json!({"servers": [{"server_id": web1_id}]}))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(v["errors"][0]["error"].as_str().unwrap().contains("no interface"), "{v}");
+    let (s, v) = call(&app, "POST", "/api/net-analysis/start", Some(json!({"servers": [{"server_id": web1_id, "filter": "bad\nfilter"}]}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "invalid filter");
+    // real start against web1.example.org (never resolves): sshpass may or
+    // may not be installed on the machine running the tests – either the
+    // capture starts (and fails in the background) or spawning it fails
+    let (s, v) = call(&app, "POST", "/api/net-analysis/start",
+        Some(json!({"servers": [{"server_id": web1_id, "interface": "eth0", "tool": "tcpdump"}]}))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let started_count = v["started"].as_array().unwrap().len();
+    assert!(
+        started_count == 1
+            || v["errors"].as_array().unwrap().iter().any(|e| e["error"].as_str().unwrap().contains("sshpass")),
+        "{v}"
+    );
+    let (s, v) = call(&app, "POST", "/api/net-analysis/stop", Some(json!({"server_ids": []}))).await;
+    assert_eq!((s, v["stopped"].as_array().unwrap().len()), (StatusCode::OK, started_count), "{v}");
+    let (s, v) = call(&app, "GET", "/api/net-analysis/state", None).await;
+    assert_eq!((s, v.as_array().unwrap().len()), (StatusCode::OK, 0), "{v}");
 
     // ---- tasks CRUD ----
     let (s, v) = call(&app, "POST", "/api/tasks", Some(json!({

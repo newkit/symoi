@@ -383,6 +383,51 @@ pub struct MuteInput {
 }
 
 // ---------------------------------------------------------------------------
+// Network analysis (live capture)
+// ---------------------------------------------------------------------------
+
+/// Stored per-server settings of the Network Analysis page.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct NetAnalysisPrefs {
+    pub server_id: i64,
+    pub filter: String,
+    pub interface: String,
+    /// auto | tshark | tcpdump
+    pub tool: String,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct NetPrefsInput {
+    /// capture filter (BPF); omitted = keep the stored value
+    pub filter: Option<String>,
+    /// omitted = keep the stored value
+    pub interface: Option<String>,
+    /// omitted = keep the stored value
+    pub tool: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct NetStartItem {
+    pub server_id: i64,
+    /// overrides the stored settings for this start (and is persisted)
+    pub filter: Option<String>,
+    pub interface: Option<String>,
+    pub tool: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct NetStartBody {
+    pub servers: Vec<NetStartItem>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct NetStopBody {
+    /// empty = stop all captures
+    pub server_ids: Vec<i64>,
+}
+
+// ---------------------------------------------------------------------------
 // Server groups
 // ---------------------------------------------------------------------------
 

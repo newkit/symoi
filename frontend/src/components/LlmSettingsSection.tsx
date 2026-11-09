@@ -149,7 +149,7 @@ export function LlmSettingsSection() {
     <Section
       title={
         <span className="inline-flex items-center gap-1.5">
-          <Sparkles className="size-4 text-violet-500" /> LLM for log analysis
+          <Sparkles className="size-4 text-violet-500" /> LLM
         </span>
       }
     >
@@ -159,11 +159,11 @@ export function LlmSettingsSection() {
         <form onSubmit={submit} className="space-y-4">
           {error && <ErrorBox error={error} />}
           <p className="text-sm text-zinc-600 dark:text-zinc-400">
-            The <em>Log analysis</em> task sends collected log lines (by default only lines flagged as errors/warnings, up to the size limit
-            below) to this provider and stores its verdict. Use a local OpenAI-compatible server (e.g. Ollama) if logs must not leave your
-            network.
+            The language model SymoAI uses for its AI-assisted tasks. The data those tasks send – up to the input size limit
+            below – goes to this provider. Use a local OpenAI-compatible server (e.g. LM Studio,
+            Ollama) if data must not leave your network.
           </p>
-          <Toggle checked={f.enabled} onChange={(v) => set("enabled", v)} label="Enable LLM log analysis" />
+          <Toggle checked={f.enabled} onChange={(v) => set("enabled", v)} label="Enable LLM" />
           <div className="grid gap-4 md:grid-cols-2">
             <div>
               <label className="label" htmlFor="llm-provider">
@@ -171,7 +171,7 @@ export function LlmSettingsSection() {
               </label>
               <select id="llm-provider" className="input" value={f.provider} onChange={(e) => set("provider", e.target.value as Form["provider"])}>
                 <option value="anthropic">Anthropic (Claude)</option>
-                <option value="openai">OpenAI-compatible (Ollama, vLLM, …)</option>
+                <option value="openai">OpenAI-compatible (LM Studio, Ollama, vLLM, …)</option>
               </select>
             </div>
             <div>
@@ -220,7 +220,7 @@ export function LlmSettingsSection() {
                 className="input"
                 value={f.base_url}
                 onChange={(e) => set("base_url", e.target.value)}
-                placeholder={f.provider === "anthropic" ? "https://api.anthropic.com (default)" : "http://localhost:11434/v1 (default)"}
+                placeholder={f.provider === "anthropic" ? "https://api.anthropic.com (default)" : "http://localhost:11434/v1 (default) – LM Studio: http://host:1234/v1"}
               />
             </div>
             <div>
@@ -264,7 +264,7 @@ export function LlmSettingsSection() {
                 Max input characters
               </label>
               <input id="llm-in" className="input" type="number" min={1000} step={1000} value={f.max_input_chars} onChange={(e) => set("max_input_chars", e.target.value)} />
-              <p className="help">Size limit of the log excerpt per analysis (newest lines are kept).</p>
+              <p className="help">Upper limit for the data sent per request.</p>
             </div>
             <div>
               <label className="label" htmlFor="llm-out">

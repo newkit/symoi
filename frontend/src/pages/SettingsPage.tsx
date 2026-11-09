@@ -564,7 +564,7 @@ function GeneralSettingsSection() {
 export function SettingsPage() {
   return (
     <div className="space-y-6">
-      <PageHeader title="Settings" subtitle="SSH credentials, scheduling, status thresholds and the LLM for log analysis" />
+      <PageHeader title="Settings" subtitle="SSH credentials, scheduling, status thresholds and the LLM" />
       <SshKeysSection />
       <GeneralSettingsSection />
       <LlmSettingsSection />

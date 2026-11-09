@@ -256,7 +256,12 @@ pub fn request_body(s: &LlmSettings, r: &LlmRequest) -> Value {
                 { "role": "system", "content": format!("{}\n\nAnswer with a single JSON object matching this JSON schema:\n{}", r.system, r.schema) },
                 { "role": "user", "content": r.user },
             ],
-            "response_format": { "type": "json_object" },
+            // json_schema is understood by OpenAI, LM Studio, vLLM, llama.cpp and
+            // recent Ollama; servers that reject it are retried without (see complete_with)
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": { "name": "answer", "strict": true, "schema": r.schema },
+            },
         }),
     }
 }
@@ -268,18 +273,72 @@ fn uses_default_fallback(s: &LlmSettings) -> bool {
     s.provider == "anthropic" && official && DEFAULT_FALLBACK_MODELS.contains(&s.model.as_str())
 }
 
+/// Options for one LLM call.
+#[derive(Debug, Clone, Copy)]
+pub struct CallOptions {
+    /// retries on 429 / 5xx / 529 / connection errors
+    pub retries: u32,
+    pub timeout: Duration,
+}
+
+/// Connection setup must not take long – an unreachable host should fail fast.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn http_client(timeout: Duration) -> Result<reqwest::Client, LlmError> {
+    reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(timeout)
+        .build()
+        .map_err(|e| LlmError::Http(e.to_string()))
+}
+
+/// Human readable transport error.
+fn http_error(url: &str, timeout: Duration, e: &reqwest::Error) -> LlmError {
+    let msg = if e.is_connect() {
+        // innermost cause, e.g. "Connection refused (os error 111)" or "tcp connect error: deadline has elapsed"
+        let mut detail = String::new();
+        let mut src = std::error::Error::source(e);
+        while let Some(cause) = src {
+            detail = cause.to_string();
+            src = cause.source();
+        }
+        if detail.contains("deadline has elapsed") || detail.contains("timed out") {
+            detail = format!("no connection within {} s", CONNECT_TIMEOUT.as_secs());
+        }
+        format!("cannot connect to {url} ({}) – is the server running and reachable from the SymoAI host?",
+            if detail.is_empty() { "connection failed".to_string() } else { detail })
+    } else if e.is_timeout() {
+        format!("no answer from {url} within {} s (connect timeout {} s)", timeout.as_secs(), CONNECT_TIMEOUT.as_secs())
+    } else {
+        format!("{url}: {e}")
+    };
+    LlmError::Http(msg)
+}
+
+fn error_message(payload: &Value) -> String {
+    // Anthropic: {"type":"error","error":{"type","message"}}; OpenAI: {"error":{"message"}} or {"error": "..."}
+    payload["error"]["message"]
+        .as_str()
+        .or_else(|| payload["error"].as_str())
+        .or_else(|| payload["message"].as_str())
+        .unwrap_or("no error message")
+        .to_string()
+}
+
 /// Send the request (with retries on 429 / 5xx / 529 / connection errors).
 pub async fn complete(s: &LlmSettings, r: &LlmRequest<'_>) -> Result<LlmResponse, LlmError> {
+    complete_with(s, r, CallOptions { retries: MAX_RETRIES, timeout: Duration::from_secs(s.timeout_seconds) }).await
+}
+
+pub async fn complete_with(s: &LlmSettings, r: &LlmRequest<'_>, opts: CallOptions) -> Result<LlmResponse, LlmError> {
     s.validate().map_err(LlmError::Config)?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(s.timeout_seconds))
-        .build()
-        .map_err(|e| LlmError::Http(e.to_string()))?;
-    let body = request_body(s, r);
+    let client = http_client(opts.timeout)?;
+    let url = s.url();
+    let mut body = request_body(s, r);
     let started = Instant::now();
     let mut attempt = 0;
     loop {
-        let mut req = client.post(s.url()).json(&body);
+        let mut req = client.post(&url).json(&body);
         req = match s.provider.as_str() {
             "anthropic" => {
                 let mut q = req.header("x-api-key", &s.api_key).header("anthropic-version", ANTHROPIC_VERSION);
@@ -305,22 +364,28 @@ pub async fn complete(s: &LlmSettings, r: &LlmRequest<'_>) -> Result<LlmResponse
             }
             _ => None,
         };
-        if let (Some(wait), true) = (retryable_wait, attempt < MAX_RETRIES) {
+        if let (Some(wait), true) = (retryable_wait, attempt < opts.retries) {
             attempt += 1;
-            tracing::warn!("LLM request failed, retry {attempt}/{MAX_RETRIES} in {}s", wait.as_secs());
+            tracing::warn!("LLM request failed, retry {attempt}/{} in {}s", opts.retries, wait.as_secs());
             tokio::time::sleep(wait).await;
             continue;
         }
-        let resp = result.map_err(|e| LlmError::Http(e.to_string()))?;
+        let resp = result.map_err(|e| http_error(&url, opts.timeout, &e))?;
         let status = resp.status();
         let payload: Value = resp.json().await.unwrap_or(Value::Null);
         if !status.is_success() {
-            // Anthropic: {"type":"error","error":{"type","message"}}; OpenAI: {"error":{"message"}}
-            let message = payload["error"]["message"]
-                .as_str()
-                .or_else(|| payload["error"].as_str())
-                .unwrap_or("no error message")
-                .to_string();
+            let message = error_message(&payload);
+            // OpenAI-compatible servers differ in which response_format types they
+            // accept: retry once without it (the prompt asks for JSON anyway)
+            if s.provider != "anthropic"
+                && status.as_u16() == 400
+                && body.get("response_format").is_some()
+                && message.to_lowercase().contains("response_format")
+            {
+                tracing::info!("LLM server rejected response_format ({message}) – retrying without it");
+                body.as_object_mut().map(|o| o.remove("response_format"));
+                continue;
+            }
             return Err(LlmError::Api { status: status.as_u16(), message });
         }
         let mut out = parse_response(&s.provider, &payload)?;
@@ -351,10 +416,8 @@ pub async fn list_models(s: &LlmSettings) -> Result<Vec<ModelInfo>, LlmError> {
     if s.provider == "anthropic" && s.api_key.is_empty() {
         return Err(LlmError::Config("an API key is needed to list the models".into()));
     }
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(s.timeout_seconds.clamp(10, 60)))
-        .build()
-        .map_err(|e| LlmError::Http(e.to_string()))?;
+    let timeout = Duration::from_secs(s.timeout_seconds.clamp(10, 60));
+    let client = http_client(timeout)?;
     let mut models = Vec::new();
     let mut after: Option<String> = None;
     for _page in 0..20 {
@@ -372,12 +435,12 @@ pub async fn list_models(s: &LlmSettings) -> Result<Vec<ModelInfo>, LlmError> {
             let r = client.get(format!("{}/models", base(s)));
             if s.api_key.is_empty() { r } else { r.bearer_auth(&s.api_key) }
         };
-        let resp = req.send().await.map_err(|e| LlmError::Http(e.to_string()))?;
+        let url = if s.provider == "anthropic" { format!("{}/v1/models", base(s)) } else { format!("{}/models", base(s)) };
+        let resp = req.send().await.map_err(|e| http_error(&url, timeout, &e))?;
         let status = resp.status();
         let v: Value = resp.json().await.unwrap_or(Value::Null);
         if !status.is_success() {
-            let message = v["error"]["message"].as_str().or_else(|| v["error"].as_str()).unwrap_or("no error message").to_string();
-            return Err(LlmError::Api { status: status.as_u16(), message });
+            return Err(LlmError::Api { status: status.as_u16(), message: error_message(&v) });
         }
         for m in v["data"].as_array().into_iter().flatten() {
             if let Some(id) = m["id"].as_str() {
@@ -599,6 +662,13 @@ mod tests {
             .route("/v1/openai/models", axum::routing::get(|| async {
                 Json(json!({"object": "list", "data": [{"id": "llama3.3:70b", "object": "model"}, {"id": "qwen3:32b", "object": "model"}]}))
             }))
+            // LM Studio-like: rejects response_format types it does not know
+            .route("/strict/v1/chat/completions", post(|Json(b): Json<Value>| async move {
+                if b.get("response_format").is_some() {
+                    return (axum::http::StatusCode::BAD_REQUEST, Json(json!({"error": "'response_format.type' must be 'json_schema' or 'text'"})));
+                }
+                (axum::http::StatusCode::OK, Json(json!({"model": "local", "choices": [{"finish_reason": "stop", "message": {"content": "{\"status\": \"ok\"}"}}]})))
+            }))
             .route("/bad/v1/messages", post(|| async {
                 (axum::http::StatusCode::UNAUTHORIZED, Json(json!({"type": "error", "error": {"type": "authentication_error", "message": "invalid x-api-key"}})))
             }))
@@ -625,6 +695,7 @@ mod tests {
         assert_eq!(h["anthropic-version"], ANTHROPIC_VERSION);
         assert!(h.get("anthropic-beta").is_none(), "no fallback beta against a non-official base URL");
         assert_eq!(b["output_config"]["format"]["type"], "json_schema");
+        drop(calls);
 
         let bad = LlmSettings { base_url: format!("{base}/bad"), ..s.clone() };
         let e = complete(&bad, &LlmRequest { system: "s", user: "u", schema: &sc }).await.unwrap_err();
@@ -650,5 +721,41 @@ mod tests {
         let m = list_models(&o).await.unwrap();
         assert_eq!(m.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(), vec!["llama3.3:70b", "qwen3:32b"]);
         assert_eq!(m[0].name, "llama3.3:70b", "no display name: id");
+    }
+
+    #[test]
+    fn openai_body_uses_json_schema() {
+        let s = LlmSettings { provider: "openai".into(), model: "m".into(), ..Default::default() };
+        let sc = schema();
+        let b = request_body(&s, &LlmRequest { system: "sys", user: "u", schema: &sc });
+        assert_eq!(b["response_format"]["type"], "json_schema");
+        assert_eq!(b["response_format"]["json_schema"]["schema"], sc);
+        assert!(b["messages"][0]["content"].as_str().unwrap().contains("JSON schema"), "prompt asks for JSON as fallback");
+    }
+
+    #[tokio::test]
+    async fn retries_without_response_format_when_rejected() {
+        let base = serve(Mock::default()).await;
+        let s = LlmSettings { provider: "openai".into(), base_url: format!("{base}/strict/v1"), model: "local".into(), ..Default::default() };
+        let sc = schema();
+        let r = complete(&s, &LlmRequest { system: "s", user: "u", schema: &sc }).await.unwrap();
+        assert_eq!(r.json["status"], "ok");
+    }
+
+    #[tokio::test]
+    async fn unreachable_server_fails_fast_with_clear_message() {
+        // nothing listens on port 9 (discard) locally: immediate connection refused
+        let s = LlmSettings { provider: "openai".into(), base_url: "http://127.0.0.1:9/v1".into(), model: "m".into(), ..Default::default() };
+        let sc = schema();
+        let started = Instant::now();
+        let e = complete_with(&s, &LlmRequest { system: "s", user: "u", schema: &sc }, CallOptions { retries: 0, timeout: Duration::from_secs(30) })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("cannot connect to http://127.0.0.1:9/v1/chat/completions"), "{e}");
+        assert!(e.contains("reachable from the SymoAI host"), "{e}");
+        assert!(started.elapsed() < Duration::from_secs(5), "no retries in the test call");
+        let m = list_models(&s).await.unwrap_err().to_string();
+        assert!(m.contains("cannot connect to http://127.0.0.1:9/v1/models"), "{m}");
     }
 }

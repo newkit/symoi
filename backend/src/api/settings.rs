@@ -51,7 +51,9 @@ pub async fn test_llm(State(st): State<AppState>, body: Bytes) -> AppResult<Json
     let schema = json!({"type": "object", "additionalProperties": false, "required": ["status"],
                         "properties": {"status": {"type": "string", "enum": ["ok"]}}});
     let req = LlmRequest { system: "You are a connectivity check.", user: "Answer with status \"ok\".", schema: &schema };
-    Ok(Json(match llm::complete(&s, &req).await {
+    // fail fast: no retries; local servers may need a while to load the model
+    let opts = llm::CallOptions { retries: 0, timeout: std::time::Duration::from_secs(s.timeout_seconds.min(120)) };
+    Ok(Json(match llm::complete_with(&s, &req, opts).await {
         Ok(r) => json!({
             "success": true,
             "message": format!("{} answered in {} ms", if r.model.is_empty() { &s.model } else { &r.model }, r.latency_ms),

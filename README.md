@@ -251,7 +251,8 @@ It does not connect to the server.
 
 Configure it under **Settings → LLM**: provider *Anthropic* (Messages API, default model
 `claude-opus-5-5`, structured JSON output, server-side refusal fallback) or any
-*OpenAI-compatible* endpoint (e.g. a local Ollama/vLLM – keeps logs on your network), base URL,
+*OpenAI-compatible* endpoint (e.g. a local LM Studio, Ollama or vLLM – keeps data on your
+network; LM Studio: enable *Serve on Local Network* and use `http://<host>:1234/v1`), base URL,
 model, API key (stored in the database, never returned by the API), effort, size limits and
 timeout; *Query models* fetches the models the provider offers (Anthropic Models API or the
 OpenAI-compatible `/models`) and turns the model field into a dropdown; *Test connection*

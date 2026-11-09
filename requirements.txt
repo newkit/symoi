@@ -1,0 +1,62 @@
+# SymoAI dependencies
+#
+# Python (installable):  pip install -r requirements.txt
+# Everything else is listed as comments below for reference. The authoritative
+# lists for the application code are backend/Cargo.toml (+ Cargo.lock) and
+# frontend/package.json (+ package-lock.json); versions shown are those in use.
+
+# ---------------------------------------------------------------------------
+# Python – Ansible runs the data collection playbooks (ansible/playbooks/*.yml)
+# ---------------------------------------------------------------------------
+# Tested with 2.18.11. Capped below 2.19, which changes templating behaviour
+# the playbooks rely on. Pulls in jinja2, PyYAML, cryptography, packaging, resolvelib.
+ansible-core>=2.16,<2.19
+
+# ---------------------------------------------------------------------------
+# System packages (host running SymoAI)
+# ---------------------------------------------------------------------------
+# rust / cargo        >= 1.80       (tested 1.94.1)    backend build
+# nodejs / npm        >= 20         (tested 22.22.0 / 10.9.4)  frontend build
+# postgresql          >= 13         (docker-compose.yml uses postgres:16)
+# podman-compose or docker compose  (tested podman-compose 1.5.0)  used by run.sh / make db
+# openssh-clients     ssh, ssh-keygen (tested OpenSSH 9.9)
+# sshpass             password authentication (tested 1.09)
+# python3             >= 3.10       for ansible-core
+# curl                used by run.sh for the health check
+#
+# Fedora/RHEL:   dnf install rust cargo nodejs npm openssh-clients sshpass python3-pip podman-compose curl
+# Debian/Ubuntu: apt install rustc cargo nodejs npm openssh-client sshpass python3-pip podman-compose curl
+
+# ---------------------------------------------------------------------------
+# Monitored servers
+# ---------------------------------------------------------------------------
+# sshd, python3 (Ansible modules), coreutils (timeout, tail, df), iputils ping
+# optional: sudo (become, for root-only logs), python3-apt / python3-rpm (package_facts;
+#           otherwise dpkg-query / rpm are used), journalctl
+
+# ---------------------------------------------------------------------------
+# Backend – Rust crates (backend/Cargo.toml)
+# ---------------------------------------------------------------------------
+# anyhow 1.0.104            error handling
+# axum 0.8.9                HTTP server / routing (feature: macros)
+# chrono 0.4.45             timestamps (feature: serde)
+# libc 0.2.191              process group signalling
+# regex 1.13.1              log analysis
+# serde 1.0.229             serialization (feature: derive)
+# serde_json 1.0.154        JSON
+# sqlx 0.8.6                PostgreSQL (features: runtime-tokio, postgres, chrono, json, migrate, macros)
+# tempfile 3.27.0           per-run temp directories
+# thiserror 2.0.21          error types
+# tokio 1.54.1              async runtime (feature: full)
+# tower-http 0.6.11         static files, tracing, CORS (features: fs, trace, cors)
+# tracing 0.1.44            logging
+# tracing-subscriber 0.3.23 log output (feature: env-filter)
+# dev: tower 0.5.3          API tests (feature: util)
+
+# ---------------------------------------------------------------------------
+# Frontend – npm packages (frontend/package.json)
+# ---------------------------------------------------------------------------
+# react 19.3.1, react-dom 19.3.1, react-router-dom 7.18.5, lucide-react 1.70.0
+# dev: typescript 7.0.2, vite 8.3.6, @vitejs/plugin-react 6.2.1,
+#      tailwindcss 4.3.5, @tailwindcss/vite 4.3.5, vitest 5.1.0,
+#      @types/react 19.3.0, @types/react-dom 19.3.0

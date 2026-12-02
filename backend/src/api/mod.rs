@@ -1,5 +1,6 @@
 //! HTTP API (see docs/API.md).
 
+mod config;
 mod data;
 mod groups;
 mod keys;
@@ -90,6 +91,8 @@ pub fn api_router() -> Router<AppState> {
         .route("/runs/{id}", get(data::run))
         .route("/status", get(data::status_all))
         .route("/settings", get(settings::get).put(settings::put))
+        .route("/config/export", get(config::export))
+        .route("/config/import", post(config::import))
         .route("/settings/llm", get(settings::get_llm).put(settings::put_llm))
         .route("/settings/llm/test", post(settings::test_llm))
         .route("/settings/llm/models", post(settings::list_llm_models))

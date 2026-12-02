@@ -134,7 +134,7 @@ fn same_text(a: &str, b: &str) -> bool {
 /// The playbook to store: `None` = the built-in one (also when the text is an
 /// unchanged copy of it, so the task keeps getting updates); otherwise the
 /// syntax-checked text.
-async fn resolve_playbook(st: &AppState, kind: TaskKind, input: Option<&str>) -> AppResult<Option<String>> {
+pub(crate) async fn resolve_playbook(st: &AppState, kind: TaskKind, input: Option<&str>) -> AppResult<Option<String>> {
     let text = input.map(str::to_string).filter(|t| !t.trim().is_empty());
     let Some(text) = text else {
         if kind == TaskKind::Custom {

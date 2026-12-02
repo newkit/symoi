@@ -18,6 +18,8 @@ import type {
   PlaybookSource,
   PackagesData,
   ResultPoint,
+  ConfigFile,
+  ImportReport,
   ProbeResult,
   Server,
   ServerInput,
@@ -144,6 +146,9 @@ export const api = {
   // Settings
   getSettings: () => get<Settings>("/settings"),
   version: () => get<VersionInfo>("/version"),
+  exportConfig: (secrets: boolean) => get<ConfigFile>(`/config/export?secrets=${secrets}`),
+  importConfig: (config: ConfigFile, mode: "merge" | "replace", dryRun: boolean) =>
+    post<ImportReport>("/config/import", { config, mode, dry_run: dryRun }),
   getLlmSettings: () => get<LlmSettings>("/settings/llm"),
   putLlmSettings: (b: LlmSettingsInput) => put<LlmSettings>("/settings/llm", b),
   listLlmModels: (b?: LlmSettingsInput) => post<{ models: LlmModel[] }>("/settings/llm/models", b ?? {}),

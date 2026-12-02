@@ -446,6 +446,25 @@ export interface MuteInput {
 // POST   /api/mutes   body MuteInput -> Mute (201)
 // DELETE /api/mutes/:id -> 204
 
+// ---------- Configuration export / import ----------
+// The file references objects by name (portable between installations). Collected data is not included.
+export interface ConfigFile {
+  format: "symoi-config"; format_version: number; app_version: string; exported_at: string | null;
+  includes_secrets: boolean;     // passwords, private keys, LLM API key
+  settings?: Settings | null; llm?: Record<string, unknown> | null;
+  ssh_keys: unknown[]; groups: unknown[]; servers: unknown[]; tasks: unknown[]; mutes: unknown[]; net_analysis: unknown[];
+}
+// GET  /api/config/export?secrets=true|false -> ConfigFile (download)
+// POST /api/config/import  body { config: ConfigFile; mode: "merge" | "replace"; dry_run?: boolean } -> ImportReport
+//      merge: create/update by name; replace: also delete what is not in the file (servers incl. their collected data).
+//      Validated like the dialogs and applied in one transaction; 400 with the first error otherwise.
+export interface ImportCounts { created: number; updated: number; deleted: number }
+export interface ImportReport {
+  dry_run: boolean; mode: "merge" | "replace";
+  changes: Record<"ssh_keys" | "groups" | "servers" | "tasks" | "mutes", ImportCounts>;
+  settings_changed: boolean; llm_changed: boolean; warnings: string[];
+}
+
 // ---------- Version ----------
 export interface VersionInfo { name: string; version: string; features?: { custom_playbooks: boolean } }
 // POST /api/playbooks/check  body { content } -> { ok: boolean; message: string }   (ansible-playbook --syntax-check, runs nothing)

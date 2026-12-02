@@ -757,4 +757,80 @@ async fn api_end_to_end() {
     let (_, t) = call(&app, "GET", &format!("/api/tasks/{}", only_web1["id"]), None).await;
     assert_eq!((t["server_ids"].clone(), t["all_servers"].as_bool()), (json!([]), Some(false)), "the only target deleted: runs nowhere, not everywhere");
     assert_eq!(call(&app, "GET", &format!("/api/servers/{web1_id}"), None).await.0, StatusCode::NOT_FOUND);
+
+    // ---- configuration export / import ----
+    let (s, full) = call(&app, "GET", "/api/config/export", None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!((full["format"].as_str(), full["includes_secrets"].as_bool()), (Some("symoi-config"), Some(true)));
+    let db1_e = full["servers"].as_array().unwrap().iter().find(|x| x["name"] == "db1").unwrap().clone();
+    assert_eq!(db1_e["ssh_key"], "deploy", "references by name");
+    assert!(full["ssh_keys"][0]["private_key"].as_str().unwrap().contains("PRIVATE KEY"));
+    let (_, nosec) = call(&app, "GET", "/api/config/export?secrets=false", None).await;
+    assert_eq!(nosec["includes_secrets"], false);
+    assert!(nosec["ssh_keys"][0].get("private_key").is_none());
+    assert!(nosec["servers"].as_array().unwrap().iter().all(|x| x.get("password").is_none()));
+    let import = |config: Value, mode: &str, dry: bool| {
+        let app = app.clone();
+        let body = json!({"config": config, "mode": mode, "dry_run": dry});
+        async move { call(&app, "POST", "/api/config/import", Some(body)).await }
+    };
+    // re-importing the own export changes nothing visible
+    let tasks_before = call(&app, "GET", "/api/tasks", None).await.1.as_array().unwrap().len();
+    let (s, rep) = import(full.clone(), "replace", false).await;
+    assert_eq!(s, StatusCode::OK, "{rep}");
+    for t in ["servers", "tasks", "groups", "ssh_keys"] {
+        assert_eq!((rep["changes"][t]["created"].as_u64(), rep["changes"][t]["deleted"].as_u64()), (Some(0), Some(0)), "{t}: {rep}");
+    }
+    assert_eq!(rep["settings_changed"], false);
+    assert_eq!(call(&app, "GET", "/api/tasks", None).await.1.as_array().unwrap().len(), tasks_before);
+    // dry run of a changed file: reported, nothing changed
+    let mut changed = full.clone();
+    changed["servers"].as_array_mut().unwrap().push(json!({"name": "new1", "hostname": "new1.invalid", "username": "root",
+        "auth_method": "password", "password": "pw", "groups": [], "capabilities": ["linux"]}));
+    let first_task = changed["tasks"][0]["name"].as_str().unwrap().to_string();
+    changed["tasks"].as_array_mut().unwrap().remove(0);
+    changed["settings"]["disk_warn"] = json!(70.0);
+    let (s, rep) = import(changed.clone(), "replace", true).await;
+    assert_eq!(s, StatusCode::OK, "{rep}");
+    assert_eq!((rep["dry_run"].as_bool(), rep["changes"]["servers"]["created"].as_u64(), rep["changes"]["tasks"]["deleted"].as_u64()),
+               (Some(true), Some(1), Some(1)), "{rep}");
+    assert_eq!(rep["settings_changed"], true);
+    let (_, servers) = call(&app, "GET", "/api/servers", None).await;
+    assert!(!servers.as_array().unwrap().iter().any(|x| x["name"] == "new1"), "dry run changed nothing");
+    // merge: adds, deletes nothing
+    let (_, rep) = import(changed.clone(), "merge", false).await;
+    assert_eq!((rep["changes"]["servers"]["created"].as_u64(), rep["changes"]["tasks"]["deleted"].as_u64()), (Some(1), Some(0)), "{rep}");
+    assert_eq!(call(&app, "GET", "/api/settings", None).await.1["disk_warn"], 70.0);
+    let (_, tasks) = call(&app, "GET", "/api/tasks", None).await;
+    assert!(tasks.as_array().unwrap().iter().any(|t| t["name"] == first_task.as_str()), "merge keeps tasks not in the file");
+    // replace: removes what is not in the file
+    let (_, rep) = import(changed.clone(), "replace", false).await;
+    assert_eq!(rep["changes"]["tasks"]["deleted"], 1, "{rep}");
+    let (_, tasks) = call(&app, "GET", "/api/tasks", None).await;
+    assert!(!tasks.as_array().unwrap().iter().any(|t| t["name"] == first_task.as_str()));
+    // a file without secrets keeps the stored password
+    let (_, rep) = import(nosec.clone(), "merge", false).await;
+    assert!(rep["warnings"].to_string().contains("no secrets"), "{rep}");
+    let new1_pw: (Option<String>,) = sqlx::query_as("SELECT password FROM servers WHERE name = 'new1'").fetch_one(&pool).await.unwrap();
+    assert_eq!(new1_pw.0.as_deref(), Some("pw"));
+    // invalid files are rejected as a whole
+    let mut broken = full.clone();
+    broken["tasks"][0]["servers"] = json!(["ghost"]);
+    let (s, v) = import(broken, "merge", false).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("ghost"), "{v}");
+    let mut wrong = full.clone();
+    wrong["format"] = json!("something-else");
+    assert_eq!(import(wrong, "merge", false).await.0, StatusCode::BAD_REQUEST);
+    // a new key without private key cannot be created
+    let mut nokey = nosec.clone();
+    nokey["ssh_keys"][0]["name"] = json!("other-key");
+    for srv in nokey["servers"].as_array_mut().unwrap() {
+        if srv["ssh_key"] == "deploy" {
+            srv["ssh_key"] = json!("other-key");
+        }
+    }
+    let (s, v) = import(nokey, "merge", false).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("private key"), "{v}");
 }

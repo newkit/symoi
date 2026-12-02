@@ -352,6 +352,26 @@ Every task kind belongs to one task group:
 task group with one-click presets (Monitoring / Maintenance / Analyze / None). The Tasks page
 filters by task group; *Run now* on a maintenance task asks for confirmation as well.
 
+### Export / import of the configuration
+
+*Settings → Export / import configuration* saves the whole configuration as one JSON file:
+servers, server groups, SSH keys, tasks (including their own playbooks), general and LLM
+settings, mutes and network analysis preferences. Collected data (results, runs, logs) and
+`config.yaml` are not part of it. Objects reference each other by name, so the file can be
+imported into another installation.
+
+* **Include secrets** (default on) puts server passwords, private SSH keys and the LLM API key
+  into the file **in plain text** – store it like a password. Without secrets, an import keeps
+  the passwords / keys already stored; new SSH keys cannot be created from such a file.
+* **Merge** creates and updates objects by name and keeps everything else; **Replace** makes
+  the configuration equal to the file – servers not in the file are deleted together with their
+  collected data.
+* Every import is validated like the dialogs (parameters, playbook syntax, references) and
+  applied in one transaction. The UI first runs a dry run and shows what would change.
+
+API: `GET /api/config/export?secrets=true|false`, `POST /api/config/import`
+(`{config, mode: "merge" | "replace", dry_run}`).
+
 ### Server groups
 
 Servers can be members of any number of **server groups** (Servers page → *Server groups*, or
@@ -473,6 +493,8 @@ same stubs (put on `PATH` through the test-only `symo_env` variable).
 * Task parameters are validated against a per-kind whitelist, so no arbitrary Ansible
   variables can be injected. The UI/API has **no authentication** – run it on a trusted
   network or behind an authenticating reverse proxy.
+* The **configuration export** includes all secrets by default and is served to anyone who can
+  reach the UI/API – another reason to run Symoi on a trusted network or behind authentication.
 * **Own playbooks** (`backend.custom_playbooks`, default `true`): whoever can use the UI can
   store any playbook and so run any command on the monitored servers (with sudo if enabled)
   **and on the Symoi host** (`delegate_to: localhost`, as the backend user). Set

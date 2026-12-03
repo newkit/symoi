@@ -237,13 +237,25 @@ install_python() {
         PYTHON=python3
     fi
     step "Installing Python dependencies (requirements.txt) into $VENV"
-    # a .venv from an earlier run may have been created with a too-old Python
-    local venv_py=""
+    # a .venv from an earlier run may be unusable: created with a too-old
+    # Python, or its interpreter symlink now resolves to another minor version
+    # (distro upgrade 3.13 -> 3.14: the packages stay in lib/python3.13 and
+    # are no longer found – "No module named 'ansible'")
+    local venv_py="" venv_cfg=""
     if [[ -x "$VENV/bin/python" ]]; then
         venv_py="$("$VENV/bin/python" -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null || true)"
     fi
-    if [[ -n "$venv_py" ]] && ! version_ge "$venv_py" "$MIN_PYTHON"; then
+    if [[ -f "$VENV/pyvenv.cfg" ]]; then
+        venv_cfg="$(sed -nE 's/^version(_info)?[[:space:]]*=[[:space:]]*([0-9]+\.[0-9]+).*/\2/p' "$VENV/pyvenv.cfg" | head -1)"
+    fi
+    if [[ -e "$VENV" && -z "$venv_py" ]]; then
+        note "$VENV has no working Python interpreter – recreating it with $PYTHON"
+        run rm -rf "$VENV"
+    elif [[ -n "$venv_py" ]] && ! version_ge "$venv_py" "$MIN_PYTHON"; then
         note "$VENV was created with Python $venv_py (< $MIN_PYTHON) – recreating it with $PYTHON"
+        run rm -rf "$VENV"
+    elif [[ -n "$venv_py" && -n "$venv_cfg" && "$venv_py" != "$venv_cfg" ]]; then
+        note "$VENV was created with Python $venv_cfg but its interpreter is now Python $venv_py – recreating it with $PYTHON"
         run rm -rf "$VENV"
     fi
     [[ -x "$VENV/bin/python" ]] || make_venv

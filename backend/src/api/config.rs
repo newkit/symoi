@@ -458,7 +458,10 @@ pub async fn apply(st: &AppState, tx: &mut Transaction<'_, Postgres>, c: &Config
     if let Some(s) = &c.settings {
         let old: Option<(Value,)> = sqlx::query_as("SELECT value FROM settings WHERE key = 'general'").fetch_optional(&mut **tx).await?;
         let new = serde_json::to_value(s).expect("settings serialize");
-        r.settings_changed = old.map(|o| o.0) != Some(new.clone());
+        // compare the effective values: a row written by an older version lacks
+        // newer fields (they take their defaults) and must not count as changed
+        let old: Settings = old.and_then(|o| serde_json::from_value(o.0).ok()).unwrap_or_default();
+        r.settings_changed = &old != s;
         sqlx::query("INSERT INTO settings (key, value) VALUES ('general', $1) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value")
             .bind(new)
             .execute(&mut **tx)
@@ -486,15 +489,18 @@ pub async fn apply(st: &AppState, tx: &mut Transaction<'_, Postgres>, c: &Config
         match (existing.get(&k.name), &k.private_key) {
             (Some(id), Some(private)) => {
                 let m = sshkeys::import(private, Some(&k.public_key)).await.map_err(|e| bad(format!("SSH key '{}': {e:#}", k.name)))?;
-                sqlx::query("UPDATE ssh_keys SET key_type = $2, public_key = $3, private_key = $4, fingerprint = $5 WHERE id = $1")
-                    .bind(id)
-                    .bind(&m.key_type)
-                    .bind(&m.public_key)
-                    .bind(&m.private_key)
-                    .bind(&m.fingerprint)
-                    .execute(&mut **tx)
-                    .await?;
-                counts.updated += 1;
+                let res = sqlx::query(
+                    "UPDATE ssh_keys SET key_type = $2, public_key = $3, private_key = $4, fingerprint = $5
+                     WHERE id = $1 AND (key_type, public_key, private_key, fingerprint) IS DISTINCT FROM ($2, $3, $4, $5)",
+                )
+                .bind(id)
+                .bind(&m.key_type)
+                .bind(&m.public_key)
+                .bind(&m.private_key)
+                .bind(&m.fingerprint)
+                .execute(&mut **tx)
+                .await?;
+                counts.updated += res.rows_affected() as usize;
             }
             // no private key in the file: the stored key stays
             (Some(_), None) => {}
@@ -559,11 +565,14 @@ pub async fn apply(st: &AppState, tx: &mut Transaction<'_, Postgres>, c: &Config
         if s.auth_method == "password" && password.is_none() {
             r.warnings.push(format!("server '{}' uses password authentication but has no password – set it in the server dialog", s.name));
         }
+        let new_groups = map_names(&s.groups, &group_ids);
         let id = if let Some((id, _)) = stored {
-            sqlx::query(
+            // only rows that really differ are written (and counted as updated)
+            let res = sqlx::query(
                 "UPDATE servers SET hostname = $2, port = $3, username = $4, auth_method = $5, password = $6, ssh_key_id = $7,
                         use_become = $8, enabled = $9, description = $10, capabilities = COALESCE($11, capabilities), updated_at = now()
-                 WHERE id = $1",
+                 WHERE id = $1 AND (hostname, port, username, auth_method, password, ssh_key_id, use_become, enabled, description, capabilities)
+                       IS DISTINCT FROM ($2, $3, $4, $5, $6, $7, $8, $9, $10, COALESCE($11, capabilities))",
             )
             .bind(id)
             .bind(&s.hostname)
@@ -578,7 +587,15 @@ pub async fn apply(st: &AppState, tx: &mut Transaction<'_, Postgres>, c: &Config
             .bind(&s.capabilities)
             .execute(&mut **tx)
             .await?;
-            scounts.updated += 1;
+            let (old_groups,): (Vec<i64>,) = sqlx::query_as(
+                "SELECT COALESCE(array_agg(group_id ORDER BY group_id), '{}') FROM server_group_members WHERE server_id = $1",
+            )
+            .bind(id)
+            .fetch_one(&mut **tx)
+            .await?;
+            if res.rows_affected() > 0 || old_groups != new_groups {
+                scounts.updated += 1;
+            }
             *id
         } else {
             let (id,): (i64,) = sqlx::query_as(
@@ -604,7 +621,7 @@ pub async fn apply(st: &AppState, tx: &mut Transaction<'_, Postgres>, c: &Config
         };
         sqlx::query("DELETE FROM server_group_members WHERE server_id = $1").bind(id).execute(&mut **tx).await?;
         sqlx::query("INSERT INTO server_group_members (group_id, server_id) SELECT unnest($1::bigint[]), $2")
-            .bind(map_names(&s.groups, &group_ids))
+            .bind(&new_groups)
             .bind(id)
             .execute(&mut **tx)
             .await?;
@@ -614,21 +631,38 @@ pub async fn apply(st: &AppState, tx: &mut Transaction<'_, Postgres>, c: &Config
     // ---- tasks ----
     let mut tcounts = Counts::default();
     let existing = ids_by_name(tx, "tasks").await?;
+    let stored_params: HashMap<String, (String, Value)> =
+        sqlx::query_as::<_, (String, String, Value)>("SELECT name, kind, parameters FROM tasks")
+            .fetch_all(&mut **tx)
+            .await?
+            .into_iter()
+            .map(|(n, k, p)| (n, (k, p)))
+            .collect();
     for t in &c.tasks {
         let kind: TaskKind = t.kind.parse().map_err(bad)?;
-        let params = kind.sanitize_params(&t.parameters).map_err(bad)?;
+        let mut params = kind.sanitize_params(&t.parameters).map_err(bad)?;
+        // same effective parameters (stored row only lacks defaults of newer
+        // parameters): keep the stored value, so the task is not "changed"
+        if let Some((k, old)) = stored_params.get(&t.name) {
+            if k == kind.as_str() && kind.sanitize_params(old).is_ok_and(|o| o == params) {
+                params = old.clone();
+            }
+        }
         let playbook = super::tasks::resolve_playbook(st, kind, t.playbook.as_deref())
             .await
             .map_err(|e| bad(format!("task '{}': {e}", t.name)))?;
         let servers = map_names(&t.servers, &server_ids);
         let excluded: Vec<i64> = map_names(&t.excluded_servers, &server_ids).into_iter().filter(|s| !servers.contains(s)).collect();
         let groups = map_names(&t.groups, &group_ids);
+        let is_update = existing.contains_key(&t.name);
         let q = if let Some(id) = existing.get(&t.name) {
-            tcounts.updated += 1;
+            // only tasks that really differ are written (and counted as updated)
             sqlx::query(
                 "UPDATE tasks SET kind = $2, description = $3, parameters = $4, server_ids = $5, periodic = $6, interval_seconds = $7,
                         enabled = $8, group_ids = $9, all_servers = $10, excluded_server_ids = $11, playbook = $12, updated_at = now()
-                 WHERE id = $1",
+                 WHERE id = $1 AND (kind, description, parameters, server_ids, periodic, interval_seconds, enabled, group_ids,
+                                    all_servers, excluded_server_ids, playbook)
+                       IS DISTINCT FROM ($2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
             )
             .bind(id)
         } else {
@@ -640,7 +674,8 @@ pub async fn apply(st: &AppState, tx: &mut Transaction<'_, Postgres>, c: &Config
             )
             .bind(&t.name)
         };
-        q.bind(kind.as_str())
+        let res = q
+            .bind(kind.as_str())
             .bind(&t.description)
             .bind(params)
             .bind(&servers)
@@ -653,6 +688,9 @@ pub async fn apply(st: &AppState, tx: &mut Transaction<'_, Postgres>, c: &Config
             .bind(playbook)
             .execute(&mut **tx)
             .await?;
+        if is_update && res.rows_affected() > 0 {
+            tcounts.updated += 1;
+        }
     }
 
     // ---- replace: delete what is not in the file ----
@@ -697,36 +735,46 @@ pub async fn apply(st: &AppState, tx: &mut Transaction<'_, Postgres>, c: &Config
 
     // ---- mutes and network analysis preferences ----
     let mut mcounts = Counts::default();
+    let active: Vec<(i64, &MuteEntry)> = c
+        .mutes
+        .iter()
+        .filter(|m| m.muted_until.is_none_or(|u| u > Utc::now()))
+        .filter_map(|m| Some((*server_ids.get(&m.server)?, m)))
+        .collect();
     if replace {
-        mcounts.deleted = sqlx::query("DELETE FROM mutes").execute(&mut **tx).await?.rows_affected() as usize;
-        sqlx::query("DELETE FROM net_analysis_prefs").execute(&mut **tx).await?;
+        // mutes / preferences not in the file
+        let sids: Vec<i64> = active.iter().map(|(s, _)| *s).collect();
+        let cats: Vec<String> = active.iter().map(|(_, m)| m.category.clone()).collect();
+        mcounts.deleted = sqlx::query(
+            "DELETE FROM mutes WHERE (server_id, category) NOT IN (SELECT * FROM unnest($1::bigint[], $2::text[]))",
+        )
+        .bind(&sids)
+        .bind(&cats)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected() as usize;
+        let keep: Vec<i64> = c.net_analysis.iter().filter_map(|p| server_ids.get(&p.server).copied()).collect();
+        sqlx::query("DELETE FROM net_analysis_prefs WHERE NOT (server_id = ANY($1))").bind(&keep).execute(&mut **tx).await?;
     }
-    for m in c.mutes.iter().filter(|m| m.muted_until.is_none_or(|u| u > Utc::now())) {
-        let Some(sid) = server_ids.get(&m.server) else { continue };
+    for (sid, m) in active {
+        // returns a row only when inserted or really changed
         let res = sqlx::query(
             "INSERT INTO mutes (server_id, category, muted_until, reason) VALUES ($1, $2, $3, $4)
              ON CONFLICT (server_id, category) DO UPDATE SET muted_until = EXCLUDED.muted_until, reason = EXCLUDED.reason
+               WHERE (mutes.muted_until, mutes.reason) IS DISTINCT FROM (EXCLUDED.muted_until, EXCLUDED.reason)
              RETURNING (xmax = 0) AS inserted",
         )
         .bind(sid)
         .bind(&m.category)
         .bind(m.muted_until)
         .bind(&m.reason)
-        .fetch_one(&mut **tx)
+        .fetch_optional(&mut **tx)
         .await?;
-        let inserted: bool = sqlx::Row::get(&res, "inserted");
-        if inserted {
-            mcounts.created += 1;
-        } else {
-            mcounts.updated += 1;
+        match res.map(|r| sqlx::Row::get::<bool, _>(&r, "inserted")) {
+            Some(true) => mcounts.created += 1,
+            Some(false) => mcounts.updated += 1,
+            None => {}
         }
-    }
-    if replace {
-        // re-created mutes are not "deleted"
-        let recreated = mcounts.created.min(mcounts.deleted);
-        mcounts.deleted -= recreated;
-        mcounts.created -= recreated;
-        mcounts.updated += recreated;
     }
     for p in &c.net_analysis {
         let Some(sid) = server_ids.get(&p.server) else { continue };

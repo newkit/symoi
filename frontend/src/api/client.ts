@@ -1,3 +1,4 @@
+import { unknownEndpointMessage } from "../lib/versionCheck";
 import type {
   LogFile,
   Group,
@@ -83,6 +84,8 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
       json && typeof json === "object" && "error" in json && typeof (json as { error: unknown }).error === "string"
         ? (json as { error: string }).error
         : `${res.status} ${res.statusText || "Request failed"}`;
+    // the backend's answer for unknown paths: usually a backend older than the UI
+    if (res.status === 404 && msg === "no such API endpoint") throw new ApiError(404, unknownEndpointMessage(path.split("?")[0]));
     throw new ApiError(res.status, msg);
   }
   return json as T;

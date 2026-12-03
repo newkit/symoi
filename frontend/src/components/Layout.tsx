@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
 import { NavLink, Outlet } from "react-router-dom";
-import { Activity, ListChecks, Menu, Network, Radio, Server, Settings, X } from "lucide-react";
+import { Activity, AlertTriangle, ListChecks, Menu, Network, Radio, Server, Settings, X } from "lucide-react";
 import { api } from "../api/client";
 import { useAsync } from "../lib/useAsync";
+import { backendOutdated } from "../lib/versionCheck";
 import { healthColors, healthLabel, overallHealth, setFavicon, type OverallHealth } from "../lib/favicon";
 
 const NAV = [
@@ -91,6 +92,26 @@ function VersionInfo() {
   );
 }
 
+/**
+ * Warning when the backend runs an older build than the UI (dev mode after a
+ * pull: Vite serves the new UI, the old backend lacks new endpoints).
+ * Re-checked every minute, so it disappears after the restart.
+ */
+function OutdatedBackendBanner() {
+  const backend = useAsync(() => api.version(), [], { refreshMs: 60_000 });
+  const v = backend.data?.version;
+  if (!backendOutdated(__APP_VERSION__, v)) return null;
+  return (
+    <div role="alert" className="mb-4 flex items-start gap-2 rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-700/60 dark:bg-amber-900/20 dark:text-amber-200">
+      <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+      <span>
+        The backend runs version <strong>{v}</strong>, the UI is <strong>{__APP_VERSION__}</strong> – newer features (e.g. configuration export) fail
+        until the backend is restarted: <code className="font-mono text-xs">scripts/run.sh stop && scripts/run.sh start</code>
+      </span>
+    </div>
+  );
+}
+
 /** Favicon in the color of the overall health of all servers (polls the status). */
 function useHealthFavicon(): OverallHealth {
   const status = useAsync(() => api.status(), [], { refreshMs: 30_000 });
@@ -132,6 +153,7 @@ export function Layout() {
       )}
       <main className="min-w-0 flex-1 px-4 py-6 sm:px-6 lg:px-8">
         <div className="mx-auto max-w-7xl">
+          <OutdatedBackendBanner />
           <Outlet />
         </div>
       </main>

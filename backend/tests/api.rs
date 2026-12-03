@@ -778,10 +778,18 @@ async fn api_end_to_end() {
     let tasks_before = call(&app, "GET", "/api/tasks", None).await.1.as_array().unwrap().len();
     let (s, rep) = import(full.clone(), "replace", false).await;
     assert_eq!(s, StatusCode::OK, "{rep}");
-    for t in ["servers", "tasks", "groups", "ssh_keys"] {
-        assert_eq!((rep["changes"][t]["created"].as_u64(), rep["changes"][t]["deleted"].as_u64()), (Some(0), Some(0)), "{t}: {rep}");
+    for t in ["servers", "tasks", "groups", "ssh_keys", "mutes"] {
+        assert_eq!(rep["changes"][t], json!({"created": 0, "updated": 0, "deleted": 0}), "{t}: {rep}");
     }
-    assert_eq!(rep["settings_changed"], false);
+    assert_eq!((rep["settings_changed"].as_bool(), rep["llm_changed"].as_bool()), (Some(false), Some(false)), "{rep}");
+    // settings written by an older version (fields missing = defaults) are not "changed"
+    sqlx::query("UPDATE settings SET value = value - 'net_util_warn' - 'net_util_crit' WHERE key = 'general'")
+        .execute(&pool).await.unwrap();
+    // tasks created before newer parameters existed (stored without their defaults) neither
+    sqlx::query("UPDATE tasks SET parameters = '{}' WHERE kind = 'webserver'").execute(&pool).await.unwrap();
+    let (_, rep) = import(full.clone(), "merge", true).await;
+    assert_eq!(rep["settings_changed"], false, "{rep}");
+    assert_eq!(rep["changes"]["tasks"]["updated"], 0, "{rep}");
     assert_eq!(call(&app, "GET", "/api/tasks", None).await.1.as_array().unwrap().len(), tasks_before);
     // dry run of a changed file: reported, nothing changed
     let mut changed = full.clone();

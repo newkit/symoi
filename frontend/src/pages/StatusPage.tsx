@@ -5,6 +5,7 @@ import { api } from "../api/client";
 import type { ServerStatus, StatusColor } from "../api/types";
 import { useAsync } from "../lib/useAsync";
 import { useThresholds } from "../lib/settings";
+import { useServerStatus } from "../lib/statusPoll";
 import { formatNumber, formatPercent, relativeTime } from "../lib/format";
 import { levelToStatus, metricLevel, statusRank, statusStyle } from "../lib/status";
 import { MUTE_ALL, muteCategoryLabel, mutedUntilLabel } from "../lib/mute";
@@ -88,7 +89,7 @@ function ServerCard({ s, t }: { s: ServerStatus; t: Settings }) {
 }
 
 export function StatusPage() {
-  const res = useAsync(() => api.status(), [], { refreshMs: 15_000 });
+  const res = useServerStatus(15_000);
   const t = useThresholds();
   const groups = useAsync(() => api.listGroups(), []);
   const [filter, setFilter] = useState<StatusColor | "all">("all");

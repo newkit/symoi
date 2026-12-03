@@ -25,9 +25,11 @@ export function useAsync<T>(fn: () => Promise<T>, deps: unknown[], opts: { refre
   const fnRef = useRef(fn);
   fnRef.current = fn;
   const seq = useRef(0);
+  const inFlight = useRef(0);
 
   const reload = useCallback(async () => {
     const my = ++seq.current;
+    inFlight.current++;
     setRefreshing(true);
     try {
       const d = await fnRef.current();
@@ -38,6 +40,7 @@ export function useAsync<T>(fn: () => Promise<T>, deps: unknown[], opts: { refre
     } catch (e) {
       if (my === seq.current) setError(errorMessage(e));
     } finally {
+      inFlight.current--;
       if (my === seq.current) setRefreshing(false);
     }
   }, []);
@@ -55,7 +58,8 @@ export function useAsync<T>(fn: () => Promise<T>, deps: unknown[], opts: { refre
   useEffect(() => {
     if (!enabled || !refreshMs) return;
     const t = window.setInterval(() => {
-      if (document.visibilityState === "visible") void reload();
+      // a slow backend must not pile up requests: skip the tick while one runs
+      if (document.visibilityState === "visible" && inFlight.current === 0) void reload();
     }, refreshMs);
     return () => window.clearInterval(t);
   }, [refreshMs, enabled, reload]);

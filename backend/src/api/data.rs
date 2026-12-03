@@ -42,18 +42,20 @@ async fn load_server(st: &AppState, id: i64) -> AppResult<ServerRow> {
 
 pub async fn status_all(State(st): State<AppState>) -> AppResult<Json<Vec<ServerStatus>>> {
     let s = settings::load(&st.pool).await?;
-    let mut out = Vec::new();
-    for row in db::server_rows(&st.pool).await? {
-        let d = db::server_status(&st.pool, &s, &row).await?;
-        out.push(ServerStatus {
+    let rows = db::server_rows(&st.pool).await?;
+    let data = db::servers_status(&st.pool, &s, &rows).await?;
+    let out = rows
+        .into_iter()
+        .zip(data)
+        .map(|(row, d)| ServerStatus {
             server: row.into(),
             status: d.evaluation.status,
             issues: d.evaluation.issues,
             last_contact: d.last_contact,
             summary: d.evaluation.summary,
             mutes: d.mutes,
-        });
-    }
+        })
+        .collect();
     Ok(Json(out))
 }
 

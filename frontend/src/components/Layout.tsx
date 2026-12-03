@@ -4,6 +4,7 @@ import { Activity, AlertTriangle, ListChecks, Menu, Network, Radio, Server, Sett
 import { api } from "../api/client";
 import { useAsync } from "../lib/useAsync";
 import { backendOutdated } from "../lib/versionCheck";
+import { StatusPollProvider, useServerStatus } from "../lib/statusPoll";
 import { healthColors, healthLabel, overallHealth, setFavicon, type OverallHealth } from "../lib/favicon";
 
 const NAV = [
@@ -112,9 +113,9 @@ function OutdatedBackendBanner() {
   );
 }
 
-/** Favicon in the color of the overall health of all servers (polls the status). */
+/** Favicon in the color of the overall health of all servers (shared status poll). */
 function useHealthFavicon(): OverallHealth {
-  const status = useAsync(() => api.status(), [], { refreshMs: 30_000 });
+  const status = useServerStatus();
   const health = status.error ? null : status.data ? overallHealth(status.data.map((s) => s.status)) : undefined;
   useEffect(() => {
     // undefined = still loading: keep the static logo
@@ -124,6 +125,14 @@ function useHealthFavicon(): OverallHealth {
 }
 
 export function Layout() {
+  return (
+    <StatusPollProvider>
+      <LayoutShell />
+    </StatusPollProvider>
+  );
+}
+
+function LayoutShell() {
   const health = useHealthFavicon();
   const [open, setOpen] = useState(false);
   return (

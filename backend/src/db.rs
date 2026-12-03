@@ -133,6 +133,7 @@ pub async fn seed_default_tasks(pool: &PgPool) -> anyhow::Result<()> {
 
 #[derive(sqlx::FromRow)]
 struct LatestRow {
+    server_id: i64,
     kind: String,
     id: i64,
     collected_at: DateTime<Utc>,
@@ -141,6 +142,7 @@ struct LatestRow {
 
 #[derive(sqlx::FromRow)]
 struct LatestRunRow {
+    server_id: i64,
     kind: String,
     status: String,
     unreachable: bool,
@@ -148,6 +150,13 @@ struct LatestRunRow {
     finished_at: Option<DateTime<Utc>>,
     task_id: i64,
     task_name: Option<String>,
+}
+
+#[derive(sqlx::FromRow)]
+struct CustomRow {
+    server_id: i64,
+    #[sqlx(flatten)]
+    result: CustomResult,
 }
 
 /// Latest result of one custom task on a server.
@@ -183,17 +192,132 @@ pub async fn active_mutes(pool: &PgPool, server_id: Option<i64>) -> sqlx::Result
     .await
 }
 
-/// Latest result per kind (packages reduced to `{count}`), latest run per
-/// kind and last successful contact => status evaluation.
+/// Status of one server – see [`servers_status`].
 pub async fn server_status(pool: &PgPool, settings: &Settings, s: &ServerRow) -> sqlx::Result<ServerStatusData> {
-    let rows: Vec<LatestRow> = sqlx::query_as(
-        "SELECT DISTINCT ON (kind) kind, id, collected_at,
-                CASE WHEN kind = 'packages' THEN jsonb_build_object('count', data->'count') ELSE data END AS data
-         FROM results WHERE server_id = $1 ORDER BY kind, collected_at DESC",
+    Ok(servers_status(pool, settings, std::slice::from_ref(s)).await?.pop().expect("one result per server"))
+}
+
+/// Latest result per kind (packages reduced to `{count}`), latest run per
+/// kind and last successful contact => status evaluation, for several
+/// servers at once (same order as `servers`).
+///
+/// Every "latest" is one index lookup per (server, kind) – `LATERAL …
+/// ORDER BY … LIMIT 1` – instead of `DISTINCT ON` over a server's whole
+/// history: the cost no longer grows with the retention period (30 days of
+/// history took > 1 s per server). A fixed number of queries for all servers.
+pub async fn servers_status(pool: &PgPool, settings: &Settings, servers: &[ServerRow]) -> sqlx::Result<Vec<ServerStatusData>> {
+    let ids: Vec<i64> = servers.iter().map(|s| s.id).collect();
+    let kinds: Vec<&str> = TaskKind::ALL.iter().filter(|k| **k != TaskKind::Custom).map(TaskKind::as_str).collect();
+    let tasks = task_rows(pool).await?;
+    let custom_ids: Vec<i64> = tasks.iter().filter(|t| t.kind == "custom").map(|t| t.id).collect();
+
+    let latest_rows: Vec<LatestRow> = sqlx::query_as(
+        "SELECT s.id AS server_id, k.kind, r.id, r.collected_at,
+                CASE WHEN k.kind = 'packages' THEN jsonb_build_object('count', r.data->'count') ELSE r.data END AS data
+         FROM unnest($1::bigint[]) s(id) CROSS JOIN unnest($2::text[]) k(kind)
+         CROSS JOIN LATERAL (SELECT id, collected_at, data FROM results
+                             WHERE server_id = s.id AND kind = k.kind ORDER BY collected_at DESC LIMIT 1) r",
     )
-    .bind(s.id)
+    .bind(&ids)
+    .bind(&kinds)
     .fetch_all(pool)
     .await?;
+
+    // one row per kind – and per task for custom playbooks
+    let run_rows: Vec<LatestRunRow> = sqlx::query_as(
+        "SELECT s.id AS server_id, k.kind, r.status, r.unreachable, r.error, r.finished_at, r.task_id, t.name AS task_name
+         FROM unnest($1::bigint[]) s(id) CROSS JOIN unnest($2::text[]) k(kind)
+         CROSS JOIN LATERAL (SELECT status, unreachable, error, finished_at, task_id FROM task_runs
+                             WHERE server_id = s.id AND kind = k.kind AND status <> 'running'
+                             ORDER BY started_at DESC LIMIT 1) r
+         LEFT JOIN tasks t ON t.id = r.task_id
+         UNION ALL
+         SELECT s.id, 'custom', r.status, r.unreachable, r.error, r.finished_at, c.id, t.name
+         FROM unnest($1::bigint[]) s(id) CROSS JOIN unnest($3::bigint[]) c(id)
+         CROSS JOIN LATERAL (SELECT status, unreachable, error, finished_at FROM task_runs
+                             WHERE task_id = c.id AND server_id = s.id AND status <> 'running'
+                             ORDER BY started_at DESC LIMIT 1) r
+         JOIN tasks t ON t.id = c.id",
+    )
+    .bind(&ids)
+    .bind(&kinds)
+    .bind(&custom_ids)
+    .fetch_all(pool)
+    .await?;
+
+    let contacts: Vec<(i64, Option<DateTime<Utc>>)> = sqlx::query_as(
+        "SELECT s.id, (SELECT max(finished_at) FROM task_runs WHERE server_id = s.id AND status = 'success')
+         FROM unnest($1::bigint[]) s(id)",
+    )
+    .bind(&ids)
+    .fetch_all(pool)
+    .await?;
+
+    let custom_rows: Vec<CustomRow> = sqlx::query_as(
+        "SELECT s.id AS server_id, c.id AS task_id, t.name AS task_name, r.id, r.collected_at, r.data
+         FROM unnest($1::bigint[]) s(id) CROSS JOIN unnest($2::bigint[]) c(id)
+         CROSS JOIN LATERAL (SELECT id, collected_at, data FROM results
+                             WHERE server_id = s.id AND kind = 'custom' AND task_id = c.id
+                             ORDER BY collected_at DESC LIMIT 1) r
+         JOIN tasks t ON t.id = c.id
+         ORDER BY c.id",
+    )
+    .bind(&ids)
+    .bind(&custom_ids)
+    .fetch_all(pool)
+    .await?;
+
+    let all_mutes = active_mutes(pool, None).await?;
+
+    let mut latest_by: HashMap<i64, Vec<LatestRow>> = HashMap::new();
+    for r in latest_rows {
+        latest_by.entry(r.server_id).or_default().push(r);
+    }
+    let mut runs_by: HashMap<i64, Vec<LatestRunRow>> = HashMap::new();
+    for r in run_rows {
+        runs_by.entry(r.server_id).or_default().push(r);
+    }
+    let contact_by: HashMap<i64, Option<DateTime<Utc>>> = contacts.into_iter().collect();
+    let mut custom_by: HashMap<i64, Vec<CustomResult>> = HashMap::new();
+    for r in custom_rows {
+        custom_by.entry(r.server_id).or_default().push(r.result);
+    }
+    let mut mutes_by: HashMap<i64, Vec<Mute>> = HashMap::new();
+    for m in all_mutes {
+        mutes_by.entry(m.server_id).or_default().push(m);
+    }
+
+    let now = Utc::now();
+    Ok(servers
+        .iter()
+        .map(|s| {
+            evaluate_server(
+                settings,
+                s,
+                now,
+                &tasks,
+                latest_by.remove(&s.id).unwrap_or_default(),
+                runs_by.remove(&s.id).unwrap_or_default(),
+                contact_by.get(&s.id).copied().flatten(),
+                custom_by.remove(&s.id).unwrap_or_default(),
+                mutes_by.remove(&s.id).unwrap_or_default(),
+            )
+        })
+        .collect())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_server(
+    settings: &Settings,
+    s: &ServerRow,
+    now: DateTime<Utc>,
+    tasks: &[TaskRow],
+    rows: Vec<LatestRow>,
+    runs: Vec<LatestRunRow>,
+    last_contact: Option<DateTime<Utc>>,
+    custom: Vec<CustomResult>,
+    mutes: Vec<Mute>,
+) -> ServerStatusData {
     let mut latest = HashMap::new();
     for r in rows {
         if let Ok(k) = r.kind.parse::<TaskKind>() {
@@ -201,33 +325,13 @@ pub async fn server_status(pool: &PgPool, settings: &Settings, s: &ServerRow) ->
         }
     }
 
-    let runs: Vec<LatestRunRow> = sqlx::query_as(
-        // one row per kind – and per task for custom playbooks
-        "SELECT DISTINCT ON (r.kind, CASE WHEN r.kind = 'custom' THEN r.task_id END)
-                r.kind, r.status, r.unreachable, r.error, r.finished_at, r.task_id, t.name AS task_name
-         FROM task_runs r LEFT JOIN tasks t ON t.id = r.task_id
-         WHERE r.server_id = $1 AND r.status <> 'running'
-         ORDER BY r.kind, CASE WHEN r.kind = 'custom' THEN r.task_id END, r.started_at DESC",
-    )
-    .bind(s.id)
-    .fetch_all(pool)
-    .await?;
-
-    let last_contact: Option<(Option<DateTime<Utc>>,)> =
-        sqlx::query_as("SELECT max(finished_at) FROM task_runs WHERE server_id = $1 AND status = 'success'")
-            .bind(s.id)
-            .fetch_optional(pool)
-            .await?;
-    let last_contact = last_contact.and_then(|r| r.0);
-
     // The most recent finished run decides whether the server is unreachable right now.
     let newest = runs.iter().filter(|r| r.finished_at.is_some()).max_by_key(|r| r.finished_at);
     let unreachable = newest
         .filter(|r| r.status == "failed" && r.unreachable)
         .map(|r| r.error.clone().unwrap_or_else(|| "unreachable".into()));
     // custom tasks that still run on this server
-    let custom_tasks: Vec<TaskRow> =
-        task_rows(pool).await?.into_iter().filter(|t| t.kind == "custom" && t.runs_on(s)).collect();
+    let custom_tasks: Vec<&TaskRow> = tasks.iter().filter(|t| t.kind == "custom" && t.runs_on(s)).collect();
     let failed_custom: HashSet<i64> = runs
         .iter()
         .filter(|r| r.kind == "custom" && r.status == "failed" && !r.unreachable)
@@ -253,21 +357,9 @@ pub async fn server_status(pool: &PgPool, settings: &Settings, s: &ServerRow) ->
     // Data of a kind whose most recent run failed is outdated: it is still
     // returned for display, but must not drive the status (the failure itself
     // is reported as an issue).
-    let mutes = active_mutes(pool, Some(s.id)).await?;
     let muted: HashSet<String> = mutes.iter().map(|m| m.category.clone()).collect();
 
-    let custom: Vec<CustomResult> = sqlx::query_as::<_, CustomResult>(
-        "SELECT DISTINCT ON (r.task_id) r.task_id, t.name AS task_name, r.id, r.collected_at, r.data
-         FROM results r JOIN tasks t ON t.id = r.task_id
-         WHERE r.server_id = $1 AND r.kind = 'custom'
-         ORDER BY r.task_id, r.collected_at DESC",
-    )
-    .bind(s.id)
-    .fetch_all(pool)
-    .await?
-    .into_iter()
-    .filter(|c| custom_tasks.iter().any(|t| t.id == c.task_id))
-    .collect();
+    let custom: Vec<CustomResult> = custom.into_iter().filter(|c| custom_tasks.iter().any(|t| t.id == c.task_id)).collect();
     let custom_status: Vec<(String, Value)> =
         custom.iter().filter(|c| !failed_custom.contains(&c.task_id)).map(|c| (c.task_name.clone(), c.data.clone())).collect();
 
@@ -281,7 +373,7 @@ pub async fn server_status(pool: &PgPool, settings: &Settings, s: &ServerRow) ->
         settings,
         &StatusInput {
             enabled: s.enabled,
-            now: Utc::now(),
+            now,
             last_contact,
             unreachable,
             failed_runs,
@@ -291,5 +383,5 @@ pub async fn server_status(pool: &PgPool, settings: &Settings, s: &ServerRow) ->
         },
     );
     latest.remove(&TaskKind::Custom); // per task in `custom`
-    Ok(ServerStatusData { evaluation, last_contact, latest, mutes, custom })
+    ServerStatusData { evaluation, last_contact, latest, mutes, custom }
 }

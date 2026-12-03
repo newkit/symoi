@@ -10,7 +10,7 @@ CONFIG = python3 scripts/lib/config.py get
 .DEFAULT_GOAL := help
 .PHONY: help install-deps build build-debug build-test \
         run run-release run-host run-containers db stop status logs \
-        clean distclean config test test-backend test-frontend test-config lint-playbooks target target-stop
+        clean distclean config test test-backend test-frontend test-config lint-playbooks target target-stop profile-db profile-db-drop
 
 help:              ## list all targets
 	@echo "Symoi – make targets (extra options: ARGS=\"...\")"
@@ -92,3 +92,10 @@ target:            ## disposable Debian SSH server on 127.0.0.1:<testing.target_
 
 target-stop:       ## remove the disposable SSH server
 	podman rm -f symoi-target
+
+# ---- scripts/profile-db.sh --------------------------------------------------
+profile-db:        ## throw-away DB with 30 days of synthetic history (ARGS="--days N")
+	scripts/profile-db.sh create $(ARGS)
+
+profile-db-drop:   ## drop the profiling database
+	scripts/profile-db.sh drop $(ARGS)

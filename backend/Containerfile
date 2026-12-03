@@ -4,6 +4,8 @@ FROM docker.io/library/rust:1-bookworm AS build
 # lets scripts/cleanup.sh find the intermediate build-stage image
 LABEL org.symoi.build-stage=true
 WORKDIR /src
+# git commit shown in the UI (.git is not in the build context; set by run.sh)
+ARG SYMO_GIT_COMMIT=""
 COPY backend/ .
 RUN cargo build --release --locked
 

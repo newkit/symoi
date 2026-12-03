@@ -412,7 +412,7 @@ export interface ImportReport {
 }
 
 // ---------- Version ----------
-export interface VersionInfo { name: string; version: string; features?: { custom_playbooks: boolean } }
+export interface VersionInfo { name: string; version: string; commit?: string | null; features?: { custom_playbooks: boolean } }  // commit: git commit of the build, null = unknown
 // POST /api/playbooks/check  body { content } -> { ok: boolean; message: string }   (ansible-playbook --syntax-check, runs nothing)
 // GET /api/version -> VersionInfo
 export interface StatusSummary {

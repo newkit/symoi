@@ -9,6 +9,8 @@ services:
     build:
       context: .
       dockerfile: backend/Containerfile
+      args:
+        SYMO_GIT_COMMIT: ${SYMO_GIT_COMMIT:-}
     image: localhost/symoi-backend:latest
     environment:
       DATABASE_URL: ${SYMO_DB_URL_CONTAINER:-postgres://symo:symo@db:5432/symoi}
@@ -27,6 +29,8 @@ services:
     build:
       context: .
       dockerfile: frontend/Containerfile
+      args:
+        SYMO_GIT_COMMIT: ${SYMO_GIT_COMMIT:-}
     image: localhost/symoi-frontend:latest
     depends_on:
       - backend

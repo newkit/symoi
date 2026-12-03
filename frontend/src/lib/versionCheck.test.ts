@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { backendOutdated, compareVersions, unknownEndpointMessage } from "./versionCheck";
+import { backendOutdated, compareVersions, unknownEndpointMessage, versionLabel } from "./versionCheck";
 
 describe("backend version check", () => {
   it("compares versions numerically", () => {
@@ -19,5 +19,24 @@ describe("backend version check", () => {
   it("explains unknown endpoints", () => {
     expect(unknownEndpointMessage("/config/export")).toContain("/config/export");
     expect(unknownEndpointMessage("/x")).toContain("scripts/run.sh stop");
+  });
+});
+
+describe("versionLabel", () => {
+  it("shows version and commit once for the same build", () => {
+    expect(versionLabel({ version: "0.0.31", commit: "abc1234" }, { version: "0.0.31", commit: "abc1234" }).text).toBe("v0.0.31 · abc1234");
+  });
+  it("shows both builds when the commits differ", () => {
+    const l = versionLabel({ version: "0.0.31", commit: "abc1234" }, { version: "0.0.31", commit: "def5678" });
+    expect(l.text).toBe("UI v0.0.31 · abc1234 · API v0.0.31 · def5678");
+    expect(l.title).toBe("Frontend v0.0.31 · abc1234, backend v0.0.31 · def5678");
+  });
+  it("treats an unknown commit as no difference", () => {
+    expect(versionLabel({ version: "0.0.31", commit: "" }, { version: "0.0.31", commit: "abc1234" }).text).toBe("v0.0.31 · abc1234");
+    expect(versionLabel({ version: "0.0.31", commit: "abc1234" }, { version: "0.0.31", commit: null }).text).toBe("v0.0.31 · abc1234");
+    expect(versionLabel({ version: "0.0.31" }, { version: "0.0.31" }).text).toBe("v0.0.31");
+  });
+  it("shows only the UI while the backend is loading", () => {
+    expect(versionLabel({ version: "0.0.31", commit: "abc1234" }, undefined).text).toBe("UI v0.0.31 · abc1234");
   });
 });

@@ -8,6 +8,8 @@ WORKDIR /src
 COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci --no-audit --no-fund
 COPY frontend/ .
+# git commit shown in the UI (.git is not in the build context; set by run.sh)
+ARG SYMO_GIT_COMMIT=""
 RUN npm run build
 
 FROM docker.io/library/nginx:1.27-alpine

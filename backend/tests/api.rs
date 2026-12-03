@@ -70,6 +70,11 @@ async fn api_end_to_end() {
     assert_eq!((s, v["status"].as_str()), (StatusCode::OK, Some("ok")));
     let (_, v) = call(&app, "GET", "/api/version", None).await;
     assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
+    // git commit of the build (build.rs), null without git
+    match env!("SYMO_GIT_COMMIT") {
+        "" => assert!(v["commit"].is_null(), "{v}"),
+        c => assert_eq!(v["commit"], c),
+    }
     let (s, v) = call(&app, "GET", "/api/nope", None).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
     assert!(v["error"].is_string());

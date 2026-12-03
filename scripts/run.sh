@@ -351,7 +351,9 @@ start_containers() {
     port_busy "$DB_PORT" && ! containers_running && die "port $DB_PORT is in use (system database from --mode host? scripts/run.sh stop)"
     step "Building images and starting containers (db, backend, frontend)"
     info "the first build takes several minutes"
-    compose_retry "${COMPOSE_ALL[@]}" up -d --build || die "starting the containers failed"
+    # .git is not in the image build context: pass the commit shown in the UI
+    SYMO_GIT_COMMIT="$(git -C "$ROOT" rev-parse --short=7 HEAD 2>/dev/null || true)" \
+        compose_retry "${COMPOSE_ALL[@]}" up -d --build || die "starting the containers failed"
     wait_db_container
     printf '    waiting for the backend'
     for _ in $(seq 1 120); do

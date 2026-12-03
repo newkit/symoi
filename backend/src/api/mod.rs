@@ -43,6 +43,8 @@ async fn version(State(st): State<AppState>) -> Json<serde_json::Value> {
     Json(json!({
         "name": env!("CARGO_PKG_NAME"),
         "version": env!("CARGO_PKG_VERSION"),
+        // git commit of the build (build.rs); null when unknown
+        "commit": Some(env!("SYMO_GIT_COMMIT")).filter(|c| !c.is_empty()),
         // features of this installation the UI adapts to
         "features": { "custom_playbooks": st.config.custom_playbooks },
     }))

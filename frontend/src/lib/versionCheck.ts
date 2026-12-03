@@ -24,3 +24,30 @@ export const RESTART_HINT = "restart it: scripts/run.sh stop && scripts/run.sh s
 export function unknownEndpointMessage(path: string): string {
   return `The backend does not know ${path} – it is probably outdated, ${RESTART_HINT}`;
 }
+
+export interface BuildInfo {
+  version: string;
+  /** git commit, "" / null / undefined = unknown */
+  commit?: string | null;
+}
+
+function build(b: BuildInfo): string {
+  return b.commit ? `v${b.version} · ${b.commit}` : `v${b.version}`;
+}
+
+/**
+ * Version label of the sidebar: "v0.0.31 · abc1234" when UI and backend are
+ * the same build, both builds when they differ (version or commit), only the
+ * UI while the backend's answer is pending.
+ */
+export function versionLabel(ui: BuildInfo, api: BuildInfo | undefined): { text: string; title: string } {
+  const uiText = build(ui);
+  if (!api) return { text: `UI ${uiText}`, title: `Frontend ${uiText}` };
+  const apiText = build(api);
+  // an unknown commit on one side is no difference
+  const same = api.version === ui.version && (!api.commit || !ui.commit || api.commit === ui.commit);
+  return {
+    text: same ? build({ version: ui.version, commit: ui.commit || api.commit }) : `UI ${uiText} · API ${apiText}`,
+    title: `Frontend ${uiText}, backend ${apiText}`,
+  };
+}

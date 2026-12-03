@@ -3,7 +3,7 @@ import { NavLink, Outlet } from "react-router-dom";
 import { Activity, AlertTriangle, ListChecks, Menu, Network, Radio, Server, Settings, X } from "lucide-react";
 import { api } from "../api/client";
 import { useAsync } from "../lib/useAsync";
-import { backendOutdated } from "../lib/versionCheck";
+import { backendOutdated, versionLabel } from "../lib/versionCheck";
 import { StatusPollProvider, useServerStatus } from "../lib/statusPoll";
 import { healthColors, healthLabel, overallHealth, setFavicon, type OverallHealth } from "../lib/favicon";
 
@@ -84,10 +84,9 @@ function Brand({ health }: { health: OverallHealth }) {
 /** UI version (build time) and backend version (from /api/version). */
 function VersionInfo() {
   const backend = useAsync(() => api.version(), []);
-  const api_v = backend.data?.version;
-  const text = api_v === undefined ? `UI v${__APP_VERSION__}` : api_v === __APP_VERSION__ ? `v${__APP_VERSION__}` : `UI v${__APP_VERSION__} · API v${api_v}`;
+  const { text, title } = versionLabel({ version: __APP_VERSION__, commit: __APP_COMMIT__ }, backend.data);
   return (
-    <span title={`Frontend ${__APP_VERSION__}${api_v ? `, backend ${api_v}` : ""}`} className="font-mono">
+    <span title={title} className="font-mono">
       {text}
     </span>
   );

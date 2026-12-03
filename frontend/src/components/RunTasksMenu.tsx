@@ -1,8 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { AlertTriangle, ChevronDown, Play, Sparkles } from "lucide-react";
 import { api, errorMessage } from "../api/client";
 import type { Group, Server, Task, TaskKindInfo } from "../api/types";
 import { formatDuration } from "../lib/format";
+import { placeMenu, type Placement } from "../lib/popover";
 import { GROUP_ORDER, applicableTasks, defaultSelection, kindInfo, selectGroup, selectedActions, taskGroup } from "../lib/runSelection";
 import { ConfirmDialog } from "./Modal";
 import { useToast } from "./Toast";
@@ -45,7 +47,9 @@ function actionDescription(t: Task): string {
 export function RunTasksMenu({ target, onQueued, compact = false }: { target: RunTarget; onQueued?: () => void; compact?: boolean }) {
   const toast = useToast();
   const ref = useRef<HTMLDivElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
+  const [pos, setPos] = useState<Placement | null>(null);
   const [tasks, setTasks] = useState<Task[] | null>(null);
   const [kinds, setKinds] = useState<TaskKindInfo[]>([]);
   const [error, setError] = useState<string | null>(null);
@@ -78,7 +82,8 @@ export function RunTasksMenu({ target, onQueued, compact = false }: { target: Ru
   useEffect(() => {
     if (!open || confirming) return;
     const close = (e: MouseEvent | KeyboardEvent) => {
-      if (e instanceof KeyboardEvent ? e.key === "Escape" : !ref.current?.contains(e.target as Node)) setOpen(false);
+      const inside = (n: Node) => !!ref.current?.contains(n) || !!menuRef.current?.contains(n);
+      if (e instanceof KeyboardEvent ? e.key === "Escape" : !inside(e.target as Node)) setOpen(false);
     };
     document.addEventListener("mousedown", close);
     document.addEventListener("keydown", close);
@@ -87,6 +92,38 @@ export function RunTasksMenu({ target, onQueued, compact = false }: { target: Ru
       document.removeEventListener("keydown", close);
     };
   }, [open, confirming]);
+
+  // The menu is rendered in a portal with fixed positioning: inside the group
+  // table (overflow-x-auto wrapper) an absolutely positioned menu was clipped
+  // at the table's edge – for the last rows only its top line was visible.
+  // Placed below the button, or above it when there is more room there;
+  // follows scrolling, resizing and the menu's own size (tasks loading).
+  useLayoutEffect(() => {
+    if (!open) {
+      setPos(null);
+      return;
+    }
+    const update = () => {
+      const anchor = ref.current?.getBoundingClientRect();
+      const m = menuRef.current;
+      if (!anchor || !m) return;
+      const p = placeMenu(anchor, { width: m.offsetWidth, height: m.scrollHeight }, { width: window.innerWidth, height: window.innerHeight });
+      setPos((old) => (old && old.top === p.top && old.left === p.left && old.maxHeight === p.maxHeight ? old : p));
+    };
+    update();
+    const ro = new ResizeObserver(update);
+    if (menuRef.current) {
+      ro.observe(menuRef.current);
+      for (const c of menuRef.current.children) ro.observe(c);
+    }
+    window.addEventListener("scroll", update, true);
+    window.addEventListener("resize", update);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener("scroll", update, true);
+      window.removeEventListener("resize", update);
+    };
+  }, [open, tasks, error]);
 
   const groups = useMemo(
     () => GROUP_ORDER.map((g) => ({ ...g, tasks: (tasks ?? []).filter((t) => taskGroup(t, kinds) === g.id) })).filter((g) => g.tasks.length > 0),
@@ -140,8 +177,14 @@ export function RunTasksMenu({ target, onQueued, compact = false }: { target: Ru
       >
         <Play className={compact ? "size-3.5" : "size-4"} /> Run tasks <ChevronDown className="size-3.5" />
       </button>
-      {open && (
-        <div role="dialog" aria-label="Select tasks to run" className="absolute right-0 z-30 mt-1 w-80 rounded-md border border-zinc-200 bg-white text-left text-sm shadow-lg dark:border-zinc-700 dark:bg-zinc-900">
+      {open && createPortal(
+        <div
+          ref={menuRef}
+          role="dialog"
+          aria-label="Select tasks to run"
+          className="fixed z-40 w-80 overflow-y-auto rounded-md border border-zinc-200 bg-white text-left text-sm shadow-lg dark:border-zinc-700 dark:bg-zinc-900"
+          style={pos ? { top: pos.top, left: pos.left, maxHeight: pos.maxHeight } : { top: 0, left: 0, visibility: "hidden" }}
+        >
           {error && (
             <div className="p-3">
               <ErrorBox error={error} />
@@ -214,7 +257,8 @@ export function RunTasksMenu({ target, onQueued, compact = false }: { target: Ru
               </div>
             </>
           )}
-        </div>
+        </div>,
+        document.body,
       )}
       <ConfirmDialog
         open={confirming}

@@ -17,6 +17,7 @@ export function RunsTable({ runs, showServer = true, showTask = true }: { runs: 
               {showTask && <th>Task</th>}
               {showServer && <th>Server</th>}
               <th>Started</th>
+              <th>By</th>
               <th className="text-right">Duration</th>
               <th>Error</th>
             </tr>
@@ -36,6 +37,9 @@ export function RunsTable({ runs, showServer = true, showTask = true }: { runs: 
                 {showServer && <td>{r.server_name}</td>}
                 <td className="whitespace-nowrap" title={formatDateTime(r.started_at)}>
                   {relativeTime(r.started_at)}
+                </td>
+                <td className="text-xs text-zinc-500" title={r.triggered_by ? `started by ${r.triggered_by}` : "scheduler or automatic follow-up"}>
+                  {r.triggered_by ?? "auto"}
                 </td>
                 <td className="tabular text-right">{formatMs(r.duration_ms)}</td>
                 <td className="max-w-xs truncate text-xs text-red-700 dark:text-red-400" title={r.error ?? undefined}>

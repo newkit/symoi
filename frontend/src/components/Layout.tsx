@@ -1,11 +1,16 @@
 import { useEffect, useState } from "react";
 import { NavLink, Outlet } from "react-router-dom";
-import { Activity, AlertTriangle, ListChecks, Menu, Network, Radio, Server, Settings, X } from "lucide-react";
+import { Activity, AlertTriangle, KeyRound, ListChecks, LogOut, Menu, Network, Radio, Server, Settings, UserRound, X } from "lucide-react";
 import { api } from "../api/client";
 import { useAsync } from "../lib/useAsync";
 import { backendOutdated, versionLabel } from "../lib/versionCheck";
 import { StatusPollProvider, useServerStatus } from "../lib/statusPoll";
 import { healthColors, healthLabel, overallHealth, setFavicon, type OverallHealth } from "../lib/favicon";
+import { ROLE_LABELS } from "../lib/auth";
+import type { Role } from "../api/types";
+import { ChangePasswordForm, useAuth } from "./Auth";
+import { Modal } from "./Modal";
+import { useToast } from "./Toast";
 
 const NAV = [
   { to: "/", label: "Status", icon: Activity, end: true },
@@ -14,9 +19,10 @@ const NAV = [
 ];
 
 /** Grouped navigation items (rendered below the main navigation). */
-const NAV_SECTIONS: { label: string; items: { to: string; label: string; icon: typeof Radio; end: boolean }[] }[] = [
+const NAV_SECTIONS: { label: string; minRole: Role; items: { to: string; label: string; icon: typeof Radio; end: boolean }[] }[] = [
   {
     label: "Network",
+    minRole: "operator", // packet capture
     items: [{ to: "/network-analysis", label: "Network Analysis", icon: Radio, end: false }],
   },
 ];
@@ -46,10 +52,11 @@ function navLink({ to, label, icon: Icon, end }: { to: string; label: string; ic
 }
 
 function NavItems({ onNavigate }: { onNavigate?: () => void }) {
+  const { can } = useAuth();
   return (
     <nav className="flex flex-col gap-1">
       {NAV.map((item) => navLink(item, onNavigate))}
-      {NAV_SECTIONS.map((section) => (
+      {NAV_SECTIONS.filter((s) => can(s.minRole)).map((section) => (
         <div key={section.label} className="mt-3">
           <div className="flex items-center gap-2 px-3 pb-1 pt-2 text-[11px] font-semibold tracking-wide text-zinc-400 uppercase">
             <Network className="size-3" />
@@ -60,6 +67,40 @@ function NavItems({ onNavigate }: { onNavigate?: () => void }) {
       ))}
       <div className="mt-3">{NAV_FOOTER.map((item) => navLink(item, onNavigate))}</div>
     </nav>
+  );
+}
+
+/** Logged-in user: name, role, change password, log out. */
+function UserMenu() {
+  const { me, logout, setMe } = useAuth();
+  const toast = useToast();
+  const [changing, setChanging] = useState(false);
+  return (
+    <div className="px-3 text-sm">
+      <div className="flex items-center gap-2 text-zinc-700 dark:text-zinc-300" data-testid="current-user">
+        <UserRound className="size-4 shrink-0" />
+        <span className="truncate font-medium">{me.username}</span>
+        <span className="rounded bg-zinc-200 px-1.5 py-0.5 text-[11px] text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400">{ROLE_LABELS[me.role]}</span>
+      </div>
+      <div className="mt-1 flex gap-1">
+        <button className="btn-ghost px-2 py-1 text-xs" onClick={() => setChanging(true)}>
+          <KeyRound className="size-3.5" /> Password
+        </button>
+        <button className="btn-ghost px-2 py-1 text-xs" onClick={() => void logout()}>
+          <LogOut className="size-3.5" /> Log out
+        </button>
+      </div>
+      <Modal open={changing} onClose={() => setChanging(false)} title="Change password" size="sm">
+        <ChangePasswordForm
+          username={me.username}
+          onDone={(m) => {
+            setMe(m);
+            setChanging(false);
+            toast.success("Password changed – your other sessions were logged out");
+          }}
+        />
+      </Modal>
+    </div>
   );
 }
 
@@ -140,8 +181,11 @@ function LayoutShell() {
       <aside className="sticky top-0 hidden h-screen w-56 shrink-0 flex-col gap-6 border-r border-zinc-200 bg-zinc-100/60 p-4 md:flex dark:border-zinc-800 dark:bg-zinc-900/60">
         <Brand health={health} />
         <NavItems />
-        <div className="mt-auto px-3 text-xs text-zinc-400">
-          <VersionInfo />
+        <div className="mt-auto space-y-3">
+          <UserMenu />
+          <div className="px-3 text-xs text-zinc-400">
+            <VersionInfo />
+          </div>
         </div>
       </aside>
       {/* mobile top bar */}
@@ -154,6 +198,9 @@ function LayoutShell() {
       {open && (
         <div className="border-b border-zinc-200 bg-white p-3 md:hidden dark:border-zinc-800 dark:bg-zinc-900">
           <NavItems onNavigate={() => setOpen(false)} />
+          <div className="mt-3">
+            <UserMenu />
+          </div>
           <div className="mt-3 px-3 text-xs text-zinc-400">
             <VersionInfo />
           </div>

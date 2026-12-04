@@ -31,10 +31,14 @@ backend:
   max_concurrent_runs: 8      # parallel ansible-playbook processes
   run_timeout_seconds: 300    # per playbook run ("Update server" always gets >= 1 h)
   host_key_checking: false    # true = require known SSH host keys
-  # Allow editing task playbooks in the UI. Anyone who can open the UI can then
+  # Allow editing task playbooks in the UI (admins only). An admin can then
   # run arbitrary commands on the monitored servers and on this host (playbooks
-  # run here) – Symoi has no login. false = only the built-in playbooks.
+  # run here). false = only the built-in playbooks.
   custom_playbooks: true
+  # Mark the login cookie "Secure" (HTTPS only). Set to true when the UI is
+  # served over HTTPS; behind a reverse proxy sending X-Forwarded-Proto: https
+  # this happens automatically.
+  cookie_secure: false
   log_level: info             # RUST_LOG filter, e.g. "debug" or "info,sqlx=warn"
 
 frontend:

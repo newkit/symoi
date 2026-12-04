@@ -10,6 +10,8 @@ import { EmptyState, ErrorBox, PageHeader, Section, Spinner } from "../component
 import { copyText } from "../lib/clipboard";
 import { LlmSettingsSection } from "../components/LlmSettingsSection";
 import { ConfigTransferSection } from "../components/ConfigTransferSection";
+import { AuditLogSection, UsersSection } from "../components/UsersSection";
+import { useCan } from "../components/Auth";
 import { UNIT_SECONDS, splitDuration, type DurationUnit } from "../lib/mute";
 
 function CopyButton({ text, label = "Copy public key" }: { text: string; label?: string }) {
@@ -423,6 +425,7 @@ function MuteDurationsEditor({ rows, onChange }: { rows: DurationRow[]; onChange
 }
 
 function GeneralSettingsSection() {
+  const isAdmin = useCan("admin"); // others see the settings read-only
   const res = useAsync(() => api.getSettings(), []);
   const toast = useToast();
   const [form, setForm] = useState<SettingsForm | null>(null);
@@ -484,7 +487,7 @@ function GeneralSettingsSection() {
       {res.loading && <Spinner />}
       {res.error && !form && <ErrorBox error={res.error} onRetry={() => void res.reload()} />}
       {form && (
-        <form onSubmit={submit} className="space-y-6">
+        <form onSubmit={submit}><fieldset disabled={!isAdmin} className="space-y-6">
           {error && <ErrorBox error={error} />}
           <div className="grid gap-4 md:grid-cols-3">
             {SCHEDULE_FIELDS.map((f) => {
@@ -562,9 +565,13 @@ function GeneralSettingsSection() {
           </div>
           <MuteDurationsEditor rows={muteRows} onChange={setMuteRows} />
           <div className="flex items-center gap-2">
-            <button type="submit" className="btn-primary" disabled={saving || !dirty}>
-              <Save className="size-4" /> {saving ? "Saving…" : "Save settings"}
-            </button>
+            {isAdmin ? (
+              <button type="submit" className="btn-primary" disabled={saving || !dirty}>
+                <Save className="size-4" /> {saving ? "Saving…" : "Save settings"}
+              </button>
+            ) : (
+              <span className="help">Only admins change the settings.</span>
+            )}
             {dirty && (
               <button
                 type="button"
@@ -579,20 +586,27 @@ function GeneralSettingsSection() {
               </button>
             )}
           </div>
-        </form>
+        </fieldset></form>
       )}
     </Section>
   );
 }
 
 export function SettingsPage() {
+  const isAdmin = useCan("admin");
   return (
     <div className="space-y-6">
-      <PageHeader title="Settings" subtitle="SSH credentials, scheduling, status thresholds, the LLM and configuration backup" />
-      <SshKeysSection />
+      <PageHeader title="Settings" subtitle="SSH credentials, scheduling, status thresholds, the LLM, users and configuration backup" />
+      {isAdmin && <SshKeysSection />}
       <GeneralSettingsSection />
-      <LlmSettingsSection />
-      <ConfigTransferSection />
+      {isAdmin && (
+        <>
+          <LlmSettingsSection />
+          <UsersSection />
+          <AuditLogSection />
+          <ConfigTransferSection />
+        </>
+      )}
     </div>
   );
 }

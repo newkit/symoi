@@ -1,6 +1,11 @@
 import { unknownEndpointMessage } from "../lib/versionCheck";
 import type {
+  AuditEntry,
   LogFile,
+  Me,
+  Role,
+  User,
+  UserWithPassword,
   Group,
   GroupInput,
   LlmModel,
@@ -40,12 +45,18 @@ import type {
 
 export class ApiError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  /** machine readable reason from the backend, e.g. "login_required", "forbidden" */
+  code: string | null;
+  constructor(status: number, message: string, code: string | null = null) {
     super(message);
     this.status = status;
+    this.code = code;
     this.name = "ApiError";
   }
 }
+
+/** Fired on window when a request answers 401 (session ended): the auth provider shows the login. */
+export const UNAUTHORIZED_EVENT = "symoi:unauthorized";
 
 /** Build a query string, skipping null/undefined/"" values. */
 export function buildQuery(params: Record<string, string | number | boolean | null | undefined>): string {
@@ -63,7 +74,8 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
   try {
     res = await fetch(`/api${path}`, {
       method,
-      headers: body !== undefined ? { "Content-Type": "application/json" } : undefined,
+      // X-Symoi: changing requests must come from the UI (CSRF protection in the backend)
+      headers: body !== undefined ? { "Content-Type": "application/json", "X-Symoi": "1" } : { "X-Symoi": "1" },
       body: body !== undefined ? JSON.stringify(body) : undefined,
     });
   } catch (e) {
@@ -84,9 +96,13 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
       json && typeof json === "object" && "error" in json && typeof (json as { error: unknown }).error === "string"
         ? (json as { error: string }).error
         : `${res.status} ${res.statusText || "Request failed"}`;
+    const code =
+      json && typeof json === "object" && "code" in json && typeof (json as { code: unknown }).code === "string" ? (json as { code: string }).code : null;
     // the backend's answer for unknown paths: usually a backend older than the UI
     if (res.status === 404 && msg === "no such API endpoint") throw new ApiError(404, unknownEndpointMessage(path.split("?")[0]));
-    throw new ApiError(res.status, msg);
+    // a failed login is a 401 as well, but no ended session
+    if (res.status === 401 && path !== "/auth/login" && typeof window !== "undefined") window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
+    throw new ApiError(res.status, msg, code);
   }
   return json as T;
 }
@@ -97,6 +113,19 @@ const put = <T>(p: string, b: unknown) => request<T>("PUT", p, b);
 const del = (p: string) => request<void>("DELETE", p);
 
 export const api = {
+  // Login, users, audit log
+  me: () => get<Me>("/auth/me"),
+  login: (username: string, password: string) => post<Me>("/auth/login", { username, password }),
+  logout: () => post<void>("/auth/logout"),
+  changePassword: (currentPassword: string, newPassword: string) =>
+    post<Me>("/auth/password", { current_password: currentPassword, new_password: newPassword }),
+  listUsers: () => get<User[]>("/users"),
+  createUser: (username: string, role: Role) => post<UserWithPassword>("/users", { username, role }),
+  updateUser: (id: number, b: { role?: Role; disabled?: boolean }) => put<User>(`/users/${id}`, b),
+  resetUserPassword: (id: number) => post<UserWithPassword>(`/users/${id}/reset-password`),
+  deleteUser: (id: number) => del(`/users/${id}`),
+  audit: (limit = 200) => get<AuditEntry[]>(`/audit${buildQuery({ limit })}`),
+
   // SSH keys
   listSshKeys: () => get<SshKey[]>("/ssh-keys"),
   importSshKey: (b: SshKeyImport) => post<SshKey>("/ssh-keys", b),

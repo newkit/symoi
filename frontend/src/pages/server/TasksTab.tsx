@@ -7,6 +7,7 @@ import { useAsync } from "../../lib/useAsync";
 import { formatDuration, relativeTime } from "../../lib/format";
 import { GROUP_ORDER, kindInfo, kindSupported, setServerTarget, targetReason, taskAppliesTo, taskGroup } from "../../lib/runSelection";
 import { useToast } from "../../components/Toast";
+import { useCan } from "../../components/Auth";
 import { ErrorBox, RunStatusBadge, Section, Spinner } from "../../components/ui";
 import type { TabProps } from "./ServerDetailPage";
 
@@ -21,6 +22,7 @@ export function TasksTab({ detail }: TabProps) {
   const data = useAsync(() => Promise.all([api.listTasks(), api.listTaskKinds(), api.listGroups()]), [server.id]);
   const [overrides, setOverrides] = useState<Record<number, Task>>({});
   const [busy, setBusy] = useState<Set<number>>(new Set());
+  const isAdmin = useCan("admin"); // assigning tasks changes the configuration
 
   const [allTasks, kinds, groups] = data.data ?? [[], [], []];
   const tasks = useMemo(() => allTasks.map((t) => overrides[t.id] ?? t), [allTasks, overrides]);
@@ -87,7 +89,8 @@ export function TasksTab({ detail }: TabProps) {
                           type="checkbox"
                           className="size-4 accent-blue-600"
                           checked={applies}
-                          disabled={busy.has(t.id)}
+                          disabled={busy.has(t.id) || !isAdmin}
+                          title={isAdmin ? undefined : "Only admins assign tasks"}
                           onChange={() => void toggle(t)}
                           aria-label={`Run ${t.name} on ${server.name}`}
                         />
@@ -121,9 +124,11 @@ export function TasksTab({ detail }: TabProps) {
                         )}
                       </td>
                       <td>
-                        <Link className="btn-ghost p-1" to={`/tasks?edit=${t.id}`} title="Edit task (all targets, parameters, schedule)">
-                          <Pencil className="size-3.5" />
-                        </Link>
+                        {isAdmin && (
+                          <Link className="btn-ghost p-1" to={`/tasks?edit=${t.id}`} title="Edit task (all targets, parameters, schedule)">
+                            <Pencil className="size-3.5" />
+                          </Link>
+                        )}
                       </td>
                     </tr>
                   );

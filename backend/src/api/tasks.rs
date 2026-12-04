@@ -1,4 +1,4 @@
-use super::ApiJson;
+use super::{ApiJson, CurrentUser};
 use crate::{
     db,
     error::{AppError, AppResult},
@@ -314,7 +314,7 @@ struct RunBody {
     overrides: Option<serde_json::Map<String, Value>>,
 }
 
-pub async fn run(State(st): State<AppState>, Path(id): Path<i64>, body: Bytes) -> AppResult<Json<Value>> {
+pub async fn run(State(st): State<AppState>, axum::Extension(user): axum::Extension<CurrentUser>, Path(id): Path<i64>, body: Bytes) -> AppResult<Json<Value>> {
     let body: RunBody = if body.iter().all(u8::is_ascii_whitespace) {
         RunBody::default()
     } else {
@@ -339,6 +339,6 @@ pub async fn run(State(st): State<AppState>, Path(id): Path<i64>, body: Bytes) -
         }
         None => servers.into_iter().filter(|s| s.enabled && task.runs_on(s)).collect(),
     };
-    let queued = targets.into_iter().filter(|s| st.executor.spawn(task.clone(), s.clone())).count();
+    let queued = targets.into_iter().filter(|s| st.executor.spawn_by(task.clone(), s.clone(), Some(user.username.clone()))).count();
     Ok(Json(json!({ "queued": queued })))
 }

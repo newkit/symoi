@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { CheckCircle2, KeyRound, Loader2, Lock, Pencil, Plug, Plus, Trash2, XCircle } from "lucide-react";
+import { useAuth } from "../components/Auth";
 import { api, errorMessage } from "../api/client";
 import type { AuthMethod, Group, ProbeResult, Server, ServerInput, SshKey, Task, TaskKindInfo } from "../api/types";
 import { ServerSetupSection } from "../components/ServerSetupSection";
@@ -412,8 +413,11 @@ function ServerFormModal({
 }
 
 export function ServersPage() {
+  const { can } = useAuth();
+  const isAdmin = can("admin");
   const servers = useAsync(() => api.listServers(), []);
-  const keys = useAsync(() => api.listSshKeys(), []);
+  // SSH keys and changes: admins only
+  const keys = useAsync(() => api.listSshKeys(), [], { enabled: isAdmin });
   const groups = useAsync(() => api.listGroups(), []);
   const toast = useToast();
   const [params, setParams] = useSearchParams();
@@ -480,9 +484,11 @@ export function ServersPage() {
         title="Servers"
         subtitle="Machines monitored via SSH / Ansible, and server groups"
         actions={
-          <button className="btn-primary" onClick={openNew}>
-            <Plus className="size-4" /> Add server
-          </button>
+          isAdmin && (
+            <button className="btn-primary" onClick={openNew}>
+              <Plus className="size-4" /> Add server
+            </button>
+          )
         }
       />
       {servers.error && <ErrorBox error={servers.error} onRetry={() => void servers.reload()} />}
@@ -490,9 +496,11 @@ export function ServersPage() {
       {servers.data && list.length === 0 && (
         <div className="card">
           <EmptyState title="No servers configured">
-            <button className="btn-primary mt-2" onClick={openNew}>
-              <Plus className="size-4" /> Add your first server
-            </button>
+            {isAdmin && (
+              <button className="btn-primary mt-2" onClick={openNew}>
+                <Plus className="size-4" /> Add your first server
+              </button>
+            )}
           </EmptyState>
         </div>
       )}
@@ -558,24 +566,28 @@ export function ServersPage() {
                         {tr && tr !== "pending" && (
                           <span title={tr.message}>{tr.success ? <CheckCircle2 className="size-4 text-status-good" /> : <XCircle className="size-4 text-status-critical" />}</span>
                         )}
-                        <button className="btn-ghost px-2" onClick={() => test(s)} disabled={tr === "pending"} title="Test connection">
-                          {tr === "pending" ? <Loader2 className="size-4 animate-spin" /> : <Plug className="size-4" />}
-                          <span className="hidden lg:inline">Test</span>
-                        </button>
-                        <button
-                          className="btn-ghost px-2"
-                          onClick={() => {
-                            setEditing(s);
-                            setFormOpen(true);
-                          }}
-                          title="Edit"
-                        >
-                          <Pencil className="size-4" />
-                          <span className="hidden lg:inline">Edit</span>
-                        </button>
-                        <button className="btn-ghost px-2 text-red-600 dark:text-red-400" onClick={() => setDeleting(s)} title="Delete">
-                          <Trash2 className="size-4" />
-                        </button>
+                        {isAdmin && (
+                          <>
+                            <button className="btn-ghost px-2" onClick={() => test(s)} disabled={tr === "pending"} title="Test connection">
+                              {tr === "pending" ? <Loader2 className="size-4 animate-spin" /> : <Plug className="size-4" />}
+                              <span className="hidden lg:inline">Test</span>
+                            </button>
+                            <button
+                              className="btn-ghost px-2"
+                              onClick={() => {
+                                setEditing(s);
+                                setFormOpen(true);
+                              }}
+                              title="Edit"
+                            >
+                              <Pencil className="size-4" />
+                              <span className="hidden lg:inline">Edit</span>
+                            </button>
+                            <button className="btn-ghost px-2 text-red-600 dark:text-red-400" onClick={() => setDeleting(s)} title="Delete">
+                              <Trash2 className="size-4" />
+                            </button>
+                          </>
+                        )}
                       </div>
                     </td>
                   </tr>

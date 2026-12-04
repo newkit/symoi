@@ -66,6 +66,11 @@ impl Executor {
     /// Queue a run in the background. Returns false if this task is already
     /// running (or queued) for this server.
     pub fn spawn(&self, task: TaskRow, server: ServerRow) -> bool {
+        self.spawn_by(task, server, None)
+    }
+
+    /// Like `spawn`, recording the user who started the run.
+    pub fn spawn_by(&self, task: TaskRow, server: ServerRow, by: Option<String>) -> bool {
         let key = (task.id, server.id);
         if !self.inner.inflight.lock().unwrap().insert(key) {
             return false;
@@ -75,7 +80,7 @@ impl Executor {
         tokio::spawn(async move {
             let _guard = guard;
             let Ok(_permit) = this.inner.sem.acquire().await else { return };
-            if let Err(e) = this.execute(&task, &server).await {
+            if let Err(e) = this.execute_by(&task, &server, by.as_deref()).await {
                 tracing::error!(task = task.id, server = server.id, "run failed to record: {e:#}");
             }
         });
@@ -84,13 +89,19 @@ impl Executor {
 
     /// Run synchronously (used by tests and `spawn`). Returns the run id.
     pub async fn execute(&self, task: &TaskRow, server: &ServerRow) -> anyhow::Result<i64> {
+        self.execute_by(task, server, None).await
+    }
+
+    /// `by`: user who started the run (None = scheduler / follow-up).
+    pub async fn execute_by(&self, task: &TaskRow, server: &ServerRow, by: Option<&str>) -> anyhow::Result<i64> {
         let pool = &self.inner.pool;
         let (run_id,): (i64,) = sqlx::query_as(
-            "INSERT INTO task_runs (task_id, server_id, kind, status) VALUES ($1, $2, $3, 'running') RETURNING id",
+            "INSERT INTO task_runs (task_id, server_id, kind, status, triggered_by) VALUES ($1, $2, $3, 'running', $4) RETURNING id",
         )
         .bind(task.id)
         .bind(server.id)
         .bind(&task.kind)
+        .bind(by)
         .fetch_one(pool)
         .await?;
         let started = Instant::now();

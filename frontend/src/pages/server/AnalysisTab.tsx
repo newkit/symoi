@@ -7,6 +7,7 @@ import { useAsync } from "../../lib/useAsync";
 import { formatDateTime, relativeTime } from "../../lib/format";
 import { taskAppliesTo } from "../../lib/runSelection";
 import { useToast } from "../../components/Toast";
+import { useAuth } from "../../components/Auth";
 import { EmptyState, ErrorBox, Section, Spinner } from "../../components/ui";
 import type { TabProps } from "./ServerDetailPage";
 
@@ -87,7 +88,9 @@ export function AnalysisTab({ serverId, detail }: TabProps) {
   const toast = useToast();
   const history = useAsync(() => api.results<LogAnalysisData>(serverId, "log_analysis", { limit: 30 }), [serverId]);
   const tasks = useAsync(() => api.listTasks(), []);
-  const llm = useAsync(() => api.getLlmSettings(), []);
+  const { can } = useAuth();
+  // the LLM settings are admin only; others just don't see the hint
+  const llm = useAsync(() => api.getLlmSettings(), [], { enabled: can("admin") });
   const [selected, setSelected] = useState<number | null>(null);
   const [running, setRunning] = useState(false);
 
@@ -130,7 +133,7 @@ export function AnalysisTab({ serverId, detail }: TabProps) {
           </span>
         }
         actions={
-          <button className="btn-primary" onClick={runNow} disabled={running || analysisTasks.length === 0 || !!notConfigured} title={analysisTasks.length === 0 ? "No log analysis task applies to this server" : undefined}>
+          can("operator") && <button className="btn-primary" onClick={runNow} disabled={running || analysisTasks.length === 0 || !!notConfigured} title={analysisTasks.length === 0 ? "No log analysis task applies to this server" : undefined}>
             <Sparkles className="size-4" /> {running ? "Queuing…" : "Analyze now"}
           </button>
         }

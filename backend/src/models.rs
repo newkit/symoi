@@ -315,6 +315,8 @@ pub struct TaskRun {
     pub started_at: DateTime<Utc>,
     pub finished_at: Option<DateTime<Utc>>,
     pub duration_ms: Option<i64>,
+    /// user who started the run; null = scheduler / automatic follow-up
+    pub triggered_by: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]

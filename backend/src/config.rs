@@ -12,6 +12,8 @@ pub struct Config {
     pub ansible_playbook_bin: String,
     /// tasks may carry their own (edited / custom) playbook
     pub custom_playbooks: bool,
+    /// login cookie only over HTTPS (also set per request by X-Forwarded-Proto: https)
+    pub cookie_secure: bool,
 }
 
 fn var(name: &str, default: &str) -> String {
@@ -32,6 +34,7 @@ impl Config {
             host_key_checking: matches!(var("SYMO_HOST_KEY_CHECKING", "false").as_str(), "1" | "true" | "yes"),
             ansible_playbook_bin: var("ANSIBLE_PLAYBOOK", "ansible-playbook"),
             custom_playbooks: !matches!(var("SYMO_CUSTOM_PLAYBOOKS", "true").as_str(), "0" | "false" | "no"),
+            cookie_secure: matches!(var("SYMO_COOKIE_SECURE", "false").as_str(), "1" | "true" | "yes"),
         })
     }
 }

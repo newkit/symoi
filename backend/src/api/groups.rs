@@ -1,4 +1,4 @@
-use super::ApiJson;
+use super::{ApiJson, CurrentUser};
 use crate::{
     db,
     error::{AppError, AppResult},
@@ -198,11 +198,11 @@ pub fn select_tasks(tasks: &[TaskRow], task_ids: Option<&[i64]>, servers: &[Serv
 
 /// Queue the tasks on the servers where they apply and are supported;
 /// returns the number of runs.
-pub fn queue(st: &AppState, tasks: &[TaskRow], servers: &[ServerRow]) -> usize {
+pub fn queue(st: &AppState, tasks: &[TaskRow], servers: &[ServerRow], by: &CurrentUser) -> usize {
     let mut queued = 0;
     for s in servers {
         for t in tasks.iter().filter(|t| t.runs_on(s)) {
-            if st.executor.spawn(t.clone(), s.clone()) {
+            if st.executor.spawn_by(t.clone(), s.clone(), Some(by.username.clone())) {
                 queued += 1;
             }
         }
@@ -210,7 +210,7 @@ pub fn queue(st: &AppState, tasks: &[TaskRow], servers: &[ServerRow]) -> usize {
     queued
 }
 
-pub async fn run(State(st): State<AppState>, Path(id): Path<i64>, body: Bytes) -> AppResult<Json<Value>> {
+pub async fn run(State(st): State<AppState>, axum::Extension(user): axum::Extension<CurrentUser>, Path(id): Path<i64>, body: Bytes) -> AppResult<Json<Value>> {
     let body = parse_run_body(&body)?;
     let group = load(&st.pool, id).await?;
     let servers: Vec<ServerRow> = db::server_rows(&st.pool)
@@ -224,7 +224,7 @@ pub async fn run(State(st): State<AppState>, Path(id): Path<i64>, body: Bytes) -
     let tasks = db::task_rows(&st.pool).await?;
     let selected = select_tasks(&tasks, body.task_ids.as_deref(), &servers)?;
     let selected = apply_overrides(selected, body.overrides.as_ref())?;
-    let queued = queue(&st, &selected, &servers);
+    let queued = queue(&st, &selected, &servers, &user);
     Ok(Json(json!({ "queued": queued, "servers": servers.len() })))
 }
 

@@ -1,7 +1,19 @@
 # Symoi REST API
 
 Base path: `/api`. All bodies are JSON. Timestamps are RFC 3339 strings (UTC).
-Errors: non-2xx status with body `{ "error": "human readable message" }`.
+Errors: non-2xx status with body `{ "error": "human readable message", "code"?: string }`.
+
+**Authentication.** Every endpoint except `GET /health`, `GET /version` and
+`POST /auth/login` needs the session cookie `symoi_session` (set by the login;
+HttpOnly, SameSite=Strict). Without it: `401 {code: "login_required"}`. Changing
+requests (POST/PUT/DELETE) must have a JSON body or the header `X-Symoi: 1`,
+otherwise `403 {code: "csrf"}`. Missing role: `403 {code: "forbidden"}`; pending
+forced password change: `403 {code: "password_change_required"}` (only
+`/auth/me`, `/auth/password`, `/auth/logout` work). Too many failed logins:
+`429 {code: "backoff"}` with `Retry-After`. Minimum role per endpoint:
+`backend/src/auth.rs::access` – viewers read, operators also run tasks / mute /
+network analysis, admins change everything and read SSH keys, LLM settings,
+config export, users and the audit log.
 In development the Vite dev server proxies `/api` to `http://localhost:8080`.
 
 The TypeScript types below are the contract between backend (Rust/serde) and frontend.
@@ -682,3 +694,32 @@ Muted issues are still returned with `muted: true` but are ignored when computin
 color. An issue is muted by a mute of exactly its entry (same `category` and `subject`,
 e.g. `disk` + `/backup` – other full filesystems stay active), of its whole category
 (`subject` ""), or by `*` (all alarms of the server).
+
+## Login, users, audit log
+
+```ts
+export type Role = "viewer" | "operator" | "admin";
+export interface Me { id: number; username: string; role: Role; must_change_password: boolean }
+// POST /api/auth/login     {username, password}                 -> Me + Set-Cookie (public)
+// POST /api/auth/logout                                          -> 204, cookie cleared
+// GET  /api/auth/me                                              -> Me
+// POST /api/auth/password  {current_password, new_password}     -> Me (ends the user's other sessions)
+
+export interface User {
+  id: number; username: string; role: Role; must_change_password: boolean;
+  disabled: boolean; created_at: string; last_login_at: string | null;
+}
+// admin:
+// GET    /api/users                                  -> User[]
+// POST   /api/users {username, role}                 -> 201 {user: User, password: string}  (one-time password)
+// PUT    /api/users/{id} {role?, disabled?}          -> User   (ends the user's sessions; 409 for the last admin / own account)
+// POST   /api/users/{id}/reset-password              -> {user: User, password: string}
+// DELETE /api/users/{id}                             -> 204    (409 for the last admin / own account)
+
+export interface AuditEntry { id: number; at: string; username: string | null; ip: string | null; action: string; detail: string }
+// GET /api/audit?limit=200 (admin)                   -> AuditEntry[] (newest first)
+// actions: login, login_failed (detail = attempted user name), logout, password_changed,
+//          password_reset, user_created, user_changed, user_deleted, user_set
+```
+
+`TaskRun.triggered_by`: user who started the run, `null` = scheduler / automatic follow-up.

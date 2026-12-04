@@ -165,6 +165,7 @@ export interface TaskRun {
   started_at: string;
   finished_at: string | null;
   duration_ms: number | null;
+  triggered_by: string | null; // user who started the run; null = scheduler / automatic follow-up
 }
 export interface TaskRunDetail extends TaskRun { output: string } // ansible stdout/stderr (truncated)
 // GET /api/runs?server_id=&task_id=&limit=50 -> TaskRun[]   (newest first)
@@ -603,3 +604,20 @@ export type NetEvent =
 // POST /api/net-analysis/stop           body { server_ids: number[] } -> { stopped: number[] }  (empty = all)
 // GET  /api/net-analysis/state          -> NetCaptureState[]
 // GET  /api/net-analysis/stream         -> SSE stream of NetEvent (history of running captures first)
+
+// ---------- users, login, audit log ----------
+export type Role = "viewer" | "operator" | "admin";
+// GET /api/auth/me, POST /api/auth/login {username, password}, POST /api/auth/password
+export interface Me { id: number; username: string; role: Role; must_change_password: boolean }
+export interface User {
+  id: number;
+  username: string;
+  role: Role;
+  must_change_password: boolean;
+  disabled: boolean;
+  created_at: string;
+  last_login_at: string | null;
+}
+// POST /api/users {username, role}, POST /api/users/{id}/reset-password -> one-time password
+export interface UserWithPassword { user: User; password: string }
+export interface AuditEntry { id: number; at: string; username: string | null; ip: string | null; action: string; detail: string }

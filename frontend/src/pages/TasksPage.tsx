@@ -1,6 +1,7 @@
 import { lazy, Suspense, useEffect, useMemo, useState, type FormEvent } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { AlertTriangle, History, Pencil, Play, Plus, Sparkles, Trash2 } from "lucide-react";
+import { useAuth } from "../components/Auth";
 import { api, errorMessage } from "../api/client";
 import type { Group, Server, Task, TaskGroup, TaskInput, TaskKind, TaskKindInfo, TaskParamSpec } from "../api/types";
 import { GROUP_ORDER, groupLabel, includedImplicitly, setServerTarget, targetReason, targetsSummary, taskAppliesTo } from "../lib/runSelection";
@@ -528,6 +529,8 @@ export function TasksPage() {
   const [runsFor, setRunsFor] = useState<Task | null>(null);
   const [runningIds, setRunningIds] = useState<Set<number>>(new Set());
   const [params, setParams] = useSearchParams();
+  const { can } = useAuth();
+  const isAdmin = can("admin");
 
   // deep link: /tasks?edit=<id> (e.g. from a server's Tasks tab)
   useEffect(() => {
@@ -599,9 +602,11 @@ export function TasksPage() {
         title="Tasks"
         subtitle="Monitoring, maintenance and analysis jobs for your servers and server groups"
         actions={
-          <button className="btn-primary" onClick={openNew} disabled={!kinds.data}>
-            <Plus className="size-4" /> Add task
-          </button>
+          isAdmin && (
+            <button className="btn-primary" onClick={openNew} disabled={!kinds.data}>
+              <Plus className="size-4" /> Add task
+            </button>
+          )
         }
       />
       {err && (
@@ -632,9 +637,11 @@ export function TasksPage() {
       {tasks.data && list.length === 0 && (
         <div className="card">
           <EmptyState title="No tasks configured">
-            <button className="btn-primary mt-2" onClick={openNew} disabled={!kinds.data}>
-              <Plus className="size-4" /> Create a task
-            </button>
+            {isAdmin && (
+              <button className="btn-primary mt-2" onClick={openNew} disabled={!kinds.data}>
+                <Plus className="size-4" /> Create a task
+              </button>
+            )}
           </EmptyState>
         </div>
       )}
@@ -703,31 +710,37 @@ export function TasksPage() {
                     </td>
                     <td>
                       <div className="flex items-center justify-end gap-1">
-                        <button
-                          className="btn-ghost px-2"
-                          onClick={() => (k?.changes_server ? setConfirmRun(t) : void runNow(t))}
-                          disabled={runningIds.has(t.id)}
-                          title="Run now on all target servers"
-                        >
-                          <Play className="size-4" />
-                          <span className="hidden lg:inline">Run now</span>
-                        </button>
+                        {can("operator") && (
+                          <button
+                            className="btn-ghost px-2"
+                            onClick={() => (k?.changes_server ? setConfirmRun(t) : void runNow(t))}
+                            disabled={runningIds.has(t.id)}
+                            title="Run now on all target servers"
+                          >
+                            <Play className="size-4" />
+                            <span className="hidden lg:inline">Run now</span>
+                          </button>
+                        )}
                         <button className="btn-ghost px-2" onClick={() => setRunsFor(t)} title="Recent runs">
                           <History className="size-4" />
                         </button>
-                        <button
-                          className="btn-ghost px-2"
-                          onClick={() => {
-                            setEditing(t);
-                            setFormOpen(true);
-                          }}
-                          title="Edit"
-                        >
-                          <Pencil className="size-4" />
-                        </button>
-                        <button className="btn-ghost px-2 text-red-600 dark:text-red-400" onClick={() => setDeleting(t)} title="Delete">
-                          <Trash2 className="size-4" />
-                        </button>
+                        {isAdmin && (
+                          <>
+                            <button
+                              className="btn-ghost px-2"
+                              onClick={() => {
+                                setEditing(t);
+                                setFormOpen(true);
+                              }}
+                              title="Edit"
+                            >
+                              <Pencil className="size-4" />
+                            </button>
+                            <button className="btn-ghost px-2 text-red-600 dark:text-red-400" onClick={() => setDeleting(t)} title="Delete">
+                              <Trash2 className="size-4" />
+                            </button>
+                          </>
+                        )}
                       </div>
                     </td>
                   </tr>

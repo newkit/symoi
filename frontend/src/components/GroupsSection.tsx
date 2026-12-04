@@ -4,6 +4,7 @@ import { api, errorMessage } from "../api/client";
 import type { Group, GroupInput, Server } from "../api/types";
 import { ConfirmDialog, Modal } from "./Modal";
 import { RunTasksMenu } from "./RunTasksMenu";
+import { useAuth } from "./Auth";
 import { useToast } from "./Toast";
 import { EmptyState, ErrorBox, Section } from "./ui";
 
@@ -103,6 +104,8 @@ export function GroupsSection({ groups, servers, error, onChanged }: { groups: G
   const [deleting, setDeleting] = useState<Group | null>(null);
   const [busy, setBusy] = useState(false);
   const name = (id: number) => servers.find((s) => s.id === id)?.name ?? `#${id}`;
+  const { can } = useAuth();
+  const isAdmin = can("admin");
 
   const doDelete = async () => {
     if (!deleting) return;
@@ -127,15 +130,17 @@ export function GroupsSection({ groups, servers, error, onChanged }: { groups: G
         </span>
       }
       actions={
-        <button
-          className="btn-secondary"
-          onClick={() => {
-            setEditing(null);
-            setFormOpen(true);
-          }}
-        >
-          <Plus className="size-4" /> Add group
-        </button>
+        isAdmin && (
+          <button
+            className="btn-secondary"
+            onClick={() => {
+              setEditing(null);
+              setFormOpen(true);
+            }}
+          >
+            <Plus className="size-4" /> Add group
+          </button>
+        )
       }
     >
       {error && <ErrorBox error={error} />}
@@ -174,20 +179,24 @@ export function GroupsSection({ groups, servers, error, onChanged }: { groups: G
                   </td>
                   <td>
                     <div className="flex items-center justify-end gap-1">
-                      <RunTasksMenu target={{ type: "group", group: g, servers }} compact />
-                      <button
-                        className="btn-ghost px-2"
-                        onClick={() => {
-                          setEditing(g);
-                          setFormOpen(true);
-                        }}
-                        title="Edit"
-                      >
-                        <Pencil className="size-4" />
-                      </button>
-                      <button className="btn-ghost px-2 text-red-600 dark:text-red-400" onClick={() => setDeleting(g)} title="Delete">
-                        <Trash2 className="size-4" />
-                      </button>
+                      {can("operator") && <RunTasksMenu target={{ type: "group", group: g, servers }} compact />}
+                      {isAdmin && (
+                        <>
+                          <button
+                            className="btn-ghost px-2"
+                            onClick={() => {
+                              setEditing(g);
+                              setFormOpen(true);
+                            }}
+                            title="Edit"
+                          >
+                            <Pencil className="size-4" />
+                          </button>
+                          <button className="btn-ghost px-2 text-red-600 dark:text-red-400" onClick={() => setDeleting(g)} title="Delete">
+                            <Trash2 className="size-4" />
+                          </button>
+                        </>
+                      )}
                     </div>
                   </td>
                 </tr>

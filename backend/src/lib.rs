@@ -6,6 +6,7 @@
 pub mod analysis;
 pub mod ansible;
 pub mod api;
+pub mod auth;
 pub mod capture;
 pub mod config;
 pub mod db;

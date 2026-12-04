@@ -1,4 +1,4 @@
-use super::ApiJson;
+use super::{ApiJson, CurrentUser};
 use crate::{
     db,
     error::{AppError, AppResult},
@@ -239,13 +239,13 @@ pub async fn test(State(st): State<AppState>, Path(id): Path<i64>) -> AppResult<
 
 /// Run tasks on this server: the selection in `task_ids`, or all enabled
 /// monitoring tasks (maintenance and analysis only run when selected).
-pub async fn run_all(State(st): State<AppState>, Path(id): Path<i64>, body: Bytes) -> AppResult<Json<Value>> {
+pub async fn run_all(State(st): State<AppState>, axum::Extension(user): axum::Extension<CurrentUser>, Path(id): Path<i64>, body: Bytes) -> AppResult<Json<Value>> {
     let body = super::groups::parse_run_body(&body)?;
     let server = load(&st, id).await?;
     let tasks = db::task_rows(&st.pool).await?;
     let servers = [server];
     let selected = super::groups::select_tasks(&tasks, body.task_ids.as_deref(), &servers)?;
     let selected = super::groups::apply_overrides(selected, body.overrides.as_ref())?;
-    let queued = super::groups::queue(&st, &selected, &servers);
+    let queued = super::groups::queue(&st, &selected, &servers, &user);
     Ok(Json(json!({ "queued": queued })))
 }

@@ -4,6 +4,7 @@ import { ArrowLeft, Pencil, RefreshCw } from "lucide-react";
 import { api, errorMessage } from "../../api/client";
 import type { BackupCoverageData, CpuData, DiskData, PbsData, LvmData, IoPressureData, MemoryData, Mute, MuteCategory, NetworkData, OsInfoData, ServerStatusDetail, Settings, StatusColor, UpdatesData } from "../../api/types";
 import { ActiveMutes, MuteMenu, UnmuteButton } from "../../components/Mute";
+import { useAuth } from "../../components/Auth";
 import { RunTasksMenu } from "../../components/RunTasksMenu";
 import { MUTE_ALL, findMute, muteDurationLabel, muteLabel } from "../../lib/mute";
 import { useAsync } from "../../lib/useAsync";
@@ -213,6 +214,8 @@ export function ServerDetailPage() {
   const requested = (TABS.some((x) => x.id === params.get("tab")) ? params.get("tab") : "overview") as TabId;
   const go = (t: TabId) => setParams(t === "overview" ? {} : { tab: t }, { replace: false });
   const res = useAsync(() => api.serverStatus(serverId), [serverId], { refreshMs: 30_000, enabled: Number.isFinite(serverId) });
+  const { can } = useAuth();
+  const canOperate = can("operator");
   const t = useThresholds();
   const toast = useToast();
   const [muting, setMuting] = useState(false);
@@ -278,13 +281,17 @@ export function ServerDetailPage() {
             <button className="btn-ghost" onClick={() => void res.reload()} disabled={res.refreshing} title="Refresh">
               <RefreshCw className={`size-4 ${res.refreshing ? "animate-spin" : ""}`} />
             </button>
-            <Link className="btn-secondary" to={`/servers?edit=${serverId}`}>
-              <Pencil className="size-4" /> Edit
-            </Link>
-            {!d.mutes.some((m) => m.category === MUTE_ALL) && (
+            {can("admin") && (
+              <Link className="btn-secondary" to={`/servers?edit=${serverId}`}>
+                <Pencil className="size-4" /> Edit
+              </Link>
+            )}
+            {canOperate && !d.mutes.some((m) => m.category === MUTE_ALL) && (
               <MuteMenu label="Mute all alarms" durations={t.mute_durations_seconds} onMute={(s) => void mute(MUTE_ALL, s)} disabled={muting} />
             )}
-            <RunTasksMenu target={{ type: "server", server: d.server }} onQueued={() => window.setTimeout(() => void res.reload(), 3000)} />
+            {canOperate && (
+              <RunTasksMenu target={{ type: "server", server: d.server }} onQueued={() => window.setTimeout(() => void res.reload(), 3000)} />
+            )}
           </div>
         </div>
         {(d.issues.length > 0 || d.mutes.length > 0) && (
@@ -292,6 +299,7 @@ export function ServerDetailPage() {
             <IssueList
               issues={d.issues}
               actions={(i) => {
+                if (!canOperate) return null;
                 const m = findMute(d.mutes, i.category, i.subject);
                 if (!m)
                   return (
@@ -306,7 +314,7 @@ export function ServerDetailPage() {
                 return m.category === MUTE_ALL ? null : <UnmuteButton onClick={() => void unmute(m)} disabled={muting} />;
               }}
             />
-            <ActiveMutes mutes={d.mutes} onUnmute={(m) => void unmute(m)} busy={muting} />
+            <ActiveMutes mutes={d.mutes} onUnmute={canOperate ? (m) => void unmute(m) : undefined} busy={muting} />
           </div>
         )}
         {res.error && (

@@ -1,6 +1,6 @@
 [package]
 name = "symoi"
-version = "0.0.37"
+version = "0.0.38"
 edition = "2021"
 description = "Linux server monitoring backend (Axum + Ansible + PostgreSQL)"
 license = "MIT OR Apache-2.0"
@@ -30,6 +30,9 @@ tokio-stream = { version = "0.1", features = ["sync"] }
 tower-http = { version = "0.6", features = ["fs", "trace", "cors"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+argon2 = "0.5"
+rand = "0.8"
+sha2 = "0.10"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

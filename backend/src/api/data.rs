@@ -165,7 +165,7 @@ pub struct RunsQuery {
 }
 
 const RUN_SELECT: &str = "SELECT r.id, r.task_id, t.name AS task_name, r.server_id, s.name AS server_name, r.kind,
-        r.status, r.error, r.started_at, r.finished_at, r.duration_ms
+        r.status, r.error, r.started_at, r.finished_at, r.duration_ms, r.triggered_by
      FROM task_runs r JOIN tasks t ON t.id = r.task_id JOIN servers s ON s.id = r.server_id";
 
 pub async fn runs(State(st): State<AppState>, Query(q): Query<RunsQuery>) -> AppResult<Json<Vec<TaskRun>>> {

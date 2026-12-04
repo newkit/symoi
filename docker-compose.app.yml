@@ -19,6 +19,7 @@ services:
       RUN_TIMEOUT_SECS: ${RUN_TIMEOUT_SECS:-300}
       SYMO_HOST_KEY_CHECKING: ${SYMO_HOST_KEY_CHECKING:-false}
       SYMO_CUSTOM_PLAYBOOKS: ${SYMO_CUSTOM_PLAYBOOKS:-true}
+      SYMO_COOKIE_SECURE: ${SYMO_COOKIE_SECURE:-false}
     depends_on:
       - db
     ports:

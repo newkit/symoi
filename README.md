@@ -67,6 +67,47 @@ and live in different time zones. Instead the backend *anchors* each capture:
 Timestamps are rendered in the time zone of the viewing browser by default; the general
 settings offer a fixed time zone (UTC or any IANA zone) instead.
 
+## Users, login and roles
+
+Symoi needs a login. On the **first start** it creates the user `admin` with a random
+password and prints it in the log on every start until it is changed:
+
+```
+==================================================
+  Symoi initial login:  admin / Xk3v-9fQp-7RtM-2bWz
+==================================================
+```
+
+(`journalctl --user -u symoi`, `scripts/run.sh logs`, or the terminal of `make run`). The first
+login asks for a new password (at least 12 characters).
+
+| Role | May |
+|---|---|
+| Viewer | see status, servers, results, packages, logs, runs and tasks |
+| Operator | also run tasks (including maintenance: updates, reboot, release upgrade), mute alarms, network analysis, console |
+| Admin | also change servers, groups, tasks and playbooks, SSH keys, settings, the LLM, configuration export/import, users and the audit log |
+
+*Settings → Users* (admins) creates users with a one-time password, changes roles, resets
+passwords, disables and deletes users; *Settings → Audit log* lists logins, failed logins and
+user changes. Every run records who started it ("By" in the run lists). Sessions are cookies
+(HttpOnly, SameSite=Strict) that end after 12 hours without activity or after 7 days; a role
+change, disabling or a password reset logs the user out. After 5 failed logins for a user name
+or address, further attempts wait 15 s, doubling up to 5 minutes.
+
+Command line (e.g. when every admin is locked out) – `scripts/user.sh`, in container mode
+`podman exec -it <project>_backend_1 symoi user …`:
+
+```bash
+scripts/user.sh list
+scripts/user.sh add alice operator          # prints a one-time password
+scripts/user.sh reset-password admin        # new one-time password, re-enables the account
+scripts/user.sh set ci-bot viewer < pwfile  # password from stdin, no forced change (automation)
+scripts/user.sh delete alice
+```
+
+Served over HTTPS behind a reverse proxy, the cookie is marked `Secure` automatically when the
+proxy sends `X-Forwarded-Proto: https`; otherwise set `backend.cookie_secure: true`.
+
 ## Architecture
 
 ```
@@ -205,8 +246,8 @@ otherwise a built-in parser, so it works before `install-deps.sh` has run (it ne
 
 All services bind to `127.0.0.1` by default (`database.host`, `backend.bind_address`,
 `frontend.bind_address`, `containers.bind_address`). Set `0.0.0.0` to make them reachable
-from the network – Symoi has no login, so only do that on a trusted network or behind an
-authenticating reverse proxy. When the Vite dev server is opened via a DNS name, list it in
+from the network – then serve the UI over HTTPS (reverse proxy), the login cookie and
+passwords travel in plain text otherwise. When the Vite dev server is opened via a DNS name, list it in
 `frontend.allowed_hosts`.
 
 Database credentials are applied when the database is **created** (container volume or
@@ -241,6 +282,7 @@ when starting the binary by hand):
 | `RUN_TIMEOUT_SECS` | `300` | per playbook run |
 | `SYMO_HOST_KEY_CHECKING` | `false` | `true` = require known host keys in `~/.ssh/known_hosts` |
 | `ANSIBLE_PLAYBOOK` | `ansible-playbook` | binary path |
+| `SYMO_COOKIE_SECURE` | `false` | `true` = login cookie only over HTTPS |
 | `RUST_LOG` | `info` | |
 
 Migrations run automatically on start.
@@ -260,15 +302,16 @@ make test
 * **Unit tests** – status rules per kind/threshold, log classifier, parameter validation
   (incl. rejection of injected `ansible_*` variables), inventory generation, error extraction,
   SSH key import/generation, scheduler due-logic.
-* **API test** (`backend/tests/api.rs`) – full CRUD / validation / status flow against a real
-  database. Needs `TEST_DATABASE_URL` pointing to a **throw-away** database (schema is wiped);
+* **API tests** (`backend/tests/api.rs`, `backend/tests/auth.rs`) – full CRUD / validation /
+  status flow and login / roles / sessions / user management against a real database. Needs `TEST_DATABASE_URL` pointing to a **throw-away** database (schema is wiped);
   skipped otherwise.
 * **Frontend** – vitest unit tests for formatters, status mapping, params, time ranges, logs.
 * **Browser smoke tests** (`make test-e2e`, `frontend/e2e/`) – Playwright with headless Chromium
   against the **running** app (`SYMO_E2E_URL`, default the Vite dev server on :5173): status
   page, every server page with the tabs its capabilities allow, the Backup Server tab and the
-  backup coverage. Read-only (no task is started); servers are discovered through the API, parts
-  without a matching server are skipped. Screenshots land in `frontend/test-results/`.
+  backup coverage, login, forced password change, viewer restrictions and user management. No task
+  is started; servers are discovered through the API, parts without a matching server are skipped.
+  The tests create the accounts `symoi-e2e-*` with `scripts/user.sh` and delete them afterwards. Screenshots land in `frontend/test-results/`.
   One-time setup: `cd frontend && npx playwright install chromium` (needs a few system
   libraries – `npx playwright install-deps` lists / installs them).
 
@@ -584,12 +627,14 @@ same stubs (put on `PATH` through the test-only `symo_env` variable).
 * Host key checking is **off by default** for convenience (`SYMO_HOST_KEY_CHECKING=true`
   to enforce it). Passwords are passed to Ansible via a 0600 inventory file, not the command line.
 * Task parameters are validated against a per-kind whitelist, so no arbitrary Ansible
-  variables can be injected. The UI/API has **no authentication** – run it on a trusted
-  network or behind an authenticating reverse proxy.
-* The **configuration export** includes all secrets by default and is served to anyone who can
-  reach the UI/API – another reason to run Symoi on a trusted network or behind authentication.
-* **Own playbooks** (`backend.custom_playbooks`, default `true`): whoever can use the UI can
-  store any playbook and so run any command on the monitored servers (with sudo if enabled)
+  variables can be injected.
+* Every API call except `/api/health`, `/api/version` and the login needs a session; the
+  permissions per role are one table in `backend/src/auth.rs` (a test makes sure every route is
+  listed). Changing requests need a JSON body or the `X-Symoi` header (CSRF protection).
+  Passwords are stored as argon2id hashes, sessions as SHA-256 hashes of the cookie token.
+* The **configuration export** includes all secrets by default – admins only.
+* **Own playbooks** (`backend.custom_playbooks`, default `true`): admins can store any
+  playbook and so run any command on the monitored servers (with sudo if enabled)
   **and on the Symoi host** (`delegate_to: localhost`, as the backend user). Set
   `custom_playbooks: false` to allow only the built-in playbooks; tasks with a stored playbook
   then fail instead of running it.

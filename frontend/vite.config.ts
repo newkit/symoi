@@ -33,7 +33,8 @@ export default defineConfig({
   server: {
     allowedHosts,
     proxy: {
-      "/api": backend,
+      // xfwd: the backend sees the browser address (login backoff, audit log)
+      "/api": { target: backend, xfwd: true, ws: true },
     },
   },
   build: {

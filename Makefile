@@ -62,6 +62,9 @@ service-install:   ## systemd user service, started at boot (ARGS = run.sh optio
 service-uninstall: ## remove the systemd user service
 	scripts/install-systemd.sh uninstall
 
+user:              ## manage user accounts: ARGS="list | add NAME ROLE | reset-password NAME | delete NAME"
+	scripts/user.sh $(ARGS)
+
 # ---- scripts/cleanup.sh -----------------------------------------------------
 clean:             ## remove build artifacts (scripts/cleanup.sh)
 	scripts/cleanup.sh $(ARGS)

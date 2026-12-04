@@ -1,5 +1,6 @@
 //! HTTP API (see docs/API.md).
 
+mod auth;
 mod config;
 mod data;
 mod groups;
@@ -15,9 +16,11 @@ use axum::{
     extract::{rejection::JsonRejection, FromRequest, State},
     http::StatusCode,
     response::IntoResponse,
+    middleware,
     routing::{delete, get, post, put},
     Json, Router,
 };
+pub use auth::CurrentUser;
 use serde_json::json;
 use tower_http::{
     services::{ServeDir, ServeFile},
@@ -54,10 +57,21 @@ async fn api_not_found() -> impl IntoResponse {
     (StatusCode::NOT_FOUND, Json(json!({ "error": "no such API endpoint" })))
 }
 
-pub fn api_router() -> Router<AppState> {
+/// All API routes. Every route needs an access level in `crate::auth::access`
+/// (checked by a test); the middleware enforces it.
+pub fn api_router(state: AppState) -> Router<AppState> {
     Router::new()
         .route("/health", get(health))
         .route("/version", get(version))
+        // login, users, audit log
+        .route("/auth/login", post(auth::login))
+        .route("/auth/logout", post(auth::logout))
+        .route("/auth/me", get(auth::me))
+        .route("/auth/password", post(auth::change_password))
+        .route("/users", get(auth::list_users).post(auth::create_user))
+        .route("/users/{id}", put(auth::update_user).delete(auth::delete_user))
+        .route("/users/{id}/reset-password", post(auth::reset_user_password))
+        .route("/audit", get(auth::audit_log))
         // muted alarms
         .route("/mutes", get(mutes::list).post(mutes::create))
         .route("/mutes/{id}", delete(mutes::delete))
@@ -106,6 +120,7 @@ pub fn api_router() -> Router<AppState> {
         .route("/net-analysis/stop", post(net_analysis::stop))
         .route("/net-analysis/state", get(net_analysis::state))
         .route("/net-analysis/stream", get(net_analysis::stream))
+        .route_layer(middleware::from_fn_with_state(state, auth::require_auth))
         .fallback(api_not_found)
 }
 
@@ -114,7 +129,7 @@ pub fn router(state: AppState) -> Router {
     let index = static_dir.join("index.html");
     let spa = ServeDir::new(&static_dir).fallback(ServeFile::new(index));
     Router::new()
-        .nest("/api", api_router())
+        .nest("/api", api_router(state.clone()))
         .fallback_service(spa)
         .layer(TraceLayer::new_for_http())
         .with_state(state)

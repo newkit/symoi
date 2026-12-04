@@ -310,6 +310,8 @@ pub async fn delete(State(st): State<AppState>, Path(id): Path<i64>) -> AppResul
 #[derive(Deserialize, Default)]
 struct RunBody {
     server_id: Option<i64>,
+    /// per-run parameter overrides, see groups::RunBody
+    overrides: Option<serde_json::Map<String, Value>>,
 }
 
 pub async fn run(State(st): State<AppState>, Path(id): Path<i64>, body: Bytes) -> AppResult<Json<Value>> {
@@ -319,6 +321,7 @@ pub async fn run(State(st): State<AppState>, Path(id): Path<i64>, body: Bytes) -
         serde_json::from_slice(&body).map_err(|e| AppError::BadRequest(format!("invalid body: {e}")))?
     };
     let task = db::task_row(&st.pool, id).await?.ok_or_else(|| AppError::NotFound("task not found".into()))?;
+    let task = super::groups::apply_overrides(vec![task], body.overrides.as_ref())?.pop().expect("one task");
     let servers = db::server_rows(&st.pool).await?;
     let targets: Vec<_> = match body.server_id {
         Some(sid) => {

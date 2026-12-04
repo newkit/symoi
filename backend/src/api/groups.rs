@@ -123,6 +123,35 @@ pub struct RunBody {
     /// Tasks to run; omitted = all enabled monitoring tasks (maintenance and
     /// analysis only run when selected explicitly).
     pub task_ids: Option<Vec<i64>>,
+    /// Parameter values for this run only, e.g. {"check_only": false} from the
+    /// run dialog; only keys a task kind allows per run (`run_overridable`).
+    pub overrides: Option<serde_json::Map<String, Value>>,
+}
+
+/// Apply per-run parameter overrides to the selected tasks (copies; the
+/// stored tasks are unchanged). A key no selected task accepts is rejected.
+pub fn apply_overrides(tasks: Vec<TaskRow>, overrides: Option<&serde_json::Map<String, Value>>) -> AppResult<Vec<TaskRow>> {
+    let Some(ov) = overrides.filter(|o| !o.is_empty()) else { return Ok(tasks) };
+    let kinds: Vec<Option<TaskKind>> = tasks.iter().map(|t| t.kind.parse::<TaskKind>().ok()).collect();
+    if let Some(k) = ov.keys().find(|k| !kinds.iter().flatten().any(|kind| kind.run_overridable().contains(&k.as_str()))) {
+        return Err(AppError::BadRequest(format!("parameter '{k}' cannot be set for this run")));
+    }
+    tasks
+        .into_iter()
+        .zip(kinds)
+        .map(|(mut t, kind)| {
+            let Some(kind) = kind.filter(|k| !k.run_overridable().is_empty()) else { return Ok(t) };
+            let mut params = match t.parameters.clone() {
+                Value::Object(m) => m,
+                _ => serde_json::Map::new(),
+            };
+            for (k, v) in ov.iter().filter(|(k, _)| kind.run_overridable().contains(&k.as_str())) {
+                params.insert(k.clone(), v.clone());
+            }
+            t.parameters = kind.sanitize_params(&Value::Object(params)).map_err(AppError::BadRequest)?;
+            Ok(t)
+        })
+        .collect()
 }
 
 pub fn parse_run_body(body: &Bytes) -> AppResult<RunBody> {
@@ -194,6 +223,7 @@ pub async fn run(State(st): State<AppState>, Path(id): Path<i64>, body: Bytes) -
     }
     let tasks = db::task_rows(&st.pool).await?;
     let selected = select_tasks(&tasks, body.task_ids.as_deref(), &servers)?;
+    let selected = apply_overrides(selected, body.overrides.as_ref())?;
     let queued = queue(&st, &selected, &servers);
     Ok(Json(json!({ "queued": queued, "servers": servers.len() })))
 }

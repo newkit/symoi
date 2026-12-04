@@ -1,0 +1,305 @@
+---
+# Release upgrade, phase 1: checks. Changes nothing on the server.
+# Expects the play vars of release_upgrade.yml. Appends {name, status: ok |
+# warning | error, message} to symo_checks and sets symo_from, symo_target
+# ({version, codename, name}) and symo_repos.
+# Ansible's virtualization facts show the host's hypervisor inside a container
+- name: Detect a container
+  ansible.builtin.shell: |
+    { [ -f /run/.containerenv ] || [ -f /.dockerenv ]; } && echo container
+    command -v systemd-detect-virt >/dev/null 2>&1 && systemd-detect-virt --container --quiet && echo container
+    true
+  register: container_detect
+  changed_when: false
+
+- name: Container or not
+  ansible.builtin.set_fact:
+    in_container: "{{ in_container | bool or 'container' in container_detect.stdout_lines }}"
+
+- name: Current release
+  ansible.builtin.set_fact:
+    symo_from:
+      version: "{{ ansible_facts.distribution_version | default('') }}"
+      codename: "{{ '' if family == 'fedora' else ansible_facts.distribution_release | default('') }}"
+    symo_target: {version: "", codename: "", name: "the next release"}
+
+- name: Check privileges
+  ansible.builtin.set_fact:
+    symo_checks: "{{ symo_checks + [{'name': 'privileges', 'status': 'ok' if is_root | bool else 'error',
+                     'message': 'root privileges available' if is_root | bool else
+                       'needs root privileges – enable \"use sudo\" for this server (or log in as root)'}] }}"
+
+# Proxmox VE / Backup Server are Debian based, but upgrading them like plain
+# Debian breaks them (pve8to9 / pbs3to4 procedures, own repositories)
+- name: Detect Proxmox products
+  ansible.builtin.shell: |
+    [ -d /etc/pve ] && echo pve
+    command -v pveversion >/dev/null 2>&1 && echo pve
+    command -v proxmox-backup-manager >/dev/null 2>&1 && echo pbs
+    true
+  register: proxmox_detect
+  changed_when: false
+
+- name: Check the distribution
+  ansible.builtin.set_fact:
+    symo_supported: "{{ family != 'unsupported' and proxmox_detect.stdout | trim == '' }}"
+    symo_checks: >-
+      {%- set pve = 'pve' in proxmox_detect.stdout_lines -%}
+      {%- set pbs = 'pbs' in proxmox_detect.stdout_lines -%}
+      {%- if pve or pbs -%}
+        {%- set msg = (('Proxmox VE' if pve else 'Proxmox Backup Server') ~ ' has its own upgrade procedure ('
+                       ~ ('pve8to9' if pve else 'pbs3to4') ~ ', Proxmox repositories) – not supported here') -%}
+        {%- set st = 'error' -%}
+      {%- elif family == 'unsupported' -%}
+        {%- set msg = distro ~ ' is not supported (Fedora, Debian and Ubuntu are)' -%}
+        {%- set st = 'error' -%}
+      {%- else -%}
+        {%- set msg = distro ~ ' ' ~ symo_from.version ~ ((' (' ~ symo_from.codename ~ ')') if symo_from.codename else '') -%}
+        {%- set st = 'ok' -%}
+      {%- endif -%}
+      {{ symo_checks + [{'name': 'distribution', 'status': st, 'message': msg}] }}
+
+- name: Check the environment
+  ansible.builtin.set_fact:
+    symo_checks: "{{ symo_checks + [{'name': 'container', 'status': 'error',
+                     'message': 'a Fedora offline upgrade boots into a special target – not possible in a container'}] }}"
+  when: family == 'fedora' and in_container | bool
+
+# ---------------- target release ----------------
+- name: Target release (Fedora)
+  when: symo_supported | bool and family == 'fedora'
+  block:
+    - name: Determine the Fedora target
+      ansible.builtin.set_fact:
+        fed_cur: "{{ ansible_facts.distribution_major_version | int }}"
+        fed_tgt: "{{ (target_release | default('') | string | trim) or ((ansible_facts.distribution_major_version | int) + 1) | string }}"
+
+    - name: Is the target released
+      ansible.builtin.uri:
+        url: "https://dl.fedoraproject.org/pub/fedora/linux/releases/{{ fed_tgt }}/"
+        method: HEAD
+        timeout: 30
+        status_code: [200, 301, 302, 403, 404]
+      register: fed_released
+      failed_when: false
+      when: fed_tgt is match('^[0-9]+$')
+
+    - name: Check the Fedora target
+      ansible.builtin.set_fact:
+        symo_target: {version: "{{ fed_tgt }}", codename: "", name: "Fedora {{ fed_tgt }}"}
+        symo_checks: >-
+          {%- set t = fed_tgt | int if fed_tgt is match('^[0-9]+$') else 0 -%}
+          {%- set c = fed_cur | int -%}
+          {%- set code = fed_released.status | default(-1) | int -%}
+          {%- if t <= c or t > c + 2 -%}
+            {%- set r = {'status': 'error', 'message': 'target ' ~ fed_tgt ~ ' is invalid – Fedora ' ~ c ~ ' can be upgraded to ' ~ (c + 1) ~ ' or ' ~ (c + 2)} -%}
+          {%- elif code == 200 -%}
+            {%- set r = {'status': 'ok', 'message': 'Fedora ' ~ c ~ ' → ' ~ t} -%}
+          {%- elif code == 404 -%}
+            {%- set r = {'status': 'warning' if allow_unreleased | default(false) | bool else 'error',
+                         'message': 'Fedora ' ~ t ~ ' is not released yet' ~ (' (allowed by parameter)' if allow_unreleased | default(false) | bool else '')} -%}
+          {%- else -%}
+            {%- set r = {'status': 'warning', 'message': 'Fedora ' ~ c ~ ' → ' ~ t ~ ' (could not verify that it is released: '
+                         ~ (fed_released.msg | default('no answer')) ~ ')'} -%}
+          {%- endif -%}
+          {{ symo_checks + [{'name': 'target release'} | combine(r)] }}
+
+- name: Target release (Debian)
+  when: symo_supported | bool and family == 'debian'
+  block:
+    - name: Determine the Debian target
+      ansible.builtin.set_fact:
+        deb_major: "{{ ansible_facts.distribution_major_version | default('') | string }}"
+        deb_next: "{{ debian_codenames.get(((ansible_facts.distribution_major_version | default(0) | int) + 1) | string, '') }}"
+        deb_wanted: "{{ target_release | default('') | string | trim | lower }}"
+
+    - name: Check the Debian target
+      ansible.builtin.set_fact:
+        symo_target:
+          version: "{{ ((deb_major | int) + 1) | string }}"
+          codename: "{{ deb_next }}"
+          name: "Debian {{ (deb_major | int) + 1 }} ({{ deb_next }})"
+        symo_checks: >-
+          {%- set cur = debian_codenames.get(deb_major, '') -%}
+          {%- set nxt_num = ((deb_major | int) + 1) | string -%}
+          {%- if not cur or not deb_next -%}
+            {%- set r = {'status': 'error', 'message': 'cannot determine the next release of Debian ' ~ symo_from.version ~ ' (' ~ symo_from.codename ~ ')'} -%}
+          {%- elif deb_wanted and deb_wanted not in [deb_next, nxt_num] -%}
+            {%- set r = {'status': 'error', 'message': 'target ' ~ deb_wanted ~ ' is invalid – Debian upgrades one release at a time: ' ~ cur ~ ' → ' ~ deb_next} -%}
+          {%- else -%}
+            {%- set r = {'status': 'ok', 'message': cur ~ ' → ' ~ deb_next} -%}
+          {%- endif -%}
+          {{ symo_checks + [{'name': 'target release'} | combine(r)] }}
+
+- name: Target release (Ubuntu)
+  when: symo_supported | bool and family == 'ubuntu'
+  block:
+    - name: Read the upgrade policy
+      ansible.builtin.slurp:
+        src: /etc/update-manager/release-upgrades
+      register: ubu_policy_file
+      failed_when: false
+
+    - name: Find do-release-upgrade
+      ansible.builtin.shell: command -v do-release-upgrade
+      register: ubu_dru
+      changed_when: false
+      failed_when: false
+
+    - name: Upgrade policy
+      ansible.builtin.set_fact:
+        ubu_prompt: >-
+          {%- set txt = (ubu_policy_file.content | default('') | b64decode) if ubu_policy_file.content is defined else '' -%}
+          {%- set m = txt | regex_findall('(?m)^\s*Prompt\s*=\s*(\w+)') -%}
+          {{ (m | last | lower) if m else 'lts' }}
+
+    # fetched with apt's transport: honours the apt proxy configuration
+    - name: Releases offered by Ubuntu
+      ansible.builtin.shell: |
+        d=$(mktemp -d) && trap 'rm -rf "$d"' EXIT
+        /usr/lib/apt/apt-helper download-file "https://changelogs.ubuntu.com/meta-release{{ '-lts' if ubu_prompt == 'lts' else '' }}" "$d/m" >"$d/log" 2>&1 \
+          && cat "$d/m" || { tail -n 3 "$d/log" >&2; exit 1; }
+      register: ubu_meta
+      changed_when: false
+      failed_when: false
+      timeout: 120
+      when: ubu_prompt != 'never'
+
+    - name: Check the Ubuntu target
+      ansible.builtin.set_fact:
+        ubu_next: >-
+          {%- set ns = namespace(found=false, next={}) -%}
+          {%- for block in (ubu_meta.stdout | default('')).split('\n\n') -%}
+            {%- set e = {} -%}
+            {%- for line in block.splitlines() if ':' in line -%}
+              {%- set _ = e.update({line.split(':', 1)[0] | trim: line.split(':', 1)[1] | trim}) -%}
+            {%- endfor -%}
+            {%- if ns.found and not ns.next and e.get('Supported') == '1' -%}
+              {%- set ns.next = e -%}
+            {%- endif -%}
+            {%- if e.get('Dist') == symo_from.codename -%}{%- set ns.found = true -%}{%- endif -%}
+          {%- endfor -%}
+          {{ ns.next }}
+
+    - name: Record the Ubuntu target
+      ansible.builtin.set_fact:
+        symo_target:
+          version: "{{ (ubu_next.Version | default('')).split(' ')[0] }}"
+          codename: "{{ ubu_next.Dist | default('') }}"
+          name: "Ubuntu {{ ubu_next.Version | default('?') }} ({{ ubu_next.Dist | default('?') }})"
+        symo_checks: >-
+          {%- if ubu_dru.rc != 0 -%}
+            {%- set r = {'status': 'error', 'message': 'do-release-upgrade is missing – install ubuntu-release-upgrader-core'} -%}
+          {%- elif ubu_prompt == 'never' -%}
+            {%- set r = {'status': 'error', 'message': 'release upgrades are disabled (Prompt=never in /etc/update-manager/release-upgrades)'} -%}
+          {%- elif target_release | default('') | string | trim -%}
+            {%- set r = {'status': 'error', 'message': 'a target release cannot be chosen on Ubuntu – do-release-upgrade goes to the next release offered (policy: ' ~ ubu_prompt ~ ')'} -%}
+          {%- elif ubu_meta.rc | default(1) != 0 -%}
+            {%- set r = {'status': 'error', 'message': 'could not read the releases offered by Ubuntu: ' ~ (ubu_meta.stderr | default('no answer') | trim | truncate(200))} -%}
+          {%- elif not ubu_next -%}
+            {%- set r = {'status': 'error', 'message': 'no newer release is offered for ' ~ symo_from.codename ~ ' (policy: ' ~ ubu_prompt ~ ')'} -%}
+          {%- else -%}
+            {%- set r = {'status': 'ok', 'message': symo_from.codename ~ ' → ' ~ ubu_next.Dist ~ ' (' ~ ubu_next.Version ~ ', policy: ' ~ ubu_prompt ~ ')'} -%}
+          {%- endif -%}
+          {{ symo_checks + [{'name': 'target release'} | combine(r)] }}
+
+# ---------------- free space ----------------
+# df instead of the mount facts: those miss e.g. a container's overlay root
+- name: Free space
+  ansible.builtin.command: df -B1 --output=target,avail / /var /boot
+  environment: {LANG: C}
+  register: df_out
+  changed_when: false
+  failed_when: false
+
+- name: Check free space
+  ansible.builtin.set_fact:
+    symo_checks: >-
+      {%- set need = ((min_free_gb | default(5) | float) * 1073741824) | int -%}
+      {%- set ns = namespace(out=symo_checks, seen=[]) -%}
+      {%- for line in df_out.stdout_lines[1:] if line.split() | length == 2 -%}
+        {%- set mnt, avail = line.split() -%}
+        {%- if mnt not in ns.seen -%}
+          {%- set ns.seen = ns.seen + [mnt] -%}
+          {%- if mnt == '/boot' -%}
+            {%- set ok = (avail | int) >= 314572800 -%}
+            {%- set ns.out = ns.out + [{'name': 'free space /boot', 'status': 'ok' if ok else 'warning',
+                'message': '%d MB free on /boot' % ((avail | int) / 1048576) ~ ('' if ok else ' – a new kernel may not fit')}] -%}
+          {%- else -%}
+            {%- set ok = (avail | int) >= need -%}
+            {%- set ns.out = ns.out + [{'name': 'free space ' ~ mnt, 'status': 'ok' if ok else 'error',
+                'message': '%.1f GB free on %s' % ((avail | int) / 1073741824, mnt)
+                           ~ ('' if ok else ' – at least %.0f GB needed' % (min_free_gb | default(5) | float))}] -%}
+          {%- endif -%}
+        {%- endif -%}
+      {%- endfor -%}
+      {%- if not ns.seen -%}
+        {%- set ns.out = ns.out + [{'name': 'free space', 'status': 'warning', 'message': 'could not read the free space (df)'}] -%}
+      {%- endif -%}
+      {{ ns.out }}
+
+# ---------------- package manager state ----------------
+- name: Check the package manager (apt)
+  when: symo_supported | bool and family in ['debian', 'ubuntu']
+  block:
+    - name: Unfinished dpkg operations
+      ansible.builtin.command: dpkg --audit
+      register: dpkg_audit
+      changed_when: false
+      failed_when: false
+
+    - name: Held packages
+      ansible.builtin.command: apt-mark showhold
+      register: apt_holds
+      changed_when: false
+      failed_when: false
+
+    - name: Record the package manager state
+      ansible.builtin.set_fact:
+        symo_checks: >-
+          {%- set holds = apt_holds.stdout_lines | default([]) | map('trim') | select | list -%}
+          {{ symo_checks
+             + [{'name': 'dpkg state', 'status': 'ok' if (dpkg_audit.stdout | default('') | trim) == '' else 'error',
+                 'message': 'no unfinished package operations' if (dpkg_audit.stdout | default('') | trim) == ''
+                            else 'unfinished package operations – run dpkg --configure -a: ' ~ (dpkg_audit.stdout | trim | truncate(200))}]
+             + [{'name': 'held packages', 'status': 'ok' if not holds else 'error',
+                 'message': 'no held packages' if not holds
+                            else (holds | length) ~ ' held package(s) block the upgrade (apt-mark unhold): ' ~ (holds | join(', ') | truncate(200))}] }}
+
+# ---------------- repositories ----------------
+- name: Check the repositories (apt)
+  ansible.builtin.include_tasks: release_repos_apt.yml
+  when: symo_supported | bool and family in ['debian', 'ubuntu'] and symo_target.codename
+
+- name: Check the repositories (dnf)
+  ansible.builtin.include_tasks: release_repos_dnf.yml
+  when: symo_supported | bool and family == 'fedora' and symo_target.version
+
+# Debian: the target must be a released (stable) suite on the official mirror
+- name: Is the Debian target released
+  when: symo_supported | bool and family == 'debian' and symo_target.codename
+  block:
+    - name: Read the target's Release file
+      ansible.builtin.shell: |
+        d=$(mktemp -d) && trap 'rm -rf "$d"' EXIT
+        /usr/lib/apt/apt-helper download-file "{{ (symo_repos | selectattr('official') | selectattr('suite', 'equalto', symo_from.codename)
+            | map(attribute='uri') | first | default('http://deb.debian.org/debian')) | regex_replace('/+$', '') }}/dists/{{ symo_target.codename }}/Release" "$d/r" >"$d/log" 2>&1 \
+          && grep -m1 '^Suite:' "$d/r" || { tail -n 3 "$d/log" >&2; exit 1; }
+      register: deb_release
+      changed_when: false
+      failed_when: false
+      timeout: 120
+
+    - name: Record the release state
+      ansible.builtin.set_fact:
+        symo_checks: >-
+          {%- set suite = (deb_release.stdout | default('')) | regex_findall('(?m)^Suite:\s*(\S+)') | first | default('') -%}
+          {%- if suite in ['stable', 'oldstable'] -%}
+            {%- set r = {'status': 'ok', 'message': symo_target.codename ~ ' is released (' ~ suite ~ ')'} -%}
+          {%- elif suite -%}
+            {%- set r = {'status': 'warning' if allow_unreleased | default(false) | bool else 'error',
+                         'message': symo_target.codename ~ ' is not released yet (' ~ suite ~ ')' ~ (' – allowed by parameter' if allow_unreleased | default(false) | bool else '')} -%}
+          {%- else -%}
+            {%- set r = {'status': 'error', 'message': 'could not read the Release file of ' ~ symo_target.codename ~ ': ' ~ (deb_release.stderr | default('no answer') | trim | truncate(200))} -%}
+          {%- endif -%}
+          {{ symo_checks + [{'name': 'target released'} | combine(r)] }}

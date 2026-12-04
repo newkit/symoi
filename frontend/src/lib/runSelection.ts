@@ -96,3 +96,21 @@ export const GROUP_ORDER: { id: TaskGroup; label: string; hint: string }[] = [
 export function groupLabel(g: TaskGroup): string {
   return GROUP_ORDER.find((x) => x.id === g)?.label ?? g;
 }
+
+/** The run dialog's "Check only" switch applies to selected release upgrade tasks. */
+export function hasReleaseUpgrade(tasks: Task[], selected: Set<number>): boolean {
+  return tasks.some((t) => selected.has(t.id) && t.kind === "release_upgrade");
+}
+
+/**
+ * Tasks that change the server in this run: a release upgrade in check-only
+ * mode only reports, so it needs no confirmation.
+ */
+export function effectiveActions(actions: Task[], checkOnly: boolean): Task[] {
+  return actions.filter((t) => !(t.kind === "release_upgrade" && checkOnly));
+}
+
+/** Per-run parameter overrides sent with the run request. */
+export function runOverrides(tasks: Task[], selected: Set<number>, checkOnly: boolean): Record<string, unknown> | undefined {
+  return hasReleaseUpgrade(tasks, selected) ? { check_only: checkOnly } : undefined;
+}

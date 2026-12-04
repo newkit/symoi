@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
-import { Search } from "lucide-react";
+import { CircleAlert, CircleCheck, CircleX, Search } from "lucide-react";
 import { api } from "../../api/client";
-import type { AutoremoveData, CleanupData, OsInfoData, RebootData, ResultPoint, UpdatesData, UpgradeData } from "../../api/types";
+import type { AutoremoveData, CleanupData, OsInfoData, RebootData, ReleaseUpgradeData, ResultPoint, UpdatesData, UpgradeData } from "../../api/types";
 import { useAsync } from "../../lib/useAsync";
 import { formatBytes, formatDateTime, formatDuration, relativeTime } from "../../lib/format";
 import { useSort } from "../../lib/sort";
@@ -18,13 +18,17 @@ function SearchInput({ value, onChange, placeholder }: { value: string; onChange
   );
 }
 
-export function OsTab({ detail }: TabProps) {
+export function OsTab(props: TabProps) {
+  const { detail } = props;
   const p = detail.latest.os_info as ResultPoint<OsInfoData> | undefined;
   if (!p)
     return (
-      <Section>
-        <EmptyState title="No OS information collected yet" />
-      </Section>
+      <div className="space-y-4">
+        <Section>
+          <EmptyState title="No OS information collected yet" />
+        </Section>
+        <LastReleaseUpgrade {...props} />
+      </div>
     );
   const d = p.data;
   const rows: [string, string][] = [
@@ -48,16 +52,19 @@ export function OsTab({ detail }: TabProps) {
     ]);
   }
   return (
-    <Section title={`Operating system · collected ${relativeTime(p.collected_at)}`}>
-      <dl className="grid gap-x-8 gap-y-3 sm:grid-cols-2 lg:grid-cols-3">
-        {rows.map(([k, v]) => (
-          <div key={k}>
-            <dt className="text-xs font-medium uppercase tracking-wide text-zinc-400">{k}</dt>
-            <dd className="mt-0.5 break-words text-sm font-medium">{v}</dd>
-          </div>
-        ))}
-      </dl>
-    </Section>
+    <div className="space-y-4">
+      <Section title={`Operating system · collected ${relativeTime(p.collected_at)}`}>
+        <dl className="grid gap-x-8 gap-y-3 sm:grid-cols-2 lg:grid-cols-3">
+          {rows.map(([k, v]) => (
+            <div key={k}>
+              <dt className="text-xs font-medium uppercase tracking-wide text-zinc-400">{k}</dt>
+              <dd className="mt-0.5 break-words text-sm font-medium">{v}</dd>
+            </div>
+          ))}
+        </dl>
+      </Section>
+      <LastReleaseUpgrade {...props} />
+    </div>
   );
 }
 
@@ -137,6 +144,96 @@ export function PackagesTab({ serverId, detail }: TabProps) {
           </button>
         </div>
       )}
+    </Section>
+  );
+}
+
+const CHECK_ICON = {
+  ok: <CircleCheck className="size-4 shrink-0 text-emerald-600" aria-label="ok" />,
+  warning: <CircleAlert className="size-4 shrink-0 text-amber-500" aria-label="warning" />,
+  error: <CircleX className="size-4 shrink-0 text-red-600" aria-label="error" />,
+};
+
+/** Check report / outcome of the last "Upgrade to next release" run. */
+function LastReleaseUpgrade({ detail }: TabProps) {
+  const r = detail.latest.release_upgrade as ResultPoint<ReleaseUpgradeData> | undefined;
+  const [showUnchanged, setShowUnchanged] = useState(false);
+  if (!r) return null;
+  const d = r.data;
+  const target = d.to?.name ?? "the next release";
+  const from = `${d.distribution} ${d.from.version}${d.from.codename ? ` (${d.from.codename})` : ""}`;
+  const outcome = d.upgraded
+    ? { cls: "text-emerald-700 dark:text-emerald-400", text: `Upgraded to ${target}${d.rebooted ? " and rebooted" : ""}` }
+    : d.error
+      ? { cls: "text-red-700 dark:text-red-400", text: `Upgrade failed during ${d.phase}: ${d.error}` }
+      : !d.ready
+        ? { cls: "text-red-700 dark:text-red-400", text: d.check_only ? "Not ready – the upgrade would stop at the checks below" : "Stopped at the checks – nothing was changed" }
+        : { cls: "text-emerald-700 dark:text-emerald-400", text: "Ready – no check reported an error" };
+  const affected = d.repos.filter((x) => x.affected);
+  const unchanged = d.repos.filter((x) => !x.affected);
+  const repos = showUnchanged ? [...affected, ...unchanged] : affected;
+  return (
+    <Section title={`Release upgrade${d.check_only ? " check" : ""} · ${relativeTime(r.collected_at)}`}>
+      <div className="space-y-3 text-sm">
+        <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1" title={formatDateTime(r.collected_at)}>
+          <span>
+            <strong>{from}</strong> → <strong>{target}</strong>
+          </span>
+          <span className={`font-medium ${outcome.cls}`}>{outcome.text}</span>
+        </div>
+        <ul className="space-y-1">
+          {d.checks.map((c) => (
+            <li key={c.name} className="flex items-start gap-2">
+              {CHECK_ICON[c.status] ?? CHECK_ICON.warning}
+              <span className="w-32 shrink-0 text-zinc-500">{c.name}</span>
+              <span className={c.status === "error" ? "text-red-700 dark:text-red-400" : ""}>{c.message}</span>
+            </li>
+          ))}
+        </ul>
+        {d.repos.length > 0 && (
+          <div>
+            <table className="table-base">
+              <thead>
+                <tr>
+                  <th className="w-8" />
+                  <th>Repository</th>
+                  <th>Suite</th>
+                  <th>Result</th>
+                </tr>
+              </thead>
+              <tbody>
+                {repos.map((x) => (
+                  <tr key={`${x.name} ${x.uri} ${x.suite}`}>
+                    <td>{!x.affected ? <span className="text-zinc-400">–</span> : x.available ? CHECK_ICON.ok : CHECK_ICON.error}</td>
+                    <td>
+                      <div className="font-medium">
+                        {x.name}
+                        {x.official && <span className="ml-1.5 text-xs font-normal text-zinc-400">official</span>}
+                      </div>
+                      {x.uri && <div className="font-mono text-xs break-all text-zinc-500">{x.uri}</div>}
+                    </td>
+                    <td className="font-mono text-xs whitespace-nowrap">{x.affected ? `${x.suite} → ${x.new_suite}` : x.suite}</td>
+                    <td className="text-xs">
+                      {!x.affected ? (
+                        <span className="text-zinc-500">unchanged</span>
+                      ) : x.available ? (
+                        "available"
+                      ) : (
+                        <span className="text-red-700 dark:text-red-400">not available{x.error ? `: ${x.error}` : ""}</span>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            {unchanged.length > 0 && (
+              <button type="button" className="btn-ghost mt-2 text-xs" onClick={() => setShowUnchanged((v) => !v)}>
+                {showUnchanged ? "Hide unchanged repositories" : `Show ${unchanged.length} unchanged repositor${unchanged.length === 1 ? "y" : "ies"}`}
+              </button>
+            )}
+          </div>
+        )}
+      </div>
     </Section>
   );
 }

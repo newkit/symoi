@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Task, TaskKindInfo } from "../api/types";
-import { applicableTasks, defaultSelection, kindSupported, setServerTarget, targetReason, targetsSummary, selectGroup, selectedActions, taskAppliesTo, taskGroup } from "./runSelection";
+import { applicableTasks, defaultSelection, effectiveActions, hasReleaseUpgrade, kindSupported, runOverrides, setServerTarget, targetReason, targetsSummary, selectGroup, selectedActions, taskAppliesTo, taskGroup } from "./runSelection";
 
 const kinds = [
   { kind: "cpu", group: "monitoring", category: "health", changes_server: false },
@@ -107,5 +107,23 @@ describe("run selection", () => {
     expect(targetsSummary(t(true, [], [], [1, 2]), g, n)).toBe("All servers except s1, s2");
     expect(targetsSummary(t(false, [2], [10], []), g, n)).toBe("group web, s2");
     expect(targetsSummary(t(false, [], [], []), g, n)).toBe("No servers");
+  });
+});
+
+describe("release upgrade check switch", () => {
+  const up = task(8, "release_upgrade", { periodic: false });
+  const reboot = task(9, "reboot", { periodic: false });
+  const tasks = [task(1, "cpu"), up, reboot];
+
+  it("only applies when a release upgrade is selected", () => {
+    expect(hasReleaseUpgrade(tasks, new Set([1, 9]))).toBe(false);
+    expect(runOverrides(tasks, new Set([1, 9]), true)).toBeUndefined();
+    expect(runOverrides(tasks, new Set([8]), true)).toEqual({ check_only: true });
+    expect(runOverrides(tasks, new Set([8]), false)).toEqual({ check_only: false });
+  });
+
+  it("check only needs no confirmation, the real upgrade does", () => {
+    expect(effectiveActions([up, reboot], true)).toEqual([reboot]);
+    expect(effectiveActions([up, reboot], false)).toEqual([up, reboot]);
   });
 });

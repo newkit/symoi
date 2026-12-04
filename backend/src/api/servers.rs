@@ -245,6 +245,7 @@ pub async fn run_all(State(st): State<AppState>, Path(id): Path<i64>, body: Byte
     let tasks = db::task_rows(&st.pool).await?;
     let servers = [server];
     let selected = super::groups::select_tasks(&tasks, body.task_ids.as_deref(), &servers)?;
+    let selected = super::groups::apply_overrides(selected, body.overrides.as_ref())?;
     let queued = super::groups::queue(&st, &selected, &servers);
     Ok(Json(json!({ "queued": queued })))
 }

@@ -1,0 +1,144 @@
+---
+# Action: upgrade to the next distribution release (Fedora N -> N+1, Debian
+# bookworm -> trixie, Ubuntu via do-release-upgrade). CHANGES THE SERVER and
+# reboots it. Needs root or sudo (enable "use sudo" on the server).
+#
+# Two phases:
+#  1. checks – change nothing: privileges, supported distribution (Proxmox VE /
+#     Backup Server are refused: they have their own upgrade procedure),
+#     target release (released?), free space, package manager state (held
+#     packages, broken dpkg), and every repository that depends on the release:
+#     each one is tested for the target release. A repository missing there is
+#     an error – the upgrade does not start and nothing is changed.
+#  2. upgrade – only when check_only is false AND no check reported an error:
+#     install the current release's updates, switch to the target release,
+#     reboot (not in containers), verify the new release.
+# The long-running steps run as async jobs on the server: they survive a
+# dropped SSH connection or a restart of the Symoi backend.
+#
+# Parameters: check_only (bool, default true), target_release ("" = next),
+#             allow_unreleased (bool), min_free_gb (number)
+# Output: {distribution, from: {version, codename}, to: {version, codename} | null,
+#          check_only, ready, phase, error, checks: [{name, status, message}],
+#          repos: [{name, file, uri, suite, new_suite, official, available, error}],
+#          upgraded, rebooted, boot_id}
+- name: Upgrade to the next distribution release
+  hosts: all
+  gather_facts: true
+  gather_subset: [min, virtual]
+  environment: "{{ symo_tool_env }}"
+  vars:
+    priv: "{{ use_become | default(false) | bool }}"
+    is_root: "{{ priv | bool or (ansible_facts.user_uid | default(1) | int) == 0 }}"
+    check_mode_only: "{{ check_only | default(true) | bool }}"
+    distro: "{{ ansible_facts.distribution | default('unknown') }}"
+    family: >-
+      {{ {'Fedora': 'fedora', 'Debian': 'debian', 'Ubuntu': 'ubuntu'}.get(distro, 'unsupported') }}
+    in_container: "{{ ansible_facts.virtualization_role | default('') == 'guest'
+                      and ansible_facts.virtualization_type | default('') in ['container', 'docker', 'podman', 'lxc', 'containerd', 'systemd-nspawn', 'openvz'] }}"
+    # Debian release codenames by major version
+    debian_codenames: {'10': buster, '11': bullseye, '12': bookworm, '13': trixie, '14': forky, '15': duke}
+    apt_env:
+      DEBIAN_FRONTEND: noninteractive
+      APT_LISTCHANGES_FRONTEND: none
+      NEEDRESTART_MODE: a
+      UCF_FORCE_CONFFOLD: "1"
+      LANG: C
+    apt_opts: -y -q -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold
+    # long-running steps (async on the server); the backend allows 3 hours
+    long_timeout: 9000
+    task_timeout: 300
+    symo_checks: []
+    symo_repos: []
+    symo_phase: checks
+    symo_error: ""
+    symo_upgraded: false
+    symo_rebooted: false
+  tasks:
+    # ---------------- phase 1: checks (nothing is changed) ----------------
+    - name: Checks
+      block:
+        - name: Run the checks
+          ansible.builtin.include_tasks: includes/release_checks.yml
+      rescue:
+        - name: Record the failed check
+          ansible.builtin.set_fact:
+            symo_error: "{{ ansible_failed_result.msg | default('a check failed unexpectedly') }}"
+            symo_checks: "{{ symo_checks + [{'name': 'checks', 'status': 'error',
+                             'message': 'check failed unexpectedly: ' ~ (ansible_failed_result.msg | default('?'))}] }}"
+
+    - name: Evaluate the checks
+      ansible.builtin.set_fact:
+        symo_ready: "{{ symo_checks | selectattr('status', 'equalto', 'error') | list | length == 0 }}"
+        symo_blockers: "{{ symo_checks | selectattr('status', 'equalto', 'error') | map(attribute='message') | list }}"
+
+    - name: Write the check report
+      ansible.builtin.include_tasks: includes/release_result.yml
+      when: check_mode_only | bool or not symo_ready | bool
+
+    - name: Stop – the checks reported errors, nothing was changed
+      ansible.builtin.fail:
+        msg: >-
+          Release upgrade stopped, nothing was changed: {{ symo_blockers | join('; ') }}
+      when: not check_mode_only | bool and not symo_ready | bool
+
+    # ---------------- phase 2: upgrade ----------------
+    - name: Upgrade
+      when: not check_mode_only | bool and symo_ready | bool
+      block:
+        - name: Upgrade steps ({{ family }})
+          ansible.builtin.include_tasks: "includes/release_steps_{{ family }}.yml"
+
+        - name: Reboot into the new release
+          ansible.builtin.set_fact:
+            symo_phase: reboot
+          when: family != 'fedora'
+
+        # Fedora reboots inside its steps (offline upgrade)
+        - name: Reboot
+          ansible.builtin.reboot:
+            reboot_timeout: 1800
+            msg: "Reboot into {{ symo_target.name }} (Symoi release upgrade)"
+          become: "{{ priv }}"
+          register: reboot_result
+          when: family != 'fedora' and not in_container | bool
+
+        - name: Remember the reboot
+          ansible.builtin.set_fact:
+            symo_rebooted: "{{ symo_rebooted | bool or (reboot_result.rebooted | default(false)) }}"
+
+        - name: Verify
+          ansible.builtin.set_fact:
+            symo_phase: verify
+
+        - name: Read the new release
+          ansible.builtin.setup:
+            gather_subset: [min]
+
+        - name: Check the new release
+          ansible.builtin.fail:
+            msg: >-
+              the server reports {{ ansible_facts.distribution }} {{ ansible_facts.distribution_version }}
+              ({{ ansible_facts.distribution_release }}) instead of {{ symo_target.name }}
+          when: >-
+            (family == 'fedora' and ansible_facts.distribution_major_version | string != symo_target.version | string)
+            or (family != 'fedora' and ansible_facts.distribution_release != symo_target.codename)
+
+        - name: Done
+          ansible.builtin.set_fact:
+            symo_phase: done
+            symo_upgraded: true
+
+        - name: Write the result
+          ansible.builtin.include_tasks: includes/release_result.yml
+      rescue:
+        - name: Record the failure
+          ansible.builtin.set_fact:
+            symo_error: "{{ ansible_failed_result.msg | default('unknown error') }}"
+
+        - name: Write the result of the failed upgrade
+          ansible.builtin.include_tasks: includes/release_result.yml
+
+        - name: Report the failure
+          ansible.builtin.fail:
+            msg: "Release upgrade to {{ symo_target.name }} failed during {{ symo_phase }}: {{ symo_error }}"

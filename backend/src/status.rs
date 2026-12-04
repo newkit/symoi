@@ -3,7 +3,7 @@
 use crate::{
     kinds::{
         ContainersData, CpuData, FirewallData, LvmData, LxcData, ProxmoxData, WebserverData, DiskData, DiskIoData, IoPressureData, LibvirtData, NetIoData, LogAnalysisData, LogsData, MemoryData, NetworkData, OsInfoData, TaskKind,
-        UpdatesData, UpgradeData,
+        ReleaseUpgradeData, UpdatesData, UpgradeData,
     },
     settings::Settings,
 };
@@ -572,6 +572,21 @@ pub fn evaluate(s: &Settings, input: &StatusInput) -> Evaluation {
         }
     }
 
+    // release upgrade check that found blockers (a stopped upgrade run is
+    // reported as a failed run; a successful check or upgrade clears this)
+    if let Some(r) = get::<ReleaseUpgradeData>(latest, TaskKind::ReleaseUpgrade) {
+        if r.check_only && !r.ready {
+            let errors: Vec<&str> = r.checks.iter().filter(|c| c.status == "error").map(|c| c.message.as_str()).collect();
+            let target = r.to.as_ref().map_or("the next release".to_string(), |t| t.name.clone());
+            push(
+                IssueSeverity::Warning,
+                "release_upgrade",
+                Some("check".into()),
+                format!("Release upgrade to {target} blocked: {}", errors.join("; ").chars().take(300).collect::<String>()),
+            );
+        }
+    }
+
     // custom playbooks: optional {"status": ok|warning|critical, "message": "..."}
     for (name, data) in input.custom {
         let status = data.get("status").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
@@ -867,6 +882,25 @@ mod tests {
         let e = eval_muted(latest, &["proxmox|storage backup"], |_| {});
         let subjects: Vec<_> = e.issues.iter().map(|i| (i.subject.as_deref().unwrap_or(""), i.muted)).collect();
         assert_eq!(subjects, vec![("storage local on pve1", false), ("storage backup", true)]);
+    }
+
+    #[test]
+    fn blocked_release_upgrade_check_warns() {
+        let report = |check_only: bool, ready: bool| {
+            json!({"distribution": "Debian", "from": {"version": "12", "codename": "bookworm"},
+                   "to": {"version": "13", "codename": "trixie", "name": "Debian 13 (trixie)"},
+                   "check_only": check_only, "ready": ready, "phase": "checks", "error": null,
+                   "checks": [{"name": "repositories", "status": if ready { "ok" } else { "error" },
+                               "message": "1 repository is not available for trixie: https://repo.example/debian trixie"}],
+                   "repos": [], "upgraded": false, "rebooted": false, "boot_id": "b"})
+        };
+        let e = eval(HashMap::from([(TaskKind::ReleaseUpgrade, report(true, false))]));
+        assert_eq!(e.status, StatusColor::Yellow);
+        assert_eq!(e.issues[0].category, "release_upgrade");
+        assert_eq!(e.issues[0].subject.as_deref(), Some("check"));
+        assert!(e.issues[0].message.starts_with("Release upgrade to Debian 13 (trixie) blocked: 1 repository"), "{}", e.issues[0].message);
+        // a passed check raises nothing
+        assert!(eval(HashMap::from([(TaskKind::ReleaseUpgrade, report(true, true))])).issues.is_empty());
     }
 
     #[test]

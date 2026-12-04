@@ -1,0 +1,64 @@
+---
+# Release upgrade steps: Debian (e.g. bookworm -> trixie), as documented in
+# the Debian release notes: current release up to date, sources switched to
+# the target codename (backed up first), upgrade --without-new-pkgs, then
+# full-upgrade. The reboot and the verification follow in release_upgrade.yml.
+- name: Prepare
+  ansible.builtin.set_fact:
+    symo_phase: prepare
+
+- name: Install the updates of the current release
+  ansible.builtin.include_tasks: release_async.yml
+  vars:
+    job_name: Install the updates of {{ symo_from.codename }}
+    job_cmd: apt-get update -q && apt-get {{ apt_opts }} dist-upgrade
+    job_env: "{{ apt_env }}"
+
+- name: Switch the sources
+  ansible.builtin.set_fact:
+    symo_phase: switch sources
+
+- name: Back up the apt sources
+  ansible.builtin.shell: |
+    b=/root/symoi-apt-sources-$(date +%Y%m%d-%H%M%S)
+    mkdir -p "$b" && cp -a /etc/apt/sources.list* "$b"/ && echo "$b"
+  become: "{{ priv }}"
+  register: apt_backup
+
+- name: Switch the sources to {{ symo_target.codename }}
+  ansible.builtin.command:
+    argv: "{{ ['sed', '-i', 's/\\b' ~ symo_from.codename ~ '\\b/' ~ symo_target.codename ~ '/g']
+              + (symo_repos | selectattr('affected') | map(attribute='file') | unique | list) }}"
+  become: "{{ priv }}"
+
+- name: Load the package lists of {{ symo_target.codename }}
+  block:
+    - name: apt-get update
+      ansible.builtin.command: apt-get update -q -o APT::Update::Error-Mode=any
+      environment: "{{ apt_env }}"
+      become: "{{ priv }}"
+      timeout: "{{ task_timeout }}"
+  rescue:
+    - name: Restore the sources
+      ansible.builtin.shell: |
+        cp -a "{{ apt_backup.stdout | trim }}"/sources.list* /etc/apt/ && apt-get update -q
+      environment: "{{ apt_env }}"
+      become: "{{ priv }}"
+      failed_when: false
+
+    - name: Report the failed switch
+      ansible.builtin.fail:
+        msg: >-
+          apt-get update failed for {{ symo_target.codename }} – the sources were restored
+          ({{ ansible_failed_result.stderr | default(ansible_failed_result.msg | default('')) | trim | truncate(300) }})
+
+- name: Upgrade
+  ansible.builtin.set_fact:
+    symo_phase: upgrade
+
+- name: Upgrade to {{ symo_target.codename }}
+  ansible.builtin.include_tasks: release_async.yml
+  vars:
+    job_name: Upgrade to {{ symo_target.codename }}
+    job_cmd: apt-get {{ apt_opts }} upgrade --without-new-pkgs && apt-get {{ apt_opts }} full-upgrade
+    job_env: "{{ apt_env }}"

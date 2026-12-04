@@ -1,8 +1,9 @@
 [package]
 name = "symoi"
-version = "0.0.32"
+version = "0.0.33"
 edition = "2021"
 description = "Linux server monitoring backend (Axum + Ansible + PostgreSQL)"
+license = "MIT OR Apache-2.0"
 
 [lib]
 path = "src/lib.rs"

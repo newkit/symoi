@@ -28,6 +28,7 @@ in a web UI with a green / yellow / red status per server.
 | Maintenance | **Remove unneeded packages**: apt/dnf autoremove, zypper unneeded packages (optionally purge configs on apt) | `autoremove.yml` |
 | Maintenance | **Clear cache and temp files**: package manager cache, systemd journal older than N days, old files in /tmp and /var/tmp (dry run possible) | `cleanup.yml` |
 | Maintenance | **Reboot server**: reboot (optionally only if required) and wait until it is back | `reboot.yml` |
+| Maintenance | **Upgrade to next release**: Fedora N → N+1, Debian bookworm → trixie, Ubuntu (`do-release-upgrade`); checks first (repositories, space, held packages), upgrades only on request | `release_upgrade.yml` |
 | Analyze | **Log analysis (LLM)**: let a configurable LLM analyze the logs collected in a period | – (runs in the backend) |
 
 Every task kind is exactly one playbook in `ansible/playbooks/` that does that one job and
@@ -92,6 +93,10 @@ settings offer a fixed time zone (UTC or any IANA zone) instead.
   CPU / RAM / disk / IO pressure / disk busy time / link utilization above critical threshold,
   network target unreachable or port closed.
 * **grey (unknown)** – never contacted or disabled.
+
+Issues can be **muted** per entry (e.g. one full filesystem – the others stay active), per
+category, or for the whole server. The version shown in the UI includes the git commit of
+the build.
 
 Thresholds and the default job run rate (600 s) are editable in *Settings*. On first start one
 task per kind is created (all servers, periodic; packages / updates / OS info / logs every
@@ -253,7 +258,7 @@ Incus installed). Every task kind declares what it needs
 * any server – CPU, memory, disk, network, OS information, packages, logs, reboot
   (CPU, memory and disk have BSD branches: `sysctl`, `swapinfo`, `df`/`mount -p`);
 * `linux` – IO pressure, disk IO, network IO, updates, update server, remove unneeded
-  packages, clear cache and temp files (also run before the first detection);
+  packages, clear cache and temp files, upgrade to next release (also run before the first detection);
 * a specific capability – containers (docker/podman), VMs (libvirt), LXC (lxc), LVM (lvm), Proxmox VE, pfSense,
   OPNsense, web server (apache/nginx). They wait until *OS information* has detected the server.
 
@@ -302,6 +307,37 @@ modification **and** access time are older than N days (default 10, 0 = keep), t
 directories. It stays on the filesystem of the temp directory and skips sockets of running
 services (`.X11-unix`, `systemd-private-*`, …). *Dry run* only reports what would be freed.
 The result (freed bytes per step) is shown in the *Updates* tab.
+
+### Upgrade to the next release
+
+Maintenance task (manual, needs sudo/root) for **Fedora**, **Debian** and **Ubuntu**. It runs
+in two phases and **checks only by default** – the *Run tasks* dialog has a *Check only*
+switch (on each time the dialog opens) to run the real upgrade:
+
+1. **Checks** – change nothing: privileges, supported distribution (Proxmox VE and Proxmox
+   Backup Server are refused, they have their own procedure; Fedora in a container too), the
+   target release (Fedora: N+1, must be released unless `allow_unreleased`; Debian: the next
+   codename, must be the current stable; Ubuntu: the next supported release from the
+   meta-release list, following the `Prompt` setting), free space on `/`, `/var` (`min_free_gb`,
+   default 5) and `/boot`, held packages and broken dpkg state, and **every repository that
+   depends on the release**: apt sources whose suite contains the codename (`bookworm`,
+   `bookworm-security`, `bookworm-pgdg`, …) are probed for the target suite through apt's own
+   transport (proxies and `auth.conf` apply); third-party dnf repositories are loaded for
+   `--releasever=N+1` into a throw-away cache. **A repository missing for the target release
+   is an error: the upgrade is not started and nothing is changed** – the run fails with the
+   list of missing repositories.
+2. **Upgrade** – only with *Check only* off and no error: install the current release's
+   updates, switch to the target (Debian: back up `/etc/apt/sources*` to
+   `/root/symoi-apt-sources-<time>`, replace the codename, restore on a failed `apt-get update`;
+   Ubuntu: `do-release-upgrade`, then re-enable the checked third-party sources; Fedora:
+   `dnf system-upgrade` / `dnf5 offline`), reboot (not in containers) and verify the new release.
+   The long steps run as async jobs on the server, so they survive a dropped SSH connection
+   or a backend restart.
+
+The report (checks, repositories, phase reached, error) is shown in the server's *OS* tab,
+also for blocked or failed runs; a check-only run with errors raises a warning. After a
+successful upgrade OS information, updates and packages are refreshed. Make a backup or
+snapshot first.
 
 ### Tables
 
@@ -500,3 +536,14 @@ same stubs (put on `PATH` through the test-only `symo_env` variable).
   **and on the Symoi host** (`delegate_to: localhost`, as the backend user). Set
   `custom_playbooks: false` to allow only the built-in playbooks; tasks with a stored playbook
   then fail instead of running it.
+
+## License
+
+Licensed under either of
+
+* Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or <https://www.apache.org/licenses/LICENSE-2.0>)
+* MIT license ([LICENSE-MIT](LICENSE-MIT) or <https://opensource.org/licenses/MIT>)
+
+at your option. Unless you explicitly state otherwise, any contribution intentionally
+submitted for inclusion in the work, as defined in the Apache-2.0 license, shall be dual
+licensed as above, without any additional terms or conditions.

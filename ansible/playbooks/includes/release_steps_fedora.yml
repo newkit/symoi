@@ -1,0 +1,51 @@
+---
+# Release upgrade steps: Fedora, offline upgrade with dnf system-upgrade
+# (dnf5: built in; dnf4: dnf-plugin-system-upgrade). The upgrade itself runs
+# in a special boot target and reboots twice; the reboot module waits until
+# the upgraded system is reachable again. The verification follows in
+# release_upgrade.yml.
+- name: Prepare
+  ansible.builtin.set_fact:
+    symo_phase: prepare
+    dnf_bin: "{{ 'dnf5' if ansible_facts.pkg_mgr | default('') == 'dnf5' else 'dnf' }}"
+
+- name: Install the updates of the current release
+  ansible.builtin.include_tasks: release_async.yml
+  vars:
+    job_name: Install the updates of Fedora {{ symo_from.version }}
+    job_cmd: "{{ dnf_bin }} -y upgrade --refresh"
+    job_env: {LANG: C}
+
+- name: Install the system-upgrade plugin (dnf4)
+  ansible.builtin.command: dnf -y install dnf-plugin-system-upgrade
+  environment: {LANG: C}
+  become: "{{ priv }}"
+  timeout: 900
+  when: dnf_bin == 'dnf'
+
+- name: Download
+  ansible.builtin.set_fact:
+    symo_phase: download
+
+- name: Download Fedora {{ symo_target.version }}
+  ansible.builtin.include_tasks: release_async.yml
+  vars:
+    job_name: Download Fedora {{ symo_target.version }}
+    job_cmd: "{{ dnf_bin }} -y system-upgrade download --releasever={{ symo_target.version | quote }}"
+    job_env: {LANG: C}
+
+- name: Offline upgrade
+  ansible.builtin.set_fact:
+    symo_phase: offline upgrade
+
+- name: Reboot into the offline upgrade
+  ansible.builtin.reboot:
+    reboot_command: "{{ 'dnf5 -y offline reboot' if dnf_bin == 'dnf5' else 'dnf system-upgrade reboot' }}"
+    reboot_timeout: 5400
+    msg: "Offline upgrade to Fedora {{ symo_target.version }} (Symoi)"
+  become: "{{ priv }}"
+  register: fed_reboot
+
+- name: Remember the reboot
+  ansible.builtin.set_fact:
+    symo_rebooted: "{{ fed_reboot.rebooted | default(false) }}"

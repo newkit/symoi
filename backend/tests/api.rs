@@ -79,7 +79,7 @@ async fn api_end_to_end() {
     assert_eq!(s, StatusCode::NOT_FOUND);
     assert!(v["error"].is_string());
     let (_, kinds) = call(&app, "GET", "/api/task-kinds", None).await;
-    assert_eq!(kinds.as_array().unwrap().len(), 25);
+    assert_eq!(kinds.as_array().unwrap().len(), 26);
     let ws = kinds.as_array().unwrap().iter().find(|k| k["kind"] == "webserver").unwrap();
     assert_eq!(ws["requires"], json!(["apache", "nginx"]));
     let cl = kinds.as_array().unwrap().iter().find(|k| k["kind"] == "cleanup").unwrap();
@@ -111,16 +111,18 @@ async fn api_end_to_end() {
     // ---- seeded tasks ----
     let (_, tasks) = call(&app, "GET", "/api/tasks", None).await;
     let tasks = tasks.as_array().unwrap().clone();
-    assert_eq!(tasks.len(), 24);
+    assert_eq!(tasks.len(), 25);
     for k in ["disk_io", "net_io", "containers", "libvirt", "lvm", "lxc", "proxmox", "pfsense", "opnsense", "webserver"] {
         assert_eq!(tasks.iter().find(|t| t["kind"] == k).unwrap()["periodic"], true, "{k} is a periodic monitoring task");
     }
-    for k in ["reboot", "log_analysis", "autoremove", "cleanup"] {
+    for k in ["reboot", "log_analysis", "autoremove", "cleanup", "release_upgrade"] {
         assert_eq!(tasks.iter().find(|t| t["kind"] == k).unwrap()["periodic"], false, "{k} is seeded as manual task");
     }
     let upgrade_task = tasks.iter().find(|t| t["kind"] == "upgrade").unwrap().clone();
     assert_eq!(upgrade_task["periodic"], false, "server updates are not run periodically by default");
     assert_eq!(upgrade_task["parameters"]["reboot_if_required"], false);
+    let ru = tasks.iter().find(|t| t["kind"] == "release_upgrade").unwrap();
+    assert_eq!(ru["parameters"]["check_only"], true, "release upgrade checks by default");
     let cpu_task = tasks.iter().find(|t| t["kind"] == "cpu").unwrap();
     assert_eq!(cpu_task["periodic"], true);
     assert_eq!(cpu_task["interval_seconds"], Value::Null);
@@ -523,7 +525,7 @@ async fn api_end_to_end() {
     // capabilities are not detected yet, so no capability specific tasks
     let (_, srv) = call(&app, "GET", &format!("/api/servers/{db1_id}"), None).await;
     assert_eq!(srv["capabilities"], Value::Null, "{srv}");
-    let monitoring_sql = "SELECT count(*) FROM tasks WHERE enabled AND kind NOT IN ('upgrade', 'autoremove', 'cleanup', 'reboot', 'log_analysis', \
+    let monitoring_sql = "SELECT count(*) FROM tasks WHERE enabled AND kind NOT IN ('upgrade', 'autoremove', 'cleanup', 'reboot', 'log_analysis', 'release_upgrade', \
         'containers', 'libvirt', 'lvm', 'lxc', 'proxmox', 'pfsense', 'opnsense', 'webserver') AND (all_servers OR $1 = ANY(server_ids)) AND NOT $1 = ANY(excluded_server_ids)";
     let enabled_monitoring = sqlx::query_as::<_, (i64,)>(monitoring_sql)
     .bind(db1_id)
@@ -655,6 +657,11 @@ async fn api_end_to_end() {
     assert_eq!((v["servers"].as_i64(), v["queued"].as_i64()), (Some(1), Some(2)));
     let (s, _) = call(&app, "POST", &format!("/api/groups/{dbs_id}/run"), Some(json!({"task_ids": [only_web1["id"]]}))).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "task not assigned to any server of the group");
+    // per-run overrides: only parameters a selected task accepts for a run
+    let (s, v) = call(&app, "POST", &format!("/api/groups/{dbs_id}/run"),
+        Some(json!({"task_ids": [gt["id"]], "overrides": {"check_only": false}}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "cpu task has no check_only: {v}");
+    assert!(v["error"].as_str().unwrap().contains("check_only"), "{v}");
 
     // deleting a group removes it from task targets
     assert_eq!(call(&app, "DELETE", &format!("/api/groups/{dbs_id}"), None).await.0, StatusCode::NO_CONTENT);

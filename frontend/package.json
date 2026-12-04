@@ -1,7 +1,8 @@
 {
   "name": "symoi-frontend",
   "private": true,
-  "version": "0.0.32",
+  "version": "0.0.33",
+  "license": "MIT OR Apache-2.0",
   "type": "module",
   "scripts": {
     "dev": "vite",

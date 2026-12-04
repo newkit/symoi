@@ -6,7 +6,7 @@ export type TaskKind =
   | "os_info" | "packages" | "updates" | "logs"              // status
   | "containers" | "libvirt" | "lxc" | "lvm"
   | "proxmox" | "pfsense" | "opnsense" | "webserver"         // only on servers with that capability
-  | "upgrade" | "autoremove" | "cleanup" | "reboot"          // maintenance: changes the server
+  | "upgrade" | "autoremove" | "cleanup" | "reboot" | "release_upgrade"   // maintenance: changes the server
   | "log_analysis"                                           // analyze: LLM, runs inside the backend
   | "custom";                                                // own playbook (Task.playbook)
 
@@ -307,6 +307,28 @@ export interface LogAnalysisData {
 }
 // result of the "Update server" task; reboot_required = reboot needed and not performed
 export interface UpgradeData { pkg_mgr: string; upgraded: UpdateEntry[]; removed: string[]; remaining: number; reboot_required: boolean; rebooted: boolean; boot_id: string }
+/** Release upgrade: check report and outcome (also stored when the run stopped or failed). */
+export interface ReleaseUpgradeData {
+  distribution: string;
+  from: { version: string; codename: string };
+  to: { version: string; codename: string; name: string } | null;
+  check_only: boolean;
+  ready: boolean;                       // no check reported an error
+  phase: string;                        // checks | prepare | switch sources | upgrade | download | offline upgrade | reboot | verify | done
+  error: string | null;                 // why the upgrade failed (failed checks: see checks)
+  checks: { name: string; status: "ok" | "warning" | "error"; message: string }[];
+  repos: ReleaseRepo[];
+  upgraded: boolean;                    // upgraded and verified
+  rebooted: boolean;
+  boot_id: string;
+}
+export interface ReleaseRepo {
+  name: string; file: string; uri: string; suite: string; new_suite: string;
+  official: boolean;
+  affected: boolean;                    // depends on the release (tested for the target)
+  available: boolean;
+  error: string | null;
+}
 export interface LogsData { files: { path: string; exists: boolean; size: number; truncated: boolean; log_file_id: number | null }[] }
 
 export interface ResultPoint<T = unknown> { id: number; collected_at: string; data: T }

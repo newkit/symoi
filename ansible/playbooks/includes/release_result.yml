@@ -1,0 +1,29 @@
+---
+# Release upgrade: write the result (check report and outcome) to output_file.
+# Also called when the run fails, so the report is kept with the failed run.
+- name: Read the boot id
+  ansible.builtin.command: cat /proc/sys/kernel/random/boot_id
+  register: symo_boot
+  changed_when: false
+  failed_when: false
+  ignore_unreachable: true
+
+- name: Write the result
+  ansible.builtin.copy:
+    content: >-
+      {{ {'distribution': distro,
+          'from': symo_from | default({'version': '', 'codename': ''}),
+          'to': symo_target if (symo_target | default({})).get('version') or (symo_target | default({})).get('codename') else none,
+          'check_only': check_mode_only | bool,
+          'ready': symo_ready | default(false) | bool,
+          'phase': symo_phase,
+          'error': symo_error or none,
+          'checks': symo_checks,
+          'repos': symo_repos,
+          'upgraded': symo_upgraded | bool,
+          'rebooted': symo_rebooted | bool,
+          'boot_id': (symo_boot.stdout | default('') | trim)} | to_json }}
+    dest: "{{ output_file }}"
+    mode: "0600"
+  delegate_to: localhost
+  become: false

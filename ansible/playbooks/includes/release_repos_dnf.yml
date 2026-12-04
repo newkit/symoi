@@ -1,0 +1,81 @@
+---
+# Release upgrade checks: dnf repositories (Fedora). Changes nothing (the
+# metadata is loaded into a throw-away cache directory).
+# Every enabled repository other than Fedora's own is loaded for the target
+# release (--releasever): if its metadata cannot be loaded there, the
+# repository is not available for the target. Signatures are not checked in
+# this test (no key import); the upgrade itself checks them. dnf's own configuration
+# (proxies, credentials) applies.
+# Sets symo_repos and appends a "repositories" check.
+- name: List the enabled repositories
+  ansible.builtin.shell: |
+    if command -v dnf5 >/dev/null 2>&1; then dnf5 -q repo list --enabled; else dnf -q repolist --enabled; fi
+  environment: {LANG: C}
+  register: dnf_repos
+  changed_when: false
+  timeout: "{{ task_timeout }}"
+
+- name: Third-party repositories
+  ansible.builtin.set_fact:
+    symo_dnf_repos: >-
+      {%- set official = ['fedora', 'updates', 'updates-testing', 'fedora-cisco-openh264', 'updates-archive',
+                          'fedora-modular', 'updates-modular', 'updates-testing-modular'] -%}
+      {%- set ns = namespace(out=[]) -%}
+      {%- for line in dnf_repos.stdout_lines if line | trim and not (line | trim | lower).startswith('repo id') -%}
+        {%- set id = line.split() | first -%}
+        {%- set ns.out = ns.out + [{'name': id, 'file': '', 'uri': '', 'suite': symo_from.version | string,
+                                    'new_suite': symo_target.version | string, 'official': id in official, 'affected': id not in official}] -%}
+      {%- endfor -%}
+      {{ ns.out }}
+
+- name: Load the third-party repositories for the target release
+  ansible.builtin.shell: |
+    d=$(mktemp -d) && trap 'rm -rf "$d"' EXIT
+    for id in {{ symo_dnf_repos | selectattr('affected') | map(attribute='name') | map('quote') | join(' ') }}; do
+      if command -v dnf5 >/dev/null 2>&1; then
+        set -- dnf5 -q makecache --repo="$id" --setopt="$id.skip_if_unavailable=false"
+      else
+        set -- dnf -q makecache --disablerepo='*' --enablerepo="$id" --setopt="$id.skip_if_unavailable=False"
+      fi
+      # availability only: no signature check (that would need importing the
+      # repository key – a change); the upgrade itself verifies signatures
+      if "$@" --releasever={{ symo_target.version | quote }} --setopt=cachedir="$d" --setopt=system_cachedir="$d" \
+           --setopt="$id.repo_gpgcheck=0" --setopt="$id.gpgcheck=0" </dev/null >"$d/log" 2>&1; then
+        printf '%s\tok\t\n' "$id"
+      else
+        printf '%s\tmissing\t%s\n' "$id" "$(grep -v '^ *$' "$d/log" | tail -n 1 | cut -c1-200)"
+      fi
+    done
+  environment: {LANG: C}
+  register: dnf_tested
+  changed_when: false
+  timeout: 900
+
+- name: Record the repositories
+  ansible.builtin.set_fact:
+    symo_repos: >-
+      {%- set res = {} -%}
+      {%- for line in dnf_tested.stdout_lines if line.split('\t') | length >= 2 -%}
+        {%- set p = line.split('\t') -%}
+        {%- set _ = res.update({p[0]: {'ok': p[1] == 'ok', 'error': (p[2] if p | length > 2 else '') or none}}) -%}
+      {%- endfor -%}
+      {%- set ns = namespace(out=[]) -%}
+      {%- for r in symo_dnf_repos -%}
+        {%- set t = res.get(r.name, {'ok': not r.affected, 'error': none if not r.affected else 'not tested'}) -%}
+        {%- set ns.out = ns.out + [r | combine({'available': t.ok, 'error': t.error})] -%}
+      {%- endfor -%}
+      {{ ns.out }}
+
+- name: Check the repositories
+  ansible.builtin.set_fact:
+    symo_checks: >-
+      {%- set aff = symo_repos | selectattr('affected') | list -%}
+      {%- set missing = aff | rejectattr('available') | list -%}
+      {%- if missing -%}
+        {%- set r = {'status': 'error', 'message': (missing | length) ~ ' third-party repositor' ~ ('y is' if missing | length == 1 else 'ies are')
+              ~ ' not available for Fedora ' ~ symo_target.version ~ ': ' ~ (missing | map(attribute='name') | join(', '))} -%}
+      {%- else -%}
+        {%- set r = {'status': 'ok', 'message': (aff | length) ~ ' third-party repositor' ~ ('y' if aff | length == 1 else 'ies')
+              ~ ' available for Fedora ' ~ symo_target.version} -%}
+      {%- endif -%}
+      {{ symo_checks + [{'name': 'repositories'} | combine(r)] }}

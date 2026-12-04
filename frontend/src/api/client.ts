@@ -112,8 +112,9 @@ export const api = {
   testServer: (id: number) => post<{ success: boolean; message: string }>(`/servers/${id}/test`),
   probeServer: (b: ServerInput & { server_id?: number | null }) => post<ProbeResult>("/servers/probe", b),
   /** taskIds omitted: all enabled monitoring tasks (no actions such as server updates). */
-  runServer: (id: number, taskIds?: number[]) =>
-    post<{ queued: number }>(`/servers/${id}/run`, taskIds ? { task_ids: taskIds } : {}),
+  // overrides: parameter values for this run only (e.g. { check_only: false } of the release upgrade)
+  runServer: (id: number, taskIds?: number[], overrides?: Record<string, unknown>) =>
+    post<{ queued: number }>(`/servers/${id}/run`, { ...(taskIds ? { task_ids: taskIds } : {}), ...(overrides ? { overrides } : {}) }),
 
   // Task kinds / tasks
   listTaskKinds: () => get<TaskKindInfo[]>("/task-kinds"),
@@ -125,8 +126,8 @@ export const api = {
   updateTask: (id: number, b: TaskInput) => put<Task>(`/tasks/${id}`, b),
   setServerTask: (serverId: number, taskId: number, runs: boolean) => put<Task>(`/servers/${serverId}/tasks/${taskId}`, { runs }),
   deleteTask: (id: number) => del(`/tasks/${id}`),
-  runTask: (id: number, serverId: number | null = null) =>
-    post<{ queued: number }>(`/tasks/${id}/run`, { server_id: serverId }),
+  runTask: (id: number, serverId: number | null = null, overrides?: Record<string, unknown>) =>
+    post<{ queued: number }>(`/tasks/${id}/run`, { server_id: serverId, ...(overrides ? { overrides } : {}) }),
 
   // Runs
   listRuns: (q: { server_id?: number; task_id?: number; limit?: number } = {}) =>
@@ -161,8 +162,8 @@ export const api = {
   updateGroup: (id: number, b: GroupInput) => put<Group>(`/groups/${id}`, b),
   deleteGroup: (id: number) => del(`/groups/${id}`),
   /** taskIds omitted: all enabled monitoring tasks on every enabled member. */
-  runGroup: (id: number, taskIds?: number[]) =>
-    post<{ queued: number; servers: number }>(`/groups/${id}/run`, taskIds ? { task_ids: taskIds } : {}),
+  runGroup: (id: number, taskIds?: number[], overrides?: Record<string, unknown>) =>
+    post<{ queued: number; servers: number }>(`/groups/${id}/run`, { ...(taskIds ? { task_ids: taskIds } : {}), ...(overrides ? { overrides } : {}) }),
   listMutes: (serverId?: number) => get<Mute[]>(`/mutes${buildQuery({ server_id: serverId })}`),
   createMute: (b: MuteInput) => post<Mute>("/mutes", b),
   deleteMute: (id: number) => del(`/mutes/${id}`),

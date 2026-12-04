@@ -1,0 +1,60 @@
+---
+# Release upgrade steps: Ubuntu, with do-release-upgrade (non-interactive).
+# do-release-upgrade disables third-party sources during the upgrade; the
+# ones the checks found available for the target are re-enabled afterwards
+# with the new codename. The reboot and the verification follow in
+# release_upgrade.yml.
+- name: Prepare
+  ansible.builtin.set_fact:
+    symo_phase: prepare
+
+- name: Install the updates of the current release
+  ansible.builtin.include_tasks: release_async.yml
+  vars:
+    job_name: Install the updates of {{ symo_from.codename }}
+    job_cmd: apt-get update -q && apt-get {{ apt_opts }} dist-upgrade
+    job_env: "{{ apt_env }}"
+
+# do-release-upgrade refuses to run while a reboot is pending
+- name: Pending reboot
+  ansible.builtin.stat:
+    path: /var/run/reboot-required
+  register: ubu_reboot_flag
+
+- name: Reboot before the release upgrade
+  ansible.builtin.reboot:
+    reboot_timeout: 1800
+    msg: "Reboot before the release upgrade (Symoi)"
+  become: "{{ priv }}"
+  when: ubu_reboot_flag.stat.exists and not in_container | bool
+
+- name: Upgrade
+  ansible.builtin.set_fact:
+    symo_phase: upgrade
+
+- name: Upgrade to {{ symo_target.codename }}
+  ansible.builtin.include_tasks: release_async.yml
+  vars:
+    job_name: do-release-upgrade to {{ symo_target.codename }}
+    job_cmd: do-release-upgrade -f DistUpgradeViewNonInteractive
+    job_env: "{{ apt_env }}"
+
+- name: Re-enable third-party sources
+  ansible.builtin.set_fact:
+    symo_phase: re-enable sources
+
+- name: Re-enable the available third-party sources with {{ symo_target.codename }}
+  ansible.builtin.shell: |
+    for f in {{ symo_repos | selectattr('affected') | rejectattr('official') | selectattr('available')
+                | map(attribute='file') | unique | map('quote') | join(' ') }}; do
+      [ -f "$f" ] || continue
+      case "$f" in
+        *.sources) sed -i -e '/^Enabled:[[:space:]]*no[[:space:]]*$/Id' -e 's/\b{{ symo_from.codename }}\b/{{ symo_target.codename }}/g' "$f" ;;
+        *) sed -i -E -e 's/^#[[:space:]]*(deb.*)[[:space:]]+# disabled on upgrade to .*$/\1/' -e 's/\b{{ symo_from.codename }}\b/{{ symo_target.codename }}/g' "$f" ;;
+      esac
+    done
+    apt-get update -q
+  environment: "{{ apt_env }}"
+  become: "{{ priv }}"
+  register: ubu_reenable
+  failed_when: false

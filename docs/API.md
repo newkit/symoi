@@ -15,6 +15,7 @@ export type TaskKind =
   | "containers" | "libvirt" | "lxc" | "lvm"
   | "proxmox" | "pfsense" | "opnsense" | "webserver"         // only on servers with that capability
   | "upgrade" | "autoremove" | "cleanup" | "reboot"          // maintenance: changes the server
+  | "release_upgrade"
   | "log_analysis"                                           // analyze: LLM, runs inside the backend
   | "custom";                                                // own playbook (Task.playbook)
 
@@ -85,9 +86,13 @@ export interface ServerInput {
 //        connects with the unsaved values (server_id: use that server's stored password if none is given),
 //        runs the OS information playbook once and returns the detected capabilities; stores nothing
 export interface ProbeResult { success: boolean; message: string; os?: string; hostname?: string; capabilities: string[] | null }
-// POST   /api/servers/:id/run   body { task_ids?: number[] } -> { queued: number }
+// POST   /api/servers/:id/run   body { task_ids?: number[]; overrides?: RunOverrides } -> { queued: number }
 //        without task_ids: all enabled monitoring tasks of the server (never maintenance or analyze tasks);
 //        with task_ids: exactly these tasks (each must be assigned to the server; 400 otherwise)
+// RunOverrides: parameter values for this run only (the stored task is not changed), e.g.
+//        { "check_only": false } for "Upgrade to next release". Only parameters a selected task
+//        allows per run (release_upgrade: check_only) – any other key is a 400; values are validated.
+export type RunOverrides = Record<string, unknown>;
 
 // ---------- Tasks ----------
 export interface TaskParamSpec {
@@ -155,7 +160,7 @@ export interface TaskInput {
 // GET    /api/tasks/:id      -> Task
 // PUT    /api/tasks/:id      body TaskInput -> Task
 // DELETE /api/tasks/:id      -> 204
-// POST   /api/tasks/:id/run  body { server_id?: number | null } -> { queued: number }
+// POST   /api/tasks/:id/run  body { server_id?: number | null; overrides?: RunOverrides } -> { queued: number }
 // PUT    /api/servers/:server_id/tasks/:task_id  body { runs: boolean } -> Task
 //        make a task run / not run on one server: adds/removes the server in server_ids, or (when it is
 //        included via all_servers or a group) adds/removes it in excluded_server_ids
@@ -306,6 +311,30 @@ export interface WebserverData {
 }
 // result of "Clear cache and temp files"
 export interface CleanupData { dry_run: boolean; freed_bytes: number; steps: { name: string; freed_bytes: number; detail: string }[] }
+// result of "Upgrade to next release" (also stored when the run failed: blocked checks, failed upgrade)
+export interface ReleaseUpgradeData {
+  distribution: string;                          // Fedora | Debian | Ubuntu | …
+  from: { version: string; codename: string };
+  to: { version: string; codename: string; name: string } | null;   // null: target not determined
+  check_only: boolean;
+  ready: boolean;                                // no check reported an error
+  phase: string;                                 // checks, prepare, switch sources, upgrade, download, offline upgrade, reboot, verify, done
+  error: string | null;                          // why the upgrade failed (blocked checks: see checks)
+  checks: { name: string; status: "ok" | "warning" | "error"; message: string }[];   // error = blocks the upgrade
+  repos: ReleaseRepo[];
+  upgraded: boolean;
+  rebooted: boolean;
+  boot_id: string;
+}
+export interface ReleaseRepo {
+  name: string;          // host (apt) or repository id (dnf)
+  file: string;          // sources file (apt)
+  uri: string; suite: string; new_suite: string;
+  official: boolean;     // distribution's own repository
+  affected: boolean;     // depends on the release (tested for the target)
+  available: boolean;    // exists for the target release
+  error: string | null;
+}
 export interface AutoremoveData { pkg_mgr: string; removed: string[]; remaining: number }
 export interface RebootData { rebooted: boolean; reboot_required: boolean; boot_id_before: string; boot_id_after: string; elapsed_seconds: number | null }
 export interface LogAnalysisFinding { severity: "info" | "warning" | "critical"; title: string; description: string; evidence: string[]; recommendation: string }
@@ -403,7 +432,7 @@ export interface Group {
 }
 export interface GroupInput { name: string; description?: string; server_ids?: number[] }  // PUT: omitted server_ids keep members
 // GET/POST /api/groups, GET/PUT/DELETE /api/groups/:id (deleting removes the group from task targets)
-// POST /api/groups/:id/run  body { task_ids?: number[] } -> { queued: number; servers: number }
+// POST /api/groups/:id/run  body { task_ids?: number[]; overrides?: RunOverrides } -> { queued: number; servers: number }
 //      without task_ids: all enabled monitoring tasks on every enabled member (where they apply)
 
 // ---------- LLM (log analysis) ----------
@@ -596,6 +625,8 @@ export type NetEvent =
   of at least 50 analyzed requests.
 * Capabilities: data and failed runs of task kinds the server does not support (according
   to its latest detected `capabilities`, e.g. nginx removed) are ignored.
+* Upgrade to next release (`release_upgrade`, subject `check`): the latest check-only run
+  found errors that block the upgrade (warning).
 * After an "Update server" run that needs a reboot, a warning (`upgrade`) is shown until
   `os_info` reports a different `boot_id`.
 

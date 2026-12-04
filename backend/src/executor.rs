@@ -146,6 +146,13 @@ impl Executor {
         let outcome = runner.run_playbook(playbook, &target, &params, timeout).await?;
         if !outcome.success {
             let err = outcome.error.clone().unwrap_or_else(|| "unknown error".into());
+            // e.g. the check report of a stopped release upgrade: kept with the failed run
+            if let Some(data) = outcome.result.clone().filter(|_| kind.keeps_result_on_failure()) {
+                match kind.normalize_output(data) {
+                    Ok(d) => self.store_result(server.id, task.id, run_id, kind, &d).await?,
+                    Err(e) => tracing::warn!(run = run_id, "result of the failed run not stored: {e}"),
+                }
+            }
             return Ok((outcome.output, Err((outcome.unreachable, err))));
         }
         let raw = outcome.result.clone().unwrap_or(Value::Null);
@@ -162,6 +169,10 @@ impl Executor {
         self.store_result(server.id, task.id, run_id, kind, &data).await?;
         match kind {
             TaskKind::Upgrade => self.refresh(server, &[TaskKind::Updates, TaskKind::Packages, TaskKind::OsInfo]).await,
+            // new release: version, packages and updates changed
+            TaskKind::ReleaseUpgrade if data.get("upgraded") == Some(&Value::Bool(true)) => {
+                self.refresh(server, &[TaskKind::OsInfo, TaskKind::Updates, TaskKind::Packages]).await
+            }
             TaskKind::Autoremove => self.refresh(server, &[TaskKind::Updates, TaskKind::Packages]).await,
             TaskKind::Cleanup => self.refresh(server, &[TaskKind::Disk]).await,
             // new boot id clears the "reboot required" warning

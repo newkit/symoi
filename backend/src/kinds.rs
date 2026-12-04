@@ -30,6 +30,8 @@ pub enum TaskKind {
     Autoremove,
     Cleanup,
     Reboot,
+    /// upgrade to the next distribution release (Fedora N+1, Debian / Ubuntu next codename)
+    ReleaseUpgrade,
     LogAnalysis,
     /// user-written playbook (tasks.playbook), any JSON object as result
     Custom,
@@ -48,7 +50,7 @@ pub enum TaskGroup {
 }
 
 impl TaskKind {
-    pub const ALL: [TaskKind; 25] = [
+    pub const ALL: [TaskKind; 26] = [
         TaskKind::Cpu,
         TaskKind::Memory,
         TaskKind::IoPressure,
@@ -72,6 +74,7 @@ impl TaskKind {
         TaskKind::Autoremove,
         TaskKind::Cleanup,
         TaskKind::Reboot,
+        TaskKind::ReleaseUpgrade,
         TaskKind::LogAnalysis,
         TaskKind::Custom,
     ];
@@ -101,6 +104,7 @@ impl TaskKind {
             TaskKind::Upgrade => "upgrade",
             TaskKind::Autoremove => "autoremove",
             TaskKind::Reboot => "reboot",
+            TaskKind::ReleaseUpgrade => "release_upgrade",
             TaskKind::LogAnalysis => "log_analysis",
             TaskKind::Custom => "custom",
         }
@@ -129,7 +133,9 @@ impl TaskKind {
 
     pub fn group(&self) -> TaskGroup {
         match self {
-            TaskKind::Upgrade | TaskKind::Autoremove | TaskKind::Cleanup | TaskKind::Reboot => TaskGroup::Maintenance,
+            TaskKind::Upgrade | TaskKind::Autoremove | TaskKind::Cleanup | TaskKind::Reboot | TaskKind::ReleaseUpgrade => {
+                TaskGroup::Maintenance
+            }
             TaskKind::LogAnalysis => TaskGroup::Analyze,
             _ => TaskGroup::Monitoring,
         }
@@ -161,6 +167,7 @@ impl TaskKind {
             | TaskKind::NetIo
             | TaskKind::Updates
             | TaskKind::Upgrade
+            | TaskKind::ReleaseUpgrade
             | TaskKind::Autoremove
             | TaskKind::Cleanup => Requirement::Linux,
             TaskKind::Containers => Requirement::Any(&["docker", "podman"]),
@@ -196,6 +203,8 @@ impl TaskKind {
             TaskKind::Proxmox => Some(std::time::Duration::from_secs(600)),
             // waits for the server to come back (reboot_timeout_seconds <= 1800)
             TaskKind::Reboot => Some(std::time::Duration::from_secs(2100)),
+            // updates, download, upgrade and (Fedora: offline upgrade) reboots
+            TaskKind::ReleaseUpgrade => Some(std::time::Duration::from_secs(3 * 3600)),
             _ => None,
         }
     }
@@ -238,6 +247,7 @@ impl TaskKind {
             TaskKind::Upgrade => "Update server",
             TaskKind::Autoremove => "Remove unneeded packages",
             TaskKind::Reboot => "Reboot server",
+            TaskKind::ReleaseUpgrade => "Upgrade to next release",
             TaskKind::LogAnalysis => "Log analysis (LLM)",
             TaskKind::Custom => "Custom playbook",
         }
@@ -266,6 +276,7 @@ impl TaskKind {
             TaskKind::Cleanup => "Clear the package manager cache (apt/dnf/yum/zypper), vacuum the systemd journal and delete old files in /tmp and /var/tmp. Changes the server! Needs sudo/become or root.",
             TaskKind::Logs => "Transfer log files and the systemd journal, store and analyze them for errors and warnings.",
             TaskKind::Autoremove => "Remove packages that are no longer needed (apt/dnf autoremove, zypper unneeded packages). Changes the server! Needs sudo/become or root.",
+            TaskKind::ReleaseUpgrade => "Upgrade to the next distribution release (Fedora N → N+1, Debian e.g. bookworm → trixie, Ubuntu via do-release-upgrade). Checks first and changes nothing if a check fails – e.g. a third-party repository that does not exist for the new release. Check only by default; switch it off in the run dialog to upgrade. Changes the server and reboots it! Needs sudo/become or root. Not for Proxmox VE / Backup Server.",
             TaskKind::Reboot => "Reboot the server and wait until it is back. Changes the server! Needs sudo/become or root. Optionally only if a reboot is required (e.g. after a kernel update).",
             TaskKind::LogAnalysis => "Let the configured LLM (Settings) analyze the log files collected in a period for suspicious or erroneous behavior. Uses already collected logs – no connection to the server; log lines are sent to the LLM provider.",
             TaskKind::Custom => "Your own Ansible playbook. It must write a JSON object to {{ output_file }} on the controller (copy with delegate_to: localhost); optional keys \"status\" (ok / warning / critical) and \"message\" set the server status.",
@@ -347,6 +358,16 @@ impl TaskKind {
                 ParamSpec::new("reboot_timeout_seconds", "Wait for the server (seconds)", ParamType::Number, json!(900),
                     "How long to wait for the server to come back (60–1800)."),
             ],
+            TaskKind::ReleaseUpgrade => vec![
+                ParamSpec::new("check_only", "Check only", ParamType::Boolean, json!(true),
+                    "Only run the checks and report – change nothing. Switched off, the upgrade starts after the checks if none of them reports an error. Can be switched per run in the run dialog."),
+                ParamSpec::new("target_release", "Target release", ParamType::String, json!(""),
+                    "Empty = the next release. Fedora: a version up to two releases ahead (e.g. 45); Debian: only the next release (e.g. trixie); Ubuntu: always the next release offered."),
+                ParamSpec::new("allow_unreleased", "Allow unreleased target", ParamType::Boolean, json!(false),
+                    "Also upgrade to a release that is not released yet (Fedora beta / branched, Debian testing)."),
+                ParamSpec::new("min_free_gb", "Minimum free space (GB)", ParamType::Number, json!(5),
+                    "Free space needed on / and /var (1–100)."),
+            ],
             TaskKind::LogAnalysis => vec![
                 ParamSpec::new("period_hours", "Period (hours)", ParamType::Number, json!(24),
                     "Analyze the log files collected in the last N hours (1–720)."),
@@ -420,6 +441,7 @@ impl TaskKind {
             TaskKind::Upgrade => norm::<UpgradeData>(v),
             TaskKind::Autoremove => norm::<AutoremoveData>(v),
             TaskKind::Reboot => norm::<RebootData>(v),
+            TaskKind::ReleaseUpgrade => norm::<ReleaseUpgradeData>(v),
             TaskKind::LogAnalysis => norm::<LogAnalysisData>(v),
             TaskKind::Custom => norm::<CustomData>(v),
         }
@@ -428,6 +450,18 @@ impl TaskKind {
 
 fn validate_value(key: &str, v: &Value) -> Result<(), String> {
     match key {
+        "target_release" => {
+            // a version (45) or a codename (trixie); passed to the server
+            let s = v.as_str().unwrap_or_default();
+            if s.len() > 32 || !s.chars().all(|c| c.is_ascii_alphanumeric() || c == '.') {
+                return Err("target_release must be a version (e.g. 45) or a codename (e.g. trixie)".into());
+            }
+        }
+        "min_free_gb" => {
+            if !(1.0..=100.0).contains(&v.as_f64().unwrap_or(0.0)) {
+                return Err("min_free_gb must be between 1 and 100".into());
+            }
+        }
         "target_host" => {
             let s = v.as_str().unwrap_or_default();
             let ok = !s.is_empty()
@@ -849,6 +883,85 @@ pub struct AutoremoveData {
     pub removed: Vec<String>,
     /// Packages still reported as unneeded afterwards.
     pub remaining: usize,
+}
+
+/// Output of release_upgrade.yml: the check report and the outcome.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ReleaseUpgradeData {
+    pub distribution: String,
+    pub from: ReleaseVersion,
+    /// None when the target could not be determined
+    pub to: Option<ReleaseTarget>,
+    pub check_only: bool,
+    /// No check reported an error.
+    pub ready: bool,
+    /// Last phase reached: checks, prepare, switch sources, upgrade, download,
+    /// offline upgrade, reboot, verify, done.
+    pub phase: String,
+    /// Why the upgrade failed (not set for failed checks: see `checks`).
+    pub error: Option<String>,
+    pub checks: Vec<ReleaseCheck>,
+    pub repos: Vec<ReleaseRepo>,
+    /// Upgraded and verified.
+    pub upgraded: bool,
+    pub rebooted: bool,
+    pub boot_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ReleaseVersion {
+    pub version: String,
+    pub codename: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ReleaseTarget {
+    pub version: String,
+    pub codename: String,
+    /// "Debian 13 (trixie)"
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ReleaseCheck {
+    pub name: String,
+    /// ok | warning | error – an error blocks the upgrade
+    pub status: String,
+    pub message: String,
+}
+
+/// A repository and whether it exists for the target release.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ReleaseRepo {
+    /// host (apt) or repository id (dnf)
+    pub name: String,
+    /// sources file (apt)
+    pub file: String,
+    pub uri: String,
+    pub suite: String,
+    pub new_suite: String,
+    pub official: bool,
+    /// depends on the release (suite contains the codename / dnf third-party repository)
+    pub affected: bool,
+    pub available: bool,
+    pub error: Option<String>,
+}
+
+impl TaskKind {
+    /// Parameters a single run may override (the run dialog's switches);
+    /// all others come from the task.
+    pub fn run_overridable(&self) -> &'static [&'static str] {
+        match self {
+            TaskKind::ReleaseUpgrade => &["check_only"],
+            _ => &[],
+        }
+    }
+
+    /// The playbook's result is also stored when the run fails (the check
+    /// report of a stopped release upgrade).
+    pub fn keeps_result_on_failure(&self) -> bool {
+        matches!(self, TaskKind::ReleaseUpgrade)
+    }
 }
 
 /// Output of reboot.yml.
@@ -1390,7 +1503,7 @@ mod tests {
         assert!(TaskKind::Upgrade.is_action());
         assert_eq!(TaskKind::Upgrade.category(), "maintenance");
         assert!(!TaskKind::Upgrade.seed_periodic());
-        let maintenance = [TaskKind::Upgrade, TaskKind::Autoremove, TaskKind::Cleanup, TaskKind::Reboot];
+        let maintenance = [TaskKind::Upgrade, TaskKind::Autoremove, TaskKind::Cleanup, TaskKind::Reboot, TaskKind::ReleaseUpgrade];
         assert!(maintenance.iter().all(|k| k.is_action() && !k.seed_periodic()));
         assert!(TaskKind::ALL.iter().filter(|k| !maintenance.contains(k)).all(|k| !k.is_action()));
         assert_eq!(
@@ -1401,6 +1514,30 @@ mod tests {
         let out = json!({"pkg_mgr": "apt", "upgraded": [{"name": "bash", "version": "5.2", "repo": "x"}],
                          "removed": [], "remaining": 0, "reboot_required": true, "rebooted": false, "boot_id": "b"});
         assert!(TaskKind::Upgrade.normalize_output(out).is_ok());
+    }
+
+    #[test]
+    fn release_upgrade_checks_by_default() {
+        let k = TaskKind::ReleaseUpgrade;
+        assert!(k.is_action() && !k.seed_periodic() && k.keeps_result_on_failure());
+        assert_eq!(k.requires(), Requirement::Linux);
+        assert!(k.timeout().unwrap() >= std::time::Duration::from_secs(3 * 3600));
+        assert_eq!(
+            k.sanitize_params(&Value::Null).unwrap(),
+            json!({"check_only": true, "target_release": "", "allow_unreleased": false, "min_free_gb": 5})
+        );
+        assert_eq!(k.run_overridable(), &["check_only"]);
+        assert!(TaskKind::ALL.iter().filter(|x| **x != k).all(|x| x.run_overridable().is_empty() && !x.keeps_result_on_failure()));
+        // target_release is passed to the server: version or codename only
+        assert!(k.sanitize_params(&json!({"target_release": "trixie"})).is_ok());
+        assert!(k.sanitize_params(&json!({"target_release": "45"})).is_ok());
+        assert!(k.sanitize_params(&json!({"target_release": "x; rm -rf /"})).is_err());
+        assert!(k.sanitize_params(&json!({"min_free_gb": 0})).is_err());
+        // a real check report (Fedora 43 -> 44, not ready)
+        let out: Value = serde_json::from_str(r#"{"distribution": "Fedora", "from": {"version": "43", "codename": ""}, "to": {"version": "44", "codename": "", "name": "Fedora 44"}, "check_only": true, "ready": false, "phase": "checks", "error": null, "checks": [{"name": "privileges", "status": "error", "message": "needs root privileges \u2013 enable \"use sudo\" for this server (or log in as root)"}, {"name": "distribution", "status": "ok", "message": "Fedora 43"}, {"name": "target release", "status": "ok", "message": "Fedora 43 \u2192 44"}, {"name": "free space /", "status": "error", "message": "4.2 GB free on / \u2013 at least 5 GB needed"}, {"name": "free space /boot", "status": "ok", "message": "707 MB free on /boot"}, {"name": "repositories", "status": "ok", "message": "2 third-party repositories available for Fedora 44"}], "repos": [{"name": "fedora", "file": "", "uri": "", "suite": "43", "new_suite": "44", "official": true, "affected": false, "available": true, "error": null}, {"name": "fedora-cisco-openh264", "file": "", "uri": "", "suite": "43", "new_suite": "44", "official": true, "affected": false, "available": true, "error": null}, {"name": "google-cloud-cli", "file": "", "uri": "", "suite": "43", "new_suite": "44", "official": false, "affected": true, "available": true, "error": null}, {"name": "netbird", "file": "", "uri": "", "suite": "43", "new_suite": "44", "official": false, "affected": true, "available": true, "error": null}, {"name": "updates", "file": "", "uri": "", "suite": "43", "new_suite": "44", "official": true, "affected": false, "available": true, "error": null}], "upgraded": false, "rebooted": false, "boot_id": "964b4bfc-df61-40e7-afb1-e751d2aa2d5f"}"#).unwrap();
+        let d: ReleaseUpgradeData = serde_json::from_value(k.normalize_output(out).unwrap()).unwrap();
+        assert!(d.check_only && !d.ready && d.to.unwrap().version == "44");
+        assert!(d.checks.iter().any(|c| c.name == "repositories" && c.status == "ok"));
     }
 
     #[test]

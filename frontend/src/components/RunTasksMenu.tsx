@@ -1,11 +1,11 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { AlertTriangle, ChevronDown, Play, Sparkles } from "lucide-react";
 import { api, errorMessage } from "../api/client";
 import type { Group, Server, Task, TaskKindInfo } from "../api/types";
 import { formatDuration } from "../lib/format";
 import { placeMenu, type Placement } from "../lib/popover";
-import { GROUP_ORDER, applicableTasks, defaultSelection, kindInfo, selectGroup, selectedActions, taskGroup } from "../lib/runSelection";
+import { GROUP_ORDER, applicableTasks, defaultSelection, effectiveActions, kindInfo, runOverrides, selectGroup, selectedActions, taskGroup } from "../lib/runSelection";
 import { ConfirmDialog } from "./Modal";
 import { useToast } from "./Toast";
 import { ErrorBox, Spinner } from "./ui";
@@ -20,6 +20,10 @@ function targetName(t: RunTarget): string {
 
 /** What a task that changes the server will do (for the confirmation). */
 function actionDescription(t: Task): string {
+  if (t.kind === "release_upgrade") {
+    const target = String(t.parameters.target_release ?? "").trim();
+    return `runs the checks first; only if none of them reports an error: upgrades to ${target ? `release ${target}` : "the next distribution release"} and reboots the server – make sure a backup or snapshot exists`;
+  }
   if (t.kind === "upgrade") {
     return `installs all outstanding package updates${t.parameters.autoremove === true ? ", removes unneeded packages" : ""}${
       t.parameters.reboot_if_required === true ? " and reboots if required" : ""
@@ -55,6 +59,8 @@ export function RunTasksMenu({ target, onQueued, compact = false }: { target: Ru
   const [error, setError] = useState<string | null>(null);
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [confirming, setConfirming] = useState(false);
+  // release upgrade: check only (report, change nothing) unless switched off for this run
+  const [checkOnly, setCheckOnly] = useState(true);
   const [running, setRunning] = useState(false);
 
   const servers = target.type === "server" ? [target.server] : target.servers.filter((s) => target.group.server_ids.includes(s.id));
@@ -72,6 +78,7 @@ export function RunTasksMenu({ target, onQueued, compact = false }: { target: Ru
         setTasks(mine);
         setKinds(k);
         setSelected(defaultSelection(mine, k));
+        setCheckOnly(true);
       })
       .catch((e) => !cancelled && setError(errorMessage(e)));
     return () => {
@@ -129,7 +136,8 @@ export function RunTasksMenu({ target, onQueued, compact = false }: { target: Ru
     () => GROUP_ORDER.map((g) => ({ ...g, tasks: (tasks ?? []).filter((t) => taskGroup(t, kinds) === g.id) })).filter((g) => g.tasks.length > 0),
     [tasks, kinds],
   );
-  const actions = tasks ? selectedActions(tasks, kinds, selected) : [];
+  const actions = tasks ? effectiveActions(selectedActions(tasks, kinds, selected), checkOnly) : [];
+  const overrides = tasks ? runOverrides(tasks, selected, checkOnly) : undefined;
   const analyzing = (tasks ?? []).some((t) => selected.has(t.id) && taskGroup(t, kinds) === "analyze");
 
   const toggle = (id: number) =>
@@ -145,10 +153,10 @@ export function RunTasksMenu({ target, onQueued, compact = false }: { target: Ru
     try {
       const ids = [...selected];
       if (target.type === "server") {
-        const r = await api.runServer(target.server.id, ids);
+        const r = await api.runServer(target.server.id, ids, overrides);
         toast.success(`Queued ${r.queued} task run${r.queued === 1 ? "" : "s"}${r.queued < ids.length ? " (others are already running)" : ""}`);
       } else {
-        const r = await api.runGroup(target.group.id, ids);
+        const r = await api.runGroup(target.group.id, ids, overrides);
         toast.success(`Queued ${r.queued} task run${r.queued === 1 ? "" : "s"} on ${r.servers} server${r.servers === 1 ? "" : "s"}`);
       }
       setConfirming(false);
@@ -226,18 +234,33 @@ export function RunTasksMenu({ target, onQueued, compact = false }: { target: Ru
                       {g.label} <span className="font-normal normal-case tracking-normal">– {g.hint}</span>
                     </legend>
                     {g.tasks.map((t) => (
-                      <label key={t.id} className="flex cursor-pointer items-start gap-2 rounded px-1 py-1 hover:bg-zinc-50 dark:hover:bg-zinc-800/60">
-                        <input type="checkbox" className="mt-0.5" checked={selected.has(t.id)} onChange={() => toggle(t.id)} />
-                        <span className="min-w-0 flex-1">
-                          <span className="flex items-center gap-1">
-                            {kindInfo(t, kinds)?.changes_server && <AlertTriangle className="size-3.5 shrink-0 text-amber-500" aria-label="changes the server" />}
-                            {g.id === "analyze" && <Sparkles className="size-3.5 shrink-0 text-violet-500" aria-label="LLM analysis" />}
-                            <span className="truncate">{t.name}</span>
-                            {!t.enabled && <span className="rounded bg-zinc-200 px-1 text-[10px] uppercase text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400">disabled</span>}
+                      <Fragment key={t.id}>
+                        <label className="flex cursor-pointer items-start gap-2 rounded px-1 py-1 hover:bg-zinc-50 dark:hover:bg-zinc-800/60">
+                          <input type="checkbox" className="mt-0.5" checked={selected.has(t.id)} onChange={() => toggle(t.id)} />
+                          <span className="min-w-0 flex-1">
+                            <span className="flex items-center gap-1">
+                              {kindInfo(t, kinds)?.changes_server && <AlertTriangle className="size-3.5 shrink-0 text-amber-500" aria-label="changes the server" />}
+                              {g.id === "analyze" && <Sparkles className="size-3.5 shrink-0 text-violet-500" aria-label="LLM analysis" />}
+                              <span className="truncate">{t.name}</span>
+                              {!t.enabled && <span className="rounded bg-zinc-200 px-1 text-[10px] uppercase text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400">disabled</span>}
+                            </span>
+                            <span className="block text-xs text-zinc-500">{t.periodic ? `every ${formatDuration(t.effective_interval_seconds)}` : "manual only"}</span>
                           </span>
-                          <span className="block text-xs text-zinc-500">{t.periodic ? `every ${formatDuration(t.effective_interval_seconds)}` : "manual only"}</span>
-                        </span>
-                      </label>
+                        </label>
+                        {t.kind === "release_upgrade" && selected.has(t.id) && (
+                          <div className="mb-1 ml-7 rounded border border-zinc-200 px-2 py-1.5 text-xs dark:border-zinc-700">
+                            <label className="flex cursor-pointer items-center gap-2 font-medium">
+                              <input type="checkbox" checked={checkOnly} onChange={(e) => setCheckOnly(e.target.checked)} />
+                              Check only
+                            </label>
+                            <p className={`mt-0.5 ${checkOnly ? "text-zinc-500" : "font-medium text-amber-700 dark:text-amber-400"}`}>
+                              {checkOnly
+                                ? "Reports whether the server can be upgraded – changes nothing."
+                                : "Checks first; if no check fails, upgrades to the next release and reboots."}
+                            </p>
+                          </div>
+                        )}
+                      </Fragment>
                     ))}
                   </fieldset>
                 ))}

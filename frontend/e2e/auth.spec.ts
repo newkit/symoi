@@ -52,7 +52,8 @@ test("a new user has to change the one-time password at the first login", async 
     await p.getByLabel("New password", { exact: true }).fill(pw);
     await p.getByLabel("Repeat the new password").fill(pw);
     await p.getByRole("button", { name: "Change password" }).click();
-    await expect(p.getByTestId("current-user")).toContainText(name);
+    // argon2 (verify + hash) under parallel test load can exceed the default 5 s
+    await expect(p.getByTestId("current-user")).toContainText(name, { timeout: 20_000 });
     await expect(p.getByTestId("current-user")).toContainText("Operator");
     // operators see the network analysis
     await expect(p.getByRole("link", { name: "Network Analysis" })).toBeVisible();

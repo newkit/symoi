@@ -1,0 +1,90 @@
+---
+# Status: systemd units – failed units of any type (services, timers, mounts,
+# sockets, …) and services that must be running (required_services). Reads
+# `systemctl list-units` (plain column output, also old systemd versions) and
+# `systemctl show` for the required units. No sudo needed.
+# Parameters: required_services – units that must be active (".service" may
+#             be omitted); ignore_units – failed units that are not reported
+#             (shell patterns, e.g. "dnf-makecache.*")
+# Output: {available, error, system_state, failed, required}
+- name: Collect systemd unit status
+  hosts: all
+  gather_facts: false
+  environment: "{{ symo_tool_env }}"
+  vars:
+    unit_types: [service, socket, timer, mount, automount, path, target, swap, slice, scope, device]
+    # a unit name without type suffix is a service
+    required_units: >-
+      {%- set ns = namespace(out=[]) -%}
+      {%- for u in required_services | default([]) | map('trim') | select -%}
+        {%- set ns.out = ns.out + [u if ('.' in u and (u.split('.') | last) in unit_types) else u ~ '.service'] -%}
+      {%- endfor -%}
+      {{ ns.out | unique | list }}
+    ignore_patterns: "{{ ignore_units | default([]) | map('trim') | select | list }}"
+  tasks:
+    - name: Overall state (running, degraded, …)
+      ansible.builtin.command: systemctl is-system-running
+      register: system_state
+      changed_when: false
+      failed_when: false
+
+    - name: Failed units
+      ansible.builtin.command:
+        argv: [systemctl, list-units, --failed, --all, --no-legend, --plain, --no-pager, --full]
+      register: failed_units
+      changed_when: false
+      failed_when: false
+      when: system_state.rc != 127 and 'not found' not in (system_state.msg | default(''))
+
+    - name: State of the required units
+      ansible.builtin.command:
+        argv: "{{ ['systemctl', 'show', '--no-pager', '-p', 'Id,LoadState,ActiveState,SubState,UnitFileState,Description,Result'] + required_units }}"
+      register: required_show
+      changed_when: false
+      failed_when: false
+      when: required_units | length > 0 and failed_units is not skipped
+
+    - name: Build result
+      ansible.builtin.set_fact:
+        symo_result: >-
+          {%- set available = failed_units is not skipped and failed_units.rc == 0 -%}
+          {%- set ns = namespace(failed=[], required=[]) -%}
+          {%- if available -%}
+            {#- UNIT LOAD ACTIVE SUB DESCRIPTION -#}
+            {%- for line in failed_units.stdout_lines if line | trim -%}
+              {%- set f = (line | trim).split(None, 4) -%}
+              {%- if f | length >= 4 -%}
+                {%- set ign = namespace(v=false) -%}
+                {%- for p in ignore_patterns if f[0] is match('^' ~ (p | regex_escape | replace('\\*', '.*') | replace('\\?', '.')) ~ '$') -%}
+                  {%- set ign.v = true -%}
+                {%- endfor -%}
+                {%- set ns.failed = ns.failed + [{'unit': f[0], 'load': f[1], 'active': f[2], 'sub': f[3],
+                     'description': f[4] if f | length > 4 else '', 'ignored': ign.v}] -%}
+              {%- endif -%}
+            {%- endfor -%}
+            {#- systemctl show: one block of Key=value lines per unit, in the order given -#}
+            {%- if required_show is not skipped and required_show.stdout is defined -%}
+              {%- for block in required_show.stdout.split('\n\n') if block | trim -%}
+                {%- set kv = {} -%}
+                {%- for l in block.splitlines() if '=' in l -%}
+                  {%- set _ = kv.update({l.split('=', 1)[0]: l.split('=', 1)[1]}) -%}
+                {%- endfor -%}
+                {%- set ns.required = ns.required + [{'unit': kv.get('Id', ''), 'load': kv.get('LoadState', ''),
+                     'active': kv.get('ActiveState', ''), 'sub': kv.get('SubState', ''),
+                     'enabled': kv.get('UnitFileState', '') or none, 'result': kv.get('Result', '') or none,
+                     'description': kv.get('Description', '')}] -%}
+              {%- endfor -%}
+            {%- endif -%}
+          {%- endif -%}
+          {{ {'available': available,
+              'error': none if available else ('systemd not found (no systemctl)' if failed_units is skipped
+                       else ((failed_units.stderr | default('')) | trim | truncate(300) or 'systemctl failed')),
+              'system_state': (system_state.stdout | default('') | trim) or none,
+              'failed': ns.failed, 'required': ns.required} }}
+
+    - name: Write result
+      ansible.builtin.copy:
+        content: "{{ symo_result | to_json }}"
+        dest: "{{ output_file }}"
+        mode: "0600"
+      delegate_to: localhost

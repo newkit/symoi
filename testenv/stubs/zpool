@@ -1,0 +1,4 @@
+#!/bin/sh
+# stub: ZFS zpool list -H -p (tab separated): one healthy, one degraded pool
+printf 'rpool\tONLINE\t1000000000000\t420000000000\t580000000000\t42\t10\n'
+printf 'tank\tDEGRADED\t8000000000000\t7400000000000\t600000000000\t92\t-\n'

@@ -154,6 +154,8 @@ Every kind has:
 | | `libvirt` | VMs, storage pools, networks | libvirt |
 | | `lxc` | LXC / LXD / Incus containers | lxc |
 | | `lvm` | VGs, PVs, LVs, thin pools, snapshots | lvm |
+| | `services` | failed systemd units, required services | linux |
+| | `disk_health` | SMART / NVMe, md RAID, ZFS pools | linux |
 | | `proxmox` | quorum, nodes, guests, storages, backup jobs, PBS storages | proxmox |
 | | `pbs` | datastores (usage, estimated full), GC, verify / sync / prune jobs, backup groups, failed tasks | pbs |
 | | `backup_coverage` | every guest in a backup job has a recent backup on a monitored PBS (stored data only, no connection) | proxmox |
@@ -373,6 +375,8 @@ Status per plan:
 | Plan | Status |
 |---|---|
 | [12.1 User accounts, login and roles](#121-user-accounts-login-and-roles) | done (0.0.38) |
+| [12.5 Failed systemd services and disk health](#125-failed-systemd-services-and-disk-health) | done (0.0.39) |
+| [12.6 Notifications](#126-notifications) | planned – next |
 | [12.2 CVE check with a saved severity filter](#122-cve-check-with-a-saved-severity-filter) | planned |
 | [12.3 Console button (ssh / mosh)](#123-console-button-ssh--mosh) | planned – needs 12.1 |
 | [12.4 Network devices, LLDP topology (Lenovo, FS)](#124-network-devices-and-lldp-topology) | planned – open questions |
@@ -632,4 +636,23 @@ to the CLI).
 3. Add discovered devices automatically, or only propose them?
 4. Is SNMP allowed as an addition (cheaper polling of counters), or CLI
    only?
+
+### 12.5 Failed systemd services and disk health
+
+**Implemented in 0.0.39:** the task kinds `services` (`services.yml`: failed
+units, required services, ignore patterns) and `disk_health` (`disk_health.yml`:
+smartctl JSON, `/proc/mdstat`, `zpool list`; temperature thresholds as task
+parameters), their status rules (§ status in `docs/API.md`), the tabs
+"Services" and "Disk health", stubs `testenv/stubs/{systemctl,smartctl,zpool}`
+and the mdstat fixture, playbook tests (stub and localhost), the
+templating regression test for unit descriptions, unit tests of the status
+rules and the parameter validation, vitest `lib/diskHealth.test.ts`.
+
+### 12.6 Notifications
+
+A backend feature (not a task kind): channels (email via SMTP, webhook, ntfy,
+gotify) with a minimum severity, recovery messages, a repeat interval, quiet
+hours, a test button and a delivery log. A notifier loop compares the status
+per server with the last notified state (debounced) and sends changes.
+Configured by admins under Settings.
 

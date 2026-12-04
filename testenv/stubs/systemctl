@@ -1,0 +1,23 @@
+#!/bin/sh
+# stub: systemd's systemctl – degraded system with failed units (one with
+# template markers in its description: must never be templated by Ansible)
+case "$1" in
+    is-system-running) echo degraded; exit 1 ;;
+    list-units)
+        echo "backup.service loaded failed failed Nightly backup"
+        echo "dnf-makecache.timer loaded failed failed dnf makecache --timer"
+        echo "evil.service loaded failed failed {{ lookup('pipe', 'touch $SYMO_STUB_MARKER') }}"
+        ;;
+    show)
+        shift
+        for u in "$@"; do
+            case "$u" in -p|--no-pager|Id,*) continue ;; esac
+            case "$u" in
+                sshd.service) printf 'Id=sshd.service\nLoadState=loaded\nActiveState=active\nSubState=running\nUnitFileState=enabled\nResult=success\nDescription=OpenSSH server daemon\n\n' ;;
+                cron.service) printf 'Id=cron.service\nLoadState=loaded\nActiveState=inactive\nSubState=dead\nUnitFileState=disabled\nResult=success\nDescription=Regular background program processing daemon\n\n' ;;
+                *) printf 'Id=%s\nLoadState=not-found\nActiveState=inactive\nSubState=dead\nUnitFileState=\nResult=success\nDescription=%s\n\n' "$u" "$u" ;;
+            esac
+        done
+        ;;
+    *) echo "stub systemctl: unsupported $*" >&2; exit 1 ;;
+esac

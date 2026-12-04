@@ -1,0 +1,24 @@
+#!/bin/sh
+# stub: smartmontools smartctl (JSON) – an ATA disk with reallocated and
+# pending sectors, a healthy NVMe SSD, a virtual disk without SMART
+case "$*" in
+    "--scan-open -j")
+        echo '{"devices":[{"name":"/dev/sda","info_name":"/dev/sda [SAT]","type":"sat","protocol":"ATA"},{"name":"/dev/nvme0","info_name":"/dev/nvme0","type":"nvme","protocol":"NVMe"},{"name":"/dev/vda","info_name":"/dev/vda","type":"scsi","protocol":"SCSI"},{"name":"/dev/bus/0","info_name":"/dev/bus/0 [megaraid_disk_00]","type":"megaraid,0","protocol":"SCSI"},{"name":"/dev/bus/0","info_name":"/dev/bus/0 [megaraid_disk_01]","type":"megaraid,1","protocol":"SCSI"}]}'
+        ;;
+    "-a -j -d sat /dev/sda")
+        echo '{"smartctl":{"exit_status":64,"messages":[]},"device":{"name":"/dev/sda","protocol":"ATA"},"model_name":"WDC WD40EFRX","serial_number":"WD-123","user_capacity":{"bytes":4000787030016},"smart_support":{"available":true,"enabled":true},"smart_status":{"passed":true},"temperature":{"current":58},"power_on_time":{"hours":41234},"ata_smart_attributes":{"table":[{"id":5,"name":"Reallocated_Sector_Ct","raw":{"value":8}},{"id":197,"name":"Current_Pending_Sector","raw":{"value":2}},{"id":198,"name":"Offline_Uncorrectable","raw":{"value":0}},{"id":199,"name":"UDMA_CRC_Error_Count","raw":{"value":0}}]}}'
+        exit 64
+        ;;
+    "-a -j -d nvme /dev/nvme0")
+        echo '{"smartctl":{"exit_status":0},"device":{"name":"/dev/nvme0","protocol":"NVMe"},"model_name":"Samsung SSD 980 PRO","serial_number":"S5GX","nvme_total_capacity":1000204886016,"smart_status":{"passed":true},"temperature":{"current":38},"power_on_time":{"hours":1200},"nvme_smart_health_information_log":{"critical_warning":0,"temperature":38,"available_spare":100,"available_spare_threshold":10,"percentage_used":3,"media_errors":0}}'
+        ;;
+    "-a -j -d scsi /dev/vda")
+        echo '{"smartctl":{"exit_status":4,"messages":[{"string":"/dev/vda: Unable to detect device type","severity":"error"}]},"device":{"name":"/dev/vda","protocol":"SCSI"}}'
+        exit 4
+        ;;
+    "-a -j -d megaraid,0 /dev/bus/0"|"-a -j -d megaraid,1 /dev/bus/0")
+        # two disks behind a hardware RAID controller share the device name
+        echo '{"smartctl":{"exit_status":0},"device":{"name":"/dev/bus/0","protocol":"SCSI"},"scsi_model_name":"ST4000NM0025","serial_number":"Z1Z'"${4#megaraid,}"'","user_capacity":{"bytes":4000787030016},"smart_support":{"available":true},"smart_status":{"passed":true},"temperature":{"current":30},"scsi_grown_defect_list":0}'
+        ;;
+    *) echo "stub smartctl: unsupported $*" >&2; exit 1 ;;
+esac

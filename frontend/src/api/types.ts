@@ -5,6 +5,7 @@ export type TaskKind =
   | "network" | "net_io"
   | "os_info" | "packages" | "updates" | "logs"              // status
   | "containers" | "libvirt" | "lxc" | "lvm"
+  | "services" | "disk_health"                              // systemd units; SMART, RAID, ZFS (linux)
   | "proxmox" | "pfsense" | "opnsense" | "webserver"         // only on servers with that capability
   | "pbs" | "backup_coverage"
   | "upgrade" | "autoremove" | "cleanup" | "reboot" | "release_upgrade"   // maintenance: changes the server
@@ -234,6 +235,31 @@ export interface LvmLv {
   pool: string | null; origin: string | null; attr: string;
 }
 export interface LvmData { available: boolean; version: string | null; error: string | null; vgs: LvmVg[]; pvs: LvmPv[]; lvs: LvmLv[] }
+// systemd units (services.yml)
+export interface FailedUnit { unit: string; load: string; active: string; sub: string; description: string; ignored: boolean }
+export interface RequiredUnit {
+  unit: string; load: string;      // loaded | not-found | masked | …
+  active: string; sub: string; enabled: string | null; result: string | null; description: string;
+}
+export interface ServicesData { available: boolean; error: string | null; system_state: string | null; failed: FailedUnit[]; required: RequiredUnit[] }
+// disk health (disk_health.yml): SMART / NVMe, software RAID, ZFS
+export interface SmartDisk {
+  name: string;                    // unique; "/dev/bus/0 [megaraid_disk_00]" for disks behind a RAID controller
+  device_type: string | null;      // smartctl -d type: sat, nvme, megaraid,0, …
+  protocol: string | null; model: string | null; serial: string | null; capacity_bytes: number | null;
+  smart_available: boolean; passed: boolean | null; temperature_c: number | null; power_on_hours: number | null;
+  reallocated: number | null; pending: number | null; offline_uncorrectable: number | null; crc_errors: number | null;
+  nvme_critical_warning: number | null; percentage_used: number | null; available_spare: number | null;
+  available_spare_threshold: number | null; media_errors: number | null; grown_defects: number | null;
+  error: string | null;            // why there is no SMART data
+}
+export interface MdArray {
+  name: string; state: string; level: string | null; devices: string[]; failed_devices: string[];
+  raid_disks: number | null; active_disks: number | null; status: string | null; degraded: boolean;
+  sync_action: string | null; sync_progress: number | null;
+}
+export interface ZPool { name: string; health: string; size_bytes: number; alloc_bytes: number; free_bytes: number; capacity_percent: number; fragmentation_percent: number | null }
+export interface DiskHealthData { smartctl: boolean; error: string | null; temp_warn_c: number; temp_crit_c: number; disks: SmartDisk[]; md: MdArray[]; zpools: ZPool[] }
 // LXC system containers: classic LXC, LXD, Incus
 export interface LxcContainer {
   name: string; type: "container" | "vm"; state: string;   // running | stopped | frozen | …

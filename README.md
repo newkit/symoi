@@ -18,6 +18,8 @@ in a web UI with a green / yellow / red status per server.
 | Status | Docker/Podman containers: state, health check, exit code, CPU, memory | `containers.yml` |
 | Status | libvirt virtual machines (state, vCPUs, memory, autostart), storage pools, networks | `libvirt.yml` |
 | Status | LXC system containers (classic LXC, LXD, Incus): state, autostart, IPv4, memory, CPU time | `lxc.yml` |
+| Status | Systemd: failed units (services, timers, mounts, …) and required services that must be running | `services.yml` |
+| Status | Disk health: SMART / NVMe (smartctl), Linux software RAID (`/proc/mdstat`), ZFS pools | `disk_health.yml` |
 | Status | LVM: volume groups, physical volumes (missing), logical volumes (state, health), thin pool / snapshot usage | `lvm.yml` |
 | Status | Proxmox VE: quorum, nodes, VMs/containers, storages, last backup jobs (`pvesh`) | `proxmox.yml` |
 | Status | Proxmox Backup Server: datastores (usage, estimated full date), garbage collection, verify/sync/prune jobs, backup groups (age, verification), failed backup tasks | `pbs.yml` |
@@ -443,6 +445,23 @@ snapshot first.
 
 All tables of the server view (filesystems, disk IO, interfaces, containers, VMs, pools,
 packages, Proxmox, gateways, certificates, …) can be sorted by clicking a column header.
+
+### Systemd services and disk health
+
+*Systemd services* reads `systemctl list-units --failed` and `systemctl show` (no sudo needed).
+Every failed unit is a warning unless it matches a pattern in "Ignore failed units"
+(e.g. `dnf-makecache.*`). Units listed under "Required services" (`.service` may be omitted) are
+critical when they are not installed, masked or not active.
+
+*Disk health* (hourly) reads `smartctl -a -j` for every disk `smartctl --scan-open` finds
+(smartmontools 7 or newer, needs sudo/become), `/proc/mdstat` and `zpool list`. Critical:
+SMART failed, NVMe critical warning, pending / uncorrectable sectors, spare at or below the
+threshold, endurance used up, temperature above the critical threshold (default 65 °C),
+degraded md array, ZFS pool not ONLINE or above the disk critical threshold. Warning:
+reallocated sectors, media errors, grown defects, CRC errors (often the cable), ≥ 90 %
+endurance used, temperature above the warning threshold (default 55 °C), a running RAID
+resync / recovery, pool capacity above the disk warning threshold. Virtual disks without SMART
+are listed with the reason and are not an issue.
 
 ### LVM and LXC
 

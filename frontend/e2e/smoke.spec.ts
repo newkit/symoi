@@ -107,3 +107,31 @@ test("backup coverage in the Proxmox VE tab", async ({ page }) => {
   await page.screenshot({ path: "test-results/backup-coverage.png", fullPage: true });
   expect(errors).toEqual([]);
 });
+
+test("Services and Disk health tabs on a Linux server", async ({ page }) => {
+  const errors = watchErrors(page);
+  const linux = (await servers(page)).find((s) => s.capabilities?.includes("linux"));
+  test.skip(!linux, "no server with the linux capability");
+  const st = await status(page, linux!.id);
+  await page.goto(`/servers/${linux!.id}`);
+  await page.getByRole("tab", { name: "Services" }).click();
+  await expect(page).toHaveURL(/tab=services/);
+  const sv = st.latest.services?.data;
+  if (!sv) await expect(page.getByText("No service data collected yet")).toBeVisible();
+  else if (!sv.available) await expect(page.getByText("systemd is not used on this server")).toBeVisible();
+  else {
+    await expect(page.getByText(/^Failed units \(\d+\) · system/)).toBeVisible();
+    for (const u of sv.failed) await expect(page.getByRole("cell", { name: new RegExp(`^${u.unit.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`) }).first()).toBeVisible();
+  }
+  await page.getByRole("tab", { name: "Disk health" }).click();
+  await expect(page).toHaveURL(/tab=disk_health/);
+  const dh = st.latest.disk_health?.data;
+  if (!dh) await expect(page.getByText("No disk health data collected yet")).toBeVisible();
+  else {
+    await expect(page.getByText(new RegExp(`^Disks \\(${dh.disks.length}\\) · updated`))).toBeVisible();
+    if (dh.md.length) await expect(page.getByText(`Software RAID (${dh.md.length})`)).toBeVisible();
+    if (dh.zpools.length) await expect(page.getByText(`ZFS pools (${dh.zpools.length})`)).toBeVisible();
+  }
+  await page.screenshot({ path: "test-results/disk-health-tab.png", fullPage: true });
+  expect(errors).toEqual([]);
+});

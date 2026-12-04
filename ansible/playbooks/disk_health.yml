@@ -1,0 +1,149 @@
+---
+# Status: disk health – SMART / NVMe health of the physical disks
+# (smartctl from smartmontools >= 7 with JSON output), Linux software RAID
+# (/proc/mdstat) and ZFS pools (zpool list). smartctl needs sudo/become or
+# root; disks without SMART (virtual disks) are listed with the reason.
+# Parameters: temp_warn_c, temp_crit_c (disk temperature thresholds, echoed
+# in the result for the status rules)
+# Output: {smartctl, error, temp_warn_c, temp_crit_c, disks, md, zpools}
+- name: Collect disk health
+  hosts: all
+  gather_facts: false
+  environment: "{{ symo_tool_env }}"
+  become: "{{ use_become | default(false) | bool }}"
+  vars:
+    mdstat_path: "{{ symo_mdstat | default('/proc/mdstat') }}"
+  tasks:
+    - name: Find smartctl and zpool
+      ansible.builtin.shell: "command -v {{ item }}"
+      loop: [smartctl, zpool]
+      register: tools
+      changed_when: false
+      failed_when: false
+
+    - name: Disks smartctl can open
+      ansible.builtin.command:
+        argv: [smartctl, --scan-open, -j]
+      register: scan
+      changed_when: false
+      failed_when: false
+      when: tools.results[0].rc == 0
+
+    - name: SMART data per disk
+      ansible.builtin.command:
+        argv: [smartctl, -a, -j, -d, "{{ item.type | default('auto') }}", "{{ item.name }}"]
+      loop: "{{ (scan.stdout | default('{}') | from_json).devices | default([]) if scan is not skipped and scan.stdout | default('') | trim else [] }}"
+      loop_control:
+        label: "{{ item.name }}"
+      register: smart
+      changed_when: false
+      # the exit status is a bit mask of findings, the JSON tells the details
+      failed_when: false
+      timeout: 60
+
+    - name: Software RAID status
+      ansible.builtin.stat:
+        path: "{{ mdstat_path }}"
+      register: mdstat_file
+
+    - name: Read /proc/mdstat
+      ansible.builtin.slurp:
+        src: "{{ mdstat_path }}"
+      register: mdstat
+      when: mdstat_file.stat.exists
+
+    - name: ZFS pools
+      ansible.builtin.command:
+        argv: [zpool, list, -H, -p, -o, "name,health,size,alloc,free,cap,frag"]
+      register: zpools
+      changed_when: false
+      failed_when: false
+      when: tools.results[1].rc == 0
+
+    - name: Build result
+      ansible.builtin.set_fact:
+        symo_result: >-
+          {%- set ns = namespace(disks=[], md=[], pools=[]) -%}
+          {%- set scanned = smart.results | default([]) | map(attribute='item.name') | list -%}
+          {%- for r in smart.results | default([]) -%}
+            {%- set j = (r.stdout | from_json) if (r.stdout | default('') | trim).startswith('{') else {} -%}
+            {%- set attrs = {} -%}
+            {%- for a in (j.ata_smart_attributes | default({})).table | default([]) -%}
+              {%- set _ = attrs.update({a.id | string: (a.raw | default({})).value | default(none)}) -%}
+            {%- endfor -%}
+            {%- set nv = j.nvme_smart_health_information_log | default({}) -%}
+            {%- set msgs = (j.smartctl | default({})).messages | default([]) | map(attribute='string') | list -%}
+            {%- set support = j.smart_support | default({}) -%}
+            {#- disks behind a RAID controller share the device name (/dev/bus/0 -d megaraid,N) -#}
+            {%- set uname = r.item.name if scanned | select('equalto', r.item.name) | list | length == 1
+                  else r.item.info_name | default(r.item.name ~ ' [' ~ r.item.type | default('?') ~ ']') -%}
+            {%- set ns.disks = ns.disks + [{
+                 'name': uname,
+                 'device_type': r.item.type | default(none),
+                 'protocol': (j.device | default({})).protocol | default(r.item.protocol | default(none)),
+                 'model': j.model_name | default(j.scsi_model_name | default(none)),
+                 'serial': j.serial_number | default(none),
+                 'capacity_bytes': (j.user_capacity | default({})).bytes | default(j.nvme_total_capacity | default(none)),
+                 'smart_available': support.available | default(nv | length > 0),
+                 'passed': (j.smart_status | default({})).passed | default(none),
+                 'temperature_c': (j.temperature | default({})).current | default(none),
+                 'power_on_hours': (j.power_on_time | default({})).hours | default(none),
+                 'reallocated': attrs.get('5'),
+                 'pending': attrs.get('197'),
+                 'offline_uncorrectable': attrs.get('198'),
+                 'crc_errors': attrs.get('199'),
+                 'nvme_critical_warning': nv.critical_warning | default(none),
+                 'percentage_used': nv.percentage_used | default(none),
+                 'available_spare': nv.available_spare | default(none),
+                 'available_spare_threshold': nv.available_spare_threshold | default(none),
+                 'media_errors': nv.media_errors | default(none),
+                 'grown_defects': j.scsi_grown_defect_list | default(none),
+                 'error': (msgs | join('; ') | truncate(300)) if msgs and not j.smart_status is defined else none}] -%}
+          {%- endfor -%}
+          {#- /proc/mdstat: "md0 : active raid1 sdb1[1] sda1[0]" then "... [2/2] [UU]" and progress lines -#}
+          {%- if mdstat is not skipped and mdstat.content is defined -%}
+            {%- set lines = (mdstat.content | b64decode).splitlines() -%}
+            {%- for line in lines -%}
+              {%- set m = line | regex_findall('^(md[^ ]+) : (\S+) (?:\((\S+)\) )?(raid\d+|linear|multipath|faulty)?\s*(.*)$') -%}
+              {%- if m -%}
+                {%- set name, state, ro, level, devs = m[0] -%}
+                {%- set rest = namespace(counts=none, map=none, action=none, progress=none) -%}
+                {%- for l2 in lines[loop.index0 + 1:loop.index0 + 4] if not l2 is match('^md') -%}
+                  {%- set c = l2 | regex_findall('\[(\d+)/(\d+)\] \[([U_]+)\]') -%}
+                  {%- if c and rest.counts is none -%}{%- set rest.counts = c[0] -%}{%- endif -%}
+                  {%- set p = l2 | regex_findall('(recovery|resync|reshape|check|repair)\s*=\s*([\d.]+)%') -%}
+                  {%- if p and rest.action is none -%}{%- set rest.action = p[0][0] -%}{%- set rest.progress = p[0][1] | float -%}{%- endif -%}
+                  {%- if rest.action is none and 'resync=PENDING' in l2 -%}{%- set rest.action = 'resync pending' -%}{%- endif -%}
+                {%- endfor -%}
+                {%- set ns.md = ns.md + [{'name': name, 'state': state, 'level': level or none,
+                     'devices': devs.split() | map('regex_replace', '\[\d+\](\(F\))?', '') | list,
+                     'failed_devices': devs.split() | select('search', '\(F\)') | map('regex_replace', '\[\d+\]\(F\)', '') | list,
+                     'raid_disks': rest.counts[0] | int if rest.counts else none,
+                     'active_disks': rest.counts[1] | int if rest.counts else none,
+                     'status': rest.counts[2] if rest.counts else none,
+                     'degraded': (rest.counts is not none and '_' in rest.counts[2]) or (devs is search('\(F\)')),
+                     'sync_action': rest.action, 'sync_progress': rest.progress}] -%}
+              {%- endif -%}
+            {%- endfor -%}
+          {%- endif -%}
+          {%- if zpools is not skipped and zpools.rc | default(1) == 0 -%}
+            {%- for line in zpools.stdout_lines if line | trim -%}
+              {%- set f = line.split('\t') -%}
+              {%- if f | length >= 6 -%}
+                {%- set ns.pools = ns.pools + [{'name': f[0], 'health': f[1], 'size_bytes': f[2] | int, 'alloc_bytes': f[3] | int,
+                     'free_bytes': f[4] | int, 'capacity_percent': (f[5] | replace('%', '')) | float,
+                     'fragmentation_percent': ((f[6] | replace('%', '')) | float) if f | length > 6 and f[6] not in ['-', ''] else none}] -%}
+              {%- endif -%}
+            {%- endfor -%}
+          {%- endif -%}
+          {{ {'smartctl': tools.results[0].rc == 0,
+              'error': (scan.stderr | default('') | trim | truncate(300)) or none if scan is not skipped and scan.rc | default(0) not in [0] and not ns.disks else none,
+              'temp_warn_c': temp_warn_c | default(55) | int, 'temp_crit_c': temp_crit_c | default(65) | int,
+              'disks': ns.disks, 'md': ns.md, 'zpools': ns.pools} }}
+
+    - name: Write result
+      ansible.builtin.copy:
+        content: "{{ symo_result | to_json }}"
+        dest: "{{ output_file }}"
+        mode: "0600"
+      delegate_to: localhost

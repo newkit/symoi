@@ -25,6 +25,7 @@ export type TaskKind =
   | "network" | "net_io"
   | "os_info" | "packages" | "updates" | "logs"              // status
   | "containers" | "libvirt" | "lxc" | "lvm"
+  | "services" | "disk_health"
   | "proxmox" | "pfsense" | "opnsense" | "webserver"         // only on servers with that capability
   | "upgrade" | "autoremove" | "cleanup" | "reboot"          // maintenance: changes the server
   | "release_upgrade"
@@ -247,6 +248,28 @@ export interface VmDomain { name: string; state: string; vcpus: number | null; m
 export interface VmPool { name: string; state: string; autostart: boolean | null; capacity_bytes: number | null; allocation_bytes: number | null; available_bytes: number | null }
 export interface VmNetwork { name: string; active: boolean; autostart: boolean; bridge: string | null }
 export interface LibvirtData { available: boolean; uri: string; version: string | null; error: string | null; domains: VmDomain[]; pools: VmPool[]; networks: VmNetwork[] }
+// systemd units (services.yml)
+export interface FailedUnit { unit: string; load: string; active: string; sub: string; description: string; ignored: boolean }
+export interface RequiredUnit { unit: string; load: string; active: string; sub: string; enabled: string | null; result: string | null; description: string }
+export interface ServicesData { available: boolean; error: string | null; system_state: string | null; failed: FailedUnit[]; required: RequiredUnit[] }
+// disk health (disk_health.yml): smartctl -j, /proc/mdstat, zpool list
+export interface SmartDisk {
+  name: string;                    // unique; "/dev/bus/0 [megaraid_disk_00]" for disks behind a RAID controller
+  device_type: string | null;      // smartctl -d type: sat, nvme, megaraid,0, …
+  protocol: string | null; model: string | null; serial: string | null; capacity_bytes: number | null;
+  smart_available: boolean; passed: boolean | null; temperature_c: number | null; power_on_hours: number | null;
+  reallocated: number | null; pending: number | null; offline_uncorrectable: number | null; crc_errors: number | null;  // ATA attributes 5/197/198/199
+  nvme_critical_warning: number | null; percentage_used: number | null; available_spare: number | null;
+  available_spare_threshold: number | null; media_errors: number | null; grown_defects: number | null;  // grown defects: SCSI
+  error: string | null;
+}
+export interface MdArray {
+  name: string; state: string; level: string | null; devices: string[]; failed_devices: string[];
+  raid_disks: number | null; active_disks: number | null; status: string | null;  // "UU_"
+  degraded: boolean; sync_action: string | null; sync_progress: number | null;
+}
+export interface ZPool { name: string; health: string; size_bytes: number; alloc_bytes: number; free_bytes: number; capacity_percent: number; fragmentation_percent: number | null }
+export interface DiskHealthData { smartctl: boolean; error: string | null; temp_warn_c: number; temp_crit_c: number; disks: SmartDisk[]; md: MdArray[]; zpools: ZPool[] }
 // LVM (lvm2 report commands); sizes in bytes
 export interface LvmVg { name: string; size_bytes: number | null; free_bytes: number | null; pv_count: number; lv_count: number; snap_count: number; partial: boolean; exported: boolean; attr: string }
 export interface LvmPv { name: string; vg: string; size_bytes: number | null; free_bytes: number | null; missing: boolean; attr: string }
@@ -662,6 +685,14 @@ export type NetEvent =
 * LVM (`lvm`): partial VG / missing PV, invalid snapshot, LV health partial / failed / needs
   repair, thin pool data or metadata above `disk_crit` (critical); thin pool or snapshot usage
   above `disk_warn`, other health flags, lvm errors (warning).
+* Systemd services (`services`, subject = unit): a required unit that is not installed, masked or
+  not active (critical); any other failed unit that is not ignored (warning).
+* Disk health (`disk_health`): SMART failed, NVMe critical warning, pending or uncorrectable
+  sectors, spare at or below the threshold, 100 % endurance used, temperature ≥ `temp_crit_c`,
+  degraded or inactive md array, ZFS pool not ONLINE, pool capacity above `disk_crit` (critical);
+  reallocated sectors, media errors, grown defects, CRC errors, ≥ 90 % endurance used,
+  temperature ≥ `temp_warn_c`, md resync / recovery / reshape, pool capacity above `disk_warn`
+  (warning).
 * LXC (`lxc`): container in an error state (critical); autostart container not running,
   frozen container, manager error (warning).
 * Proxmox VE (`proxmox`): cluster without quorum or offline node (critical), storage not

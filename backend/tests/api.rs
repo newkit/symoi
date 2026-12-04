@@ -30,7 +30,7 @@ async fn api_end_to_end() {
     assert_eq!(s, StatusCode::NOT_FOUND);
     assert!(v["error"].is_string());
     let (_, kinds) = call(&app, "GET", "/api/task-kinds", None).await;
-    assert_eq!(kinds.as_array().unwrap().len(), 28);
+    assert_eq!(kinds.as_array().unwrap().len(), 30);
     let kind = |k: &str| kinds.as_array().unwrap().iter().find(|x| x["kind"] == k).unwrap().clone();
     assert_eq!((kind("pbs")["requires"].clone(), kind("pbs")["playbook"].as_str()), (json!(["pbs"]), Some("pbs.yml")));
     assert_eq!((kind("backup_coverage")["requires"].clone(), kind("backup_coverage")["playbook"].as_str()),
@@ -67,8 +67,8 @@ async fn api_end_to_end() {
     // ---- seeded tasks ----
     let (_, tasks) = call(&app, "GET", "/api/tasks", None).await;
     let tasks = tasks.as_array().unwrap().clone();
-    assert_eq!(tasks.len(), 27);
-    for k in ["disk_io", "net_io", "containers", "libvirt", "lvm", "lxc", "proxmox", "pfsense", "opnsense", "webserver"] {
+    assert_eq!(tasks.len(), 29);
+    for k in ["disk_io", "net_io", "containers", "libvirt", "lvm", "services", "disk_health", "lxc", "proxmox", "pfsense", "opnsense", "webserver"] {
         assert_eq!(tasks.iter().find(|t| t["kind"] == k).unwrap()["periodic"], true, "{k} is a periodic monitoring task");
     }
     for k in ["reboot", "log_analysis", "autoremove", "cleanup", "release_upgrade"] {

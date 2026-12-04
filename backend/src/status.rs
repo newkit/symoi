@@ -3,7 +3,7 @@
 use crate::{
     kinds::{
         BackupCoverageData, ContainersData, CpuData, PbsData, FirewallData, LvmData, LxcData, ProxmoxData, WebserverData, DiskData, DiskIoData, IoPressureData, LibvirtData, NetIoData, LogAnalysisData, LogsData, MemoryData, NetworkData, OsInfoData, TaskKind,
-        ReleaseUpgradeData, UpdatesData, UpgradeData,
+        ReleaseUpgradeData, UpdatesData, UpgradeData, ServicesData, DiskHealthData,
     },
     settings::Settings,
 };
@@ -429,6 +429,105 @@ pub fn evaluate(s: &Settings, input: &StatusInput) -> Evaluation {
             }
         }
         summary.lvm_thin_max_percent = thin_max.map(round1);
+    }
+
+    // systemd units
+    if let Some(sv) = get::<ServicesData>(latest, TaskKind::Services) {
+        for u in sv.failed.iter().filter(|u| !u.ignored) {
+            // a required service that failed is reported below as critical
+            if !sv.required.iter().any(|r| r.unit == u.unit) {
+                push(IssueSeverity::Warning, "services", Some(u.unit.clone()), format!("Unit {} failed{}", u.unit, if u.description.is_empty() { String::new() } else { format!(" ({})", u.description) }));
+            }
+        }
+        for r in &sv.required {
+            if r.load == "not-found" {
+                push(IssueSeverity::Critical, "services", Some(r.unit.clone()), format!("Required service {} is not installed", r.unit));
+            } else if r.load == "masked" {
+                push(IssueSeverity::Critical, "services", Some(r.unit.clone()), format!("Required service {} is masked", r.unit));
+            } else if r.active != "active" {
+                push(IssueSeverity::Critical, "services", Some(r.unit.clone()), format!("Required service {} is {} ({})", r.unit, r.active, r.sub));
+            }
+        }
+    }
+
+    // disk health
+    if let Some(dh) = get::<DiskHealthData>(latest, TaskKind::DiskHealth) {
+        for d in &dh.disks {
+            let who = match (&d.model, d.name.as_str()) {
+                (Some(m), n) => format!("{n} ({m})"),
+                (None, n) => n.to_string(),
+            };
+            let subject = Some(d.name.clone());
+            let mut crit = Vec::new();
+            let mut warn = Vec::new();
+            if d.passed == Some(false) {
+                crit.push("SMART health check FAILED".to_string());
+            }
+            if let Some(w) = d.nvme_critical_warning.filter(|w| *w > 0) {
+                crit.push(format!("NVMe critical warning 0x{w:02x}"));
+            }
+            if let Some(n) = d.pending.filter(|n| *n > 0) {
+                crit.push(format!("{n} pending sector(s)"));
+            }
+            if let Some(n) = d.offline_uncorrectable.filter(|n| *n > 0) {
+                crit.push(format!("{n} uncorrectable sector(s)"));
+            }
+            if let (Some(sp), Some(th)) = (d.available_spare, d.available_spare_threshold) {
+                if th > 0.0 && sp <= th {
+                    crit.push(format!("spare capacity {sp:.0}% at or below the threshold {th:.0}%"));
+                }
+            }
+            match d.percentage_used {
+                Some(u) if u >= 100.0 => crit.push(format!("{u:.0}% of the rated endurance used")),
+                Some(u) if u >= 90.0 => warn.push(format!("{u:.0}% of the rated endurance used")),
+                _ => {}
+            }
+            if let Some(n) = d.reallocated.filter(|n| *n > 0) {
+                warn.push(format!("{n} reallocated sector(s)"));
+            }
+            if let Some(n) = d.media_errors.filter(|n| *n > 0) {
+                warn.push(format!("{n} media error(s)"));
+            }
+            if let Some(n) = d.grown_defects.filter(|n| *n > 0) {
+                warn.push(format!("{n} grown defect(s)"));
+            }
+            if let Some(n) = d.crc_errors.filter(|n| *n > 0) {
+                warn.push(format!("{n} interface CRC error(s) – check the cable"));
+            }
+            match d.temperature_c {
+                Some(t) if t >= dh.temp_crit_c => crit.push(format!("temperature {t:.0} °C")),
+                Some(t) if t >= dh.temp_warn_c => warn.push(format!("temperature {t:.0} °C")),
+                _ => {}
+            }
+            if !crit.is_empty() {
+                crit.extend(warn);
+                push(IssueSeverity::Critical, "disk_health", subject, format!("Disk {who}: {}", crit.join(", ")));
+            } else if !warn.is_empty() {
+                push(IssueSeverity::Warning, "disk_health", subject, format!("Disk {who}: {}", warn.join(", ")));
+            }
+        }
+        for md in &dh.md {
+            let subject = Some(md.name.clone());
+            if md.degraded {
+                let failed = if md.failed_devices.is_empty() { String::new() } else { format!(", failed: {}", md.failed_devices.join(", ")) };
+                let sync = md.sync_action.as_ref().map(|a| format!(", {a} {:.1}%", md.sync_progress.unwrap_or(0.0))).unwrap_or_default();
+                push(IssueSeverity::Critical, "disk_health", subject, format!("RAID {} ({}) is degraded [{}]{failed}{sync}", md.name, md.level.as_deref().unwrap_or("?"), md.status.as_deref().unwrap_or("?")));
+            } else if md.state != "active" {
+                push(IssueSeverity::Critical, "disk_health", subject, format!("RAID {} is {}", md.name, md.state));
+            } else if let Some(a) = md.sync_action.as_deref().filter(|a| matches!(*a, "recovery" | "resync" | "reshape" | "resync pending")) {
+                push(IssueSeverity::Warning, "disk_health", subject, format!("RAID {}: {a} {:.1}%", md.name, md.sync_progress.unwrap_or(0.0)));
+            }
+        }
+        for z in &dh.zpools {
+            let subject = Some(format!("zpool {}", z.name));
+            if z.health != "ONLINE" {
+                push(IssueSeverity::Critical, "disk_health", subject, format!("ZFS pool {} is {}", z.name, z.health));
+            } else if z.capacity_percent >= s.disk_crit {
+                push(IssueSeverity::Critical, "disk_health", subject, format!("ZFS pool {} is {:.0}% full", z.name, z.capacity_percent));
+            } else if z.capacity_percent >= s.disk_warn {
+                push(IssueSeverity::Warning, "disk_health", subject, format!("ZFS pool {} is {:.0}% full", z.name, z.capacity_percent));
+            }
+        }
     }
 
     // Proxmox VE
@@ -1083,6 +1182,85 @@ mod tests {
         assert_eq!(e.status, StatusColor::Red);
         let e = eval(one(TaskKind::BackupCoverage, data(false)));
         assert_eq!(e.issues.len(), 2, "guests without a job not reported");
+    }
+
+    #[test]
+    fn services_rules() {
+        let failed = |unit: &str, ignored: bool| json!({"unit": unit, "load": "loaded", "active": "failed", "sub": "failed", "description": "d", "ignored": ignored});
+        let req = |unit: &str, load: &str, active: &str| json!({"unit": unit, "load": load, "active": active, "sub": "x", "enabled": null, "result": null, "description": ""});
+        let data = json!({"available": true, "error": null, "system_state": "degraded",
+            "failed": [failed("backup.service", false), failed("noise.timer", true), failed("nginx.service", false)],
+            "required": [req("sshd.service", "loaded", "active"), req("nginx.service", "loaded", "failed"), req("foo.service", "not-found", "inactive"), req("bar.service", "masked", "inactive")]});
+        let e = eval(one(TaskKind::Services, data));
+        let by = |subj: &str| e.issues.iter().filter(|i| i.subject.as_deref() == Some(subj)).collect::<Vec<_>>();
+        assert_eq!(by("backup.service")[0].severity, IssueSeverity::Warning);
+        assert!(by("noise.timer").is_empty(), "ignored");
+        assert_eq!(by("nginx.service").len(), 1, "required + failed only once");
+        assert_eq!(by("nginx.service")[0].severity, IssueSeverity::Critical);
+        assert!(by("foo.service")[0].message.contains("not installed"));
+        assert!(by("bar.service")[0].message.contains("masked"));
+        assert!(by("sshd.service").is_empty());
+        assert_eq!(e.issues.iter().all(|i| i.category == "services"), true);
+        assert_eq!(e.status, StatusColor::Red);
+        let ok = json!({"available": true, "error": null, "system_state": "running", "failed": [], "required": [req("sshd.service", "loaded", "active")]});
+        assert_eq!(eval(one(TaskKind::Services, ok)).issues.len(), 0);
+    }
+
+    #[test]
+    fn disk_health_rules() {
+        let disk = |name: &str, extra: Value| {
+            let mut d = json!({"name": name, "protocol": "ATA", "model": "M", "serial": null, "capacity_bytes": null, "smart_available": true,
+                "passed": true, "temperature_c": 35.0, "power_on_hours": 1, "reallocated": 0, "pending": 0, "offline_uncorrectable": 0,
+                "crc_errors": 0, "nvme_critical_warning": null, "percentage_used": null, "available_spare": null,
+                "available_spare_threshold": null, "media_errors": null, "grown_defects": null, "error": null});
+            d.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            d
+        };
+        let md = |name: &str, degraded: bool, action: Option<&str>| json!({"name": name, "state": "active", "level": "raid1", "devices": ["sda1", "sdb1"],
+            "failed_devices": if degraded { vec!["sdb1"] } else { vec![] }, "raid_disks": 2, "active_disks": if degraded { 1 } else { 2 },
+            "status": if degraded { "U_" } else { "UU" }, "degraded": degraded, "sync_action": action, "sync_progress": action.map(|_| 12.5)});
+        let pool = |name: &str, health: &str, cap: f64| json!({"name": name, "health": health, "size_bytes": 1, "alloc_bytes": 1, "free_bytes": 0,
+            "capacity_percent": cap, "fragmentation_percent": null});
+        let data = json!({"smartctl": true, "error": null, "temp_warn_c": 55.0, "temp_crit_c": 65.0,
+            "disks": [
+                disk("/dev/ok", json!({})),
+                disk("/dev/failed", json!({"passed": false})),
+                disk("/dev/pending", json!({"pending": 2, "reallocated": 8})),
+                disk("/dev/realloc", json!({"reallocated": 8})),
+                disk("/dev/hot", json!({"temperature_c": 58.0})),
+                disk("/dev/veryhot", json!({"temperature_c": 70.0})),
+                disk("/dev/nvme_warn", json!({"protocol": "NVMe", "nvme_critical_warning": 4})),
+                disk("/dev/nvme_worn", json!({"protocol": "NVMe", "percentage_used": 93.0, "available_spare": 50.0, "available_spare_threshold": 10.0})),
+                disk("/dev/nvme_spare", json!({"protocol": "NVMe", "available_spare": 5.0, "available_spare_threshold": 10.0})),
+                disk("/dev/cable", json!({"crc_errors": 12})),
+                disk("/dev/vda", json!({"smart_available": false, "passed": null, "temperature_c": null, "error": "Unable to detect device type"}))
+            ],
+            "md": [md("md0", false, None), md("md1", true, Some("recovery")), md("md2", false, Some("resync")), md("md3", false, Some("check"))],
+            "zpools": [pool("rpool", "ONLINE", 42.0), pool("tank", "DEGRADED", 50.0), pool("full", "ONLINE", 85.0), pool("fuller", "ONLINE", 95.0)]});
+        let e = eval(one(TaskKind::DiskHealth, data));
+        let sev = |subj: &str| e.issues.iter().find(|i| i.subject.as_deref() == Some(subj)).map(|i| i.severity);
+        assert_eq!(sev("/dev/ok"), None);
+        assert_eq!(sev("/dev/failed"), Some(IssueSeverity::Critical));
+        assert_eq!(sev("/dev/pending"), Some(IssueSeverity::Critical));
+        let pending = e.issues.iter().find(|i| i.subject.as_deref() == Some("/dev/pending")).unwrap();
+        assert!(pending.message.contains("2 pending") && pending.message.contains("8 reallocated"), "{}", pending.message);
+        assert_eq!(sev("/dev/realloc"), Some(IssueSeverity::Warning));
+        assert_eq!(sev("/dev/hot"), Some(IssueSeverity::Warning));
+        assert_eq!(sev("/dev/veryhot"), Some(IssueSeverity::Critical));
+        assert_eq!(sev("/dev/nvme_warn"), Some(IssueSeverity::Critical));
+        assert_eq!(sev("/dev/nvme_worn"), Some(IssueSeverity::Warning));
+        assert_eq!(sev("/dev/nvme_spare"), Some(IssueSeverity::Critical));
+        assert_eq!(sev("/dev/cable"), Some(IssueSeverity::Warning));
+        assert_eq!(sev("/dev/vda"), None, "no SMART is no issue");
+        assert_eq!(sev("md0"), None);
+        assert_eq!(sev("md1"), Some(IssueSeverity::Critical));
+        assert!(e.issues.iter().any(|i| i.message.contains("degraded [U_], failed: sdb1, recovery 12.5%")));
+        assert_eq!(sev("md2"), Some(IssueSeverity::Warning));
+        assert_eq!(sev("md3"), None, "a scheduled check is no issue");
+        assert_eq!(sev("zpool rpool"), None);
+        assert_eq!(sev("zpool tank"), Some(IssueSeverity::Critical));
+        assert_eq!(sev("zpool full"), Some(IssueSeverity::Warning));
+        assert_eq!(sev("zpool fuller"), Some(IssueSeverity::Critical));
     }
 
     #[test]

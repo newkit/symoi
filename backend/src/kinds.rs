@@ -22,6 +22,10 @@ pub enum TaskKind {
     Libvirt,
     Lxc,
     Lvm,
+    /// systemd: failed units, required services
+    Services,
+    /// SMART / NVMe health, software RAID (mdadm), ZFS pools
+    DiskHealth,
     Proxmox,
     Pfsense,
     Opnsense,
@@ -29,7 +33,7 @@ pub enum TaskKind {
     /// Proxmox Backup Server: datastores, GC, jobs, backup groups, failed tasks
     Pbs,
     /// compares the guests of a Proxmox VE cluster with the backups on the
-    /// monitored Backup Servers (runs inside the backend)
+    /// monitored Backup Servers (playbook on stored data)
     BackupCoverage,
     Upgrade,
     Autoremove,
@@ -55,7 +59,7 @@ pub enum TaskGroup {
 }
 
 impl TaskKind {
-    pub const ALL: [TaskKind; 28] = [
+    pub const ALL: [TaskKind; 30] = [
         TaskKind::Cpu,
         TaskKind::Memory,
         TaskKind::IoPressure,
@@ -71,6 +75,8 @@ impl TaskKind {
         TaskKind::Libvirt,
         TaskKind::Lxc,
         TaskKind::Lvm,
+        TaskKind::Services,
+        TaskKind::DiskHealth,
         TaskKind::Proxmox,
         TaskKind::Pfsense,
         TaskKind::Opnsense,
@@ -103,6 +109,8 @@ impl TaskKind {
             TaskKind::Libvirt => "libvirt",
             TaskKind::Lxc => "lxc",
             TaskKind::Lvm => "lvm",
+            TaskKind::Services => "services",
+            TaskKind::DiskHealth => "disk_health",
             TaskKind::Proxmox => "proxmox",
             TaskKind::Pfsense => "pfsense",
             TaskKind::Opnsense => "opnsense",
@@ -178,6 +186,8 @@ impl TaskKind {
             | TaskKind::Upgrade
             | TaskKind::ReleaseUpgrade
             | TaskKind::Autoremove
+            | TaskKind::Services
+            | TaskKind::DiskHealth
             | TaskKind::Cleanup => Requirement::Linux,
             TaskKind::Containers => Requirement::Any(&["docker", "podman"]),
             TaskKind::Libvirt => Requirement::Any(&["libvirt"]),
@@ -249,6 +259,8 @@ impl TaskKind {
             TaskKind::Libvirt => "Virtual machines (libvirt)",
             TaskKind::Lxc => "LXC containers",
             TaskKind::Lvm => "LVM volumes",
+            TaskKind::Services => "Systemd services",
+            TaskKind::DiskHealth => "Disk health (SMART, RAID, ZFS)",
             TaskKind::Proxmox => "Proxmox VE",
             TaskKind::Pfsense => "pfSense",
             TaskKind::Opnsense => "OPNsense",
@@ -281,6 +293,8 @@ impl TaskKind {
             TaskKind::Libvirt => "libvirt virtual machines (state, vCPUs, memory, autostart), storage pools and networks via virsh. qemu:///system needs sudo/become or the libvirt group.",
             TaskKind::Lxc => "LXC system containers – classic LXC (lxc-ls), LXD and Incus: state, autostart, IPv4 addresses, memory and CPU time. Usually needs sudo/become. Only runs where LXC, LXD or Incus is installed.",
             TaskKind::Lvm => "LVM volume groups, physical volumes and logical volumes: size and free space, missing PVs, LV state and health, thin pool and snapshot usage. Needs sudo/become or root. Only runs where LVM volumes are active.",
+            TaskKind::Services => "Failed systemd units (services, timers, mounts, …) and services that must be running (required services). Failed units can be ignored by name pattern. No sudo needed.",
+            TaskKind::DiskHealth => "Health of the physical disks: SMART / NVMe status, reallocated and pending sectors, wear, temperature (smartctl from smartmontools, needs sudo/become or root); Linux software RAID (/proc/mdstat) and ZFS pools. Virtual disks without SMART are listed as such.",
             TaskKind::Proxmox => "Proxmox VE cluster: quorum, nodes, VMs and containers, storages and the last backup jobs (pvesh). Needs sudo/become or root. Only runs on Proxmox VE hosts.",
             TaskKind::Pbs => "Proxmox Backup Server: datastores (usage, estimated full date, maintenance), garbage collection, verify / sync / prune jobs, backup groups (age of the newest snapshot, verification) and failed backup tasks of the last 24 hours (proxmox-backup-debug api). Needs sudo/become or root. Only runs on Proxmox Backup Servers.",
             TaskKind::BackupCoverage => "Checks that every guest of the Proxmox VE cluster that is in a backup job has a recent backup on the Proxmox Backup Server, and reports guests that are in no backup job. Compares the latest Proxmox VE and Proxmox Backup Server data (both servers must be monitored) – no connection to the servers. The PBS is matched by its certificate fingerprint, address or host name.",
@@ -307,7 +321,13 @@ impl TaskKind {
 
     pub fn seed_interval(&self) -> Option<i32> {
         match self {
-            TaskKind::OsInfo | TaskKind::Packages | TaskKind::Updates | TaskKind::Logs | TaskKind::Pbs | TaskKind::BackupCoverage => {
+            TaskKind::OsInfo
+            | TaskKind::Packages
+            | TaskKind::Updates
+            | TaskKind::Logs
+            | TaskKind::Pbs
+            | TaskKind::BackupCoverage
+            | TaskKind::DiskHealth => {
                 Some(3600)
             }
             _ => None,
@@ -396,6 +416,18 @@ impl TaskKind {
                 ParamSpec::new("check_verify", "Require verification", ParamType::Boolean, json!(true),
                     "Warn about datastores with snapshots but neither a verify job nor verify-new."),
             ],
+            TaskKind::Services => vec![
+                ParamSpec::new("required_services", "Required services", ParamType::StringList, json!([]),
+                    "Units that must be running, e.g. sshd, nginx, postgresql (\".service\" may be omitted). Not running or not installed → critical."),
+                ParamSpec::new("ignore_units", "Ignore failed units", ParamType::StringList, json!([]),
+                    "Failed units that are not reported, shell patterns allowed (e.g. dnf-makecache.*)."),
+            ],
+            TaskKind::DiskHealth => vec![
+                ParamSpec::new("temp_warn_c", "Temperature warning (°C)", ParamType::Number, json!(55),
+                    "Disk temperature from which a warning is raised (20–100)."),
+                ParamSpec::new("temp_crit_c", "Temperature critical (°C)", ParamType::Number, json!(65),
+                    "Disk temperature from which the disk is critical (20–100)."),
+            ],
             TaskKind::BackupCoverage => vec![
                 ParamSpec::new("max_age_hours", "Backup older than (hours)", ParamType::Number, json!(36),
                     "A guest's newest backup on the PBS older than N hours counts as stale (1–8760)."),
@@ -470,6 +502,8 @@ impl TaskKind {
             TaskKind::Libvirt => norm::<LibvirtData>(v),
             TaskKind::Lxc => norm::<LxcData>(v),
             TaskKind::Lvm => norm::<LvmData>(v),
+            TaskKind::Services => norm::<ServicesData>(v),
+            TaskKind::DiskHealth => norm::<DiskHealthData>(v),
             TaskKind::Proxmox => norm::<ProxmoxData>(v),
             TaskKind::Pfsense | TaskKind::Opnsense => norm::<FirewallData>(v),
             TaskKind::Webserver => norm::<WebserverData>(v),
@@ -543,6 +577,24 @@ fn validate_value(key: &str, v: &Value) -> Result<(), String> {
         "journal_days" | "tmp_days" => {
             if !(0..=3650).contains(&v.as_i64().unwrap_or(-1)) {
                 return Err(format!("{key} must be between 0 and 3650"));
+            }
+        }
+        "required_services" | "ignore_units" => {
+            // systemd unit names (and shell patterns): passed as argv / matched in Jinja
+            for u in v.as_array().into_iter().flatten() {
+                let u = u.as_str().unwrap_or_default();
+                let ok = !u.is_empty()
+                    && u.len() <= 255
+                    && !u.starts_with('-')
+                    && u.chars().all(|c| c.is_ascii_alphanumeric() || ":_.@-\\*?[]".contains(c));
+                if !ok {
+                    return Err(format!("{key}: '{u}' is not a systemd unit name"));
+                }
+            }
+        }
+        "temp_warn_c" | "temp_crit_c" => {
+            if !(20.0..=100.0).contains(&v.as_f64().unwrap_or(0.0)) {
+                return Err(format!("{key} must be between 20 and 100"));
             }
         }
         "sample_seconds" => {
@@ -1214,6 +1266,121 @@ pub struct LvmData {
     pub lvs: Vec<LvmLv>,
 }
 
+// ---------------- systemd services ----------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FailedUnit {
+    pub unit: String,
+    pub load: String,
+    pub active: String,
+    pub sub: String,
+    pub description: String,
+    /// matches ignore_units: shown, not reported
+    pub ignored: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RequiredUnit {
+    pub unit: String,
+    /// loaded / not-found / masked / …
+    pub load: String,
+    /// active / inactive / failed / activating / …
+    pub active: String,
+    pub sub: String,
+    pub enabled: Option<String>,
+    pub result: Option<String>,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ServicesData {
+    /// systemd found
+    pub available: bool,
+    pub error: Option<String>,
+    /// systemctl is-system-running: running, degraded, starting, …
+    pub system_state: Option<String>,
+    pub failed: Vec<FailedUnit>,
+    pub required: Vec<RequiredUnit>,
+}
+
+// ---------------- disk health ----------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SmartDisk {
+    /// device name; for disks behind a RAID controller that share one device
+    /// (`/dev/bus/0`) smartctl's info name, e.g. `/dev/bus/0 [megaraid_disk_00]`
+    pub name: String,
+    /// smartctl device type (`sat`, `nvme`, `megaraid,0`, …)
+    #[serde(default)]
+    pub device_type: Option<String>,
+    /// ATA / NVMe / SCSI
+    pub protocol: Option<String>,
+    pub model: Option<String>,
+    pub serial: Option<String>,
+    pub capacity_bytes: Option<u64>,
+    pub smart_available: bool,
+    /// overall SMART self-assessment; None = unknown
+    pub passed: Option<bool>,
+    pub temperature_c: Option<f64>,
+    pub power_on_hours: Option<u64>,
+    /// ATA attributes 5, 197, 198, 199 (raw values)
+    pub reallocated: Option<u64>,
+    pub pending: Option<u64>,
+    pub offline_uncorrectable: Option<u64>,
+    pub crc_errors: Option<u64>,
+    /// NVMe health log
+    pub nvme_critical_warning: Option<u64>,
+    pub percentage_used: Option<f64>,
+    pub available_spare: Option<f64>,
+    pub available_spare_threshold: Option<f64>,
+    pub media_errors: Option<u64>,
+    /// SCSI grown defect list
+    pub grown_defects: Option<u64>,
+    /// why there is no SMART data (virtual disk, permission denied, …)
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MdArray {
+    pub name: String,
+    pub state: String,
+    pub level: Option<String>,
+    pub devices: Vec<String>,
+    pub failed_devices: Vec<String>,
+    pub raid_disks: Option<u32>,
+    pub active_disks: Option<u32>,
+    /// e.g. "[UU_]" without brackets
+    pub status: Option<String>,
+    pub degraded: bool,
+    /// recovery / resync / reshape / check / repair / resync pending
+    pub sync_action: Option<String>,
+    pub sync_progress: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ZPool {
+    pub name: String,
+    /// ONLINE / DEGRADED / FAULTED / OFFLINE / UNAVAIL / REMOVED
+    pub health: String,
+    pub size_bytes: u64,
+    pub alloc_bytes: u64,
+    pub free_bytes: u64,
+    pub capacity_percent: f64,
+    pub fragmentation_percent: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DiskHealthData {
+    /// smartctl is installed
+    pub smartctl: bool,
+    pub error: Option<String>,
+    pub temp_warn_c: f64,
+    pub temp_crit_c: f64,
+    pub disks: Vec<SmartDisk>,
+    pub md: Vec<MdArray>,
+    pub zpools: Vec<ZPool>,
+}
+
 // ---------------- LXC ----------------
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1864,6 +2031,22 @@ mod tests {
         let d: ReleaseUpgradeData = serde_json::from_value(k.normalize_output(out).unwrap()).unwrap();
         assert!(d.check_only && !d.ready && d.to.unwrap().version == "44");
         assert!(d.checks.iter().any(|c| c.name == "repositories" && c.status == "ok"));
+    }
+
+    #[test]
+    fn services_and_disk_health_params() {
+        let k = TaskKind::Services;
+        assert_eq!(k.requires(), Requirement::Linux);
+        let p = k.sanitize_params(&json!({"required_services": ["sshd", "postgresql@16-main.service"], "ignore_units": ["dnf-makecache.*"]})).unwrap();
+        assert_eq!(p["required_services"], json!(["sshd", "postgresql@16-main.service"]));
+        for bad in [json!({"required_services": ["-H evil"]}), json!({"required_services": ["a b"]}), json!({"ignore_units": ["$(id)"]})] {
+            assert!(k.sanitize_params(&bad).is_err(), "{bad}");
+        }
+        let d = TaskKind::DiskHealth;
+        assert_eq!(d.seed_interval(), Some(3600));
+        assert_eq!(d.sanitize_params(&json!({})).unwrap(), json!({"temp_warn_c": 55, "temp_crit_c": 65}));
+        assert!(d.sanitize_params(&json!({"temp_warn_c": 5})).is_err());
+        assert_eq!((k.playbook(), d.playbook()), ("services.yml".to_string(), "disk_health.yml".to_string()));
     }
 
     #[test]

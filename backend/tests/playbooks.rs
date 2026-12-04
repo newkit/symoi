@@ -1403,3 +1403,102 @@ async fn backup_coverage_does_not_template_server_data() {
     assert!(g(100).message.contains("{{ undefined_var }}"), "{}", g(100).message);
     assert_eq!(d.orphans[0].comment.as_deref(), Some(evil.as_str()));
 }
+
+// ---------------- systemd units ----------------
+
+#[tokio::test]
+async fn services_playbook_with_stub_systemctl() {
+    if !ansible_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("PWNED");
+    let mut vars = stub_env(json!({"SYMO_STUB_MARKER": marker.display().to_string()}));
+    vars["required_services"] = json!(["sshd", "cron.service", "nonexistent"]);
+    vars["ignore_units"] = json!(["dnf-makecache.*"]);
+    let o = runner().run("services.yml", &Target::local(), &vars).await.unwrap();
+    assert!(o.success, "{:?}\n{}", o.error, o.output);
+    let d: ServicesData = serde_json::from_value(TaskKind::Services.normalize_output(o.result.unwrap()).unwrap()).unwrap();
+    assert!(d.available && d.error.is_none(), "{:?}", d.error);
+    assert_eq!(d.system_state.as_deref(), Some("degraded"));
+    let units: Vec<_> = d.failed.iter().map(|u| (u.unit.as_str(), u.ignored)).collect();
+    assert_eq!(units, [("backup.service", false), ("dnf-makecache.timer", true), ("evil.service", false)]);
+    assert_eq!(d.failed[0].description, "Nightly backup");
+    // unit descriptions come from the server: never templated
+    assert!(d.failed[2].description.starts_with("{{ lookup("), "{}", d.failed[2].description);
+    assert!(!marker.exists());
+    let req: Vec<_> = d.required.iter().map(|r| (r.unit.as_str(), r.load.as_str(), r.active.as_str())).collect();
+    assert_eq!(req, [("sshd.service", "loaded", "active"), ("cron.service", "loaded", "inactive"), ("nonexistent.service", "not-found", "inactive")],
+        "a name without suffix is a service");
+    assert_eq!(d.required[0].enabled.as_deref(), Some("enabled"));
+}
+
+#[tokio::test]
+async fn services_playbook_on_localhost() {
+    if !ansible_available() || !std::path::Path::new("/run/systemd/system").exists() {
+        return;
+    }
+    let d: ServicesData = run_typed(TaskKind::Services, json!({"required_services": ["no-such-unit-xyz"]})).await;
+    assert!(d.available, "{:?}", d.error);
+    assert!(d.system_state.is_some());
+    assert_eq!(d.required[0].load, "not-found");
+}
+
+// ---------------- disk health ----------------
+
+#[tokio::test]
+async fn disk_health_playbook_with_stubs() {
+    if !ansible_available() {
+        return;
+    }
+    let mdstat = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../testenv/stubs/fixtures/mdstat");
+    let mut vars = stub_env(json!({}));
+    vars["symo_mdstat"] = json!(mdstat.display().to_string());
+    vars["temp_warn_c"] = json!(50);
+    let o = runner().run("disk_health.yml", &Target::local(), &vars).await.unwrap();
+    assert!(o.success, "{:?}\n{}", o.error, o.output);
+    let d: DiskHealthData = serde_json::from_value(TaskKind::DiskHealth.normalize_output(o.result.unwrap()).unwrap()).unwrap();
+    assert!(d.smartctl && d.error.is_none(), "{:?}", d.error);
+    assert_eq!((d.temp_warn_c, d.temp_crit_c), (50.0, 65.0));
+    assert_eq!(d.disks.len(), 5);
+    // two disks behind a MegaRAID controller share /dev/bus/0: the names stay unique
+    let names: Vec<&str> = d.disks.iter().map(|x| x.name.as_str()).collect();
+    assert_eq!(&names[3..], ["/dev/bus/0 [megaraid_disk_00]", "/dev/bus/0 [megaraid_disk_01]"]);
+    assert_eq!(d.disks[4].device_type.as_deref(), Some("megaraid,1"));
+    assert_eq!((d.disks[4].serial.as_deref(), d.disks[4].grown_defects, d.disks[4].passed), (Some("Z1Z1"), Some(0), Some(true)));
+    assert_eq!(d.disks[0].name, "/dev/sda");
+    let sda = &d.disks[0];
+    assert_eq!((sda.protocol.as_deref(), sda.model.as_deref(), sda.passed, sda.reallocated, sda.pending, sda.temperature_c),
+        (Some("ATA"), Some("WDC WD40EFRX"), Some(true), Some(8), Some(2), Some(58.0)));
+    assert_eq!(sda.capacity_bytes, Some(4_000_787_030_016));
+    let nvme = &d.disks[1];
+    assert_eq!((nvme.nvme_critical_warning, nvme.percentage_used, nvme.available_spare, nvme.capacity_bytes),
+        (Some(0), Some(3.0), Some(100.0), Some(1_000_204_886_016)));
+    let vda = &d.disks[2];
+    assert!(!vda.smart_available && vda.passed.is_none());
+    assert!(vda.error.as_deref().unwrap().contains("Unable to detect device type"));
+    let md1 = d.md.iter().find(|m| m.name == "md1").unwrap();
+    assert!(md1.degraded);
+    assert_eq!((md1.level.as_deref(), md1.status.as_deref(), md1.raid_disks, md1.active_disks), (Some("raid5"), Some("_UU"), Some(3), Some(2)));
+    assert_eq!(md1.failed_devices, ["sdb1"]);
+    assert_eq!(md1.devices, ["sdd1", "sdc1", "sdb1"]);
+    assert_eq!((md1.sync_action.as_deref(), md1.sync_progress), (Some("recovery"), Some(8.5)));
+    let md0 = d.md.iter().find(|m| m.name == "md0").unwrap();
+    assert!(!md0.degraded && md0.sync_action.is_none());
+    assert_eq!(d.zpools.len(), 2);
+    assert_eq!((d.zpools[1].name.as_str(), d.zpools[1].health.as_str(), d.zpools[1].capacity_percent, d.zpools[1].fragmentation_percent),
+        ("tank", "DEGRADED", 92.0, None));
+}
+
+#[tokio::test]
+async fn disk_health_playbook_on_localhost() {
+    if !ansible_available() {
+        return;
+    }
+    // without smartctl / RAID / ZFS: an empty but valid result
+    let d: DiskHealthData = run_typed(TaskKind::DiskHealth, json!({})).await;
+    assert!(d.error.is_none(), "{:?}", d.error);
+    if !d.smartctl {
+        assert!(d.disks.is_empty());
+    }
+}

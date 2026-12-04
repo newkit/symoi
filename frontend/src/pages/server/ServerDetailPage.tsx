@@ -26,8 +26,9 @@ import { TasksTab } from "./TasksTab";
 import { LvmTab, LxcTab } from "./LvmLxcTabs";
 import { CustomTab } from "./CustomTab";
 import { tabVisible } from "../../lib/tabs";
+import { DiskHealthTab, ServicesTab } from "./SystemTabs";
 
-export type TabId = "overview" | "cpu" | "memory" | "io" | "disk" | "disk_io" | "network" | "net_io" | "os" | "packages" | "updates" | "containers" | "vms" | "lxc" | "lvm" | "proxmox" | "pbs" | "firewall" | "web" | "custom" | "logs" | "analysis" | "tasks" | "runs";
+export type TabId = "overview" | "cpu" | "memory" | "io" | "disk" | "disk_io" | "disk_health" | "network" | "net_io" | "os" | "packages" | "updates" | "services" | "containers" | "vms" | "lxc" | "lvm" | "proxmox" | "pbs" | "firewall" | "web" | "custom" | "logs" | "analysis" | "tasks" | "runs";
 
 const TABS: { id: TabId; label: string }[] = [
   { id: "overview", label: "Overview" },
@@ -36,11 +37,13 @@ const TABS: { id: TabId; label: string }[] = [
   { id: "io", label: "IO pressure" },
   { id: "disk", label: "Disk" },
   { id: "disk_io", label: "Disk IO" },
+  { id: "disk_health", label: "Disk health" },
   { id: "network", label: "Network" },
   { id: "net_io", label: "Network IO" },
   { id: "os", label: "OS" },
   { id: "packages", label: "Packages" },
   { id: "updates", label: "Updates" },
+  { id: "services", label: "Services" },
   { id: "containers", label: "Containers" },
   { id: "vms", label: "VMs" },
   { id: "lxc", label: "LXC" },
@@ -339,11 +342,13 @@ export function ServerDetailPage() {
       {tab === "io" && <IoTab {...props} />}
       {tab === "disk" && <DiskTab {...props} />}
       {tab === "disk_io" && <DiskIoTab {...props} />}
+      {tab === "disk_health" && <DiskHealthTab {...props} />}
       {tab === "network" && <NetworkTab {...props} />}
       {tab === "net_io" && <NetIoTab {...props} />}
       {tab === "os" && <OsTab {...props} />}
       {tab === "packages" && <PackagesTab {...props} />}
       {tab === "updates" && <UpdatesTab {...props} />}
+      {tab === "services" && <ServicesTab {...props} />}
       {tab === "containers" && <ContainersTab {...props} />}
       {tab === "vms" && <VmsTab {...props} />}
       {tab === "lxc" && <LxcTab {...props} />}

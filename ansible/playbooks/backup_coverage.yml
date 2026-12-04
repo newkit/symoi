@@ -1,0 +1,162 @@
+---
+# Status: backup coverage of a Proxmox VE cluster – does every guest in a
+# backup job have a recent backup on the (monitored) Proxmox Backup Server?
+# Needs no connection to any server: the backend passes the latest data as
+# variables (base64 encoded JSON) and the comparison is done in Jinja.
+#   symo_pve_b64          latest result of the "Proxmox VE" task of this server
+#   symo_pbs_servers_b64  [{server_id, name, hostname, data}] latest result of
+#                         the "Proxmox Backup Server" task of every monitored PBS
+# The data contains strings from the servers (guest names, snapshot
+# comments, notes templates like {{guestname}}): it is only ever decoded
+# inside an expression and never stored with set_fact – Ansible would
+# template stored strings again (undefined variables, or worse, lookups
+# written into a guest name running on the Symoi host).
+# Matching: PVE storage of type pbs -> monitored PBS by certificate
+# fingerprint, then address / host name -> datastore + namespace -> group
+# vm/<vmid> or ct/<vmid>.
+# Parameters: max_age_hours, report_not_in_job, ignore_vmids
+# Output: {node, cluster_name, error, max_age_hours, report_not_in_job, storages, guests, orphans}
+- name: Backup coverage (Proxmox VE -> Proxmox Backup Server)
+  hosts: all
+  gather_facts: false
+  vars:
+    pve: "{{ (symo_pve_b64 | default('e30=')) | b64decode | from_json }}"
+    sources: "{{ (symo_pbs_servers_b64 | default('W10=')) | b64decode | from_json }}"
+    max_age: "{{ max_age_hours | default(36) | int }}"
+    ignored: "{{ ignore_vmids | default([]) | map('string') | list }}"
+    now_ts: "{{ now(utc=true).timestamp() | int }}"
+    # Match the backup storages with the monitored Backup Servers
+    cov_storages: >-
+      {%- set ns = namespace(out=[]) -%}
+      {%- for st in pve.pbs_storages | default([]) if not st.disabled | default(false) -%}
+        {%- set m = namespace(src=none, how=none) -%}
+        {%- set fp = (st.fingerprint | default('', true)) | trim | lower -%}
+        {%- if fp -%}
+          {%- for src in sources if not m.src and ((src.data.fingerprint | default('', true)) | trim | lower) == fp -%}
+            {%- set m.src = src -%}{%- set m.how = 'fingerprint' -%}
+          {%- endfor -%}
+        {%- endif -%}
+        {%- set server = st.server | default('', true) | trim | lower | regex_replace('^\[|\]$', '') | regex_replace('\.$', '') -%}
+        {%- set is_ip = server is match('^[0-9.]+$') or ':' in server -%}
+        {%- if not m.src and server -%}
+          {%- for src in sources if not m.src and server in (src.data.addresses | default([]) | map('lower') | list) -%}
+            {%- set m.src = src -%}{%- set m.how = 'address' -%}
+          {%- endfor -%}
+        {%- endif -%}
+        {%- if not m.src and server -%}
+          {%- for src in sources if not m.src -%}
+            {%- for n in [src.hostname | default(''), src.data.hostname | default('')] | map('lower') | map('regex_replace', '\.$', '') | select | list -%}
+              {%- if not m.src and (n == server or (not is_ip and n.split('.')[0] == server.split('.')[0])) -%}
+                {%- set m.src = src -%}{%- set m.how = 'address' if is_ip else 'hostname' -%}
+              {%- endif -%}
+            {%- endfor -%}
+          {%- endfor -%}
+        {%- endif -%}
+        {%- set found = m.src is not none and st.datastore in (m.src.data.datastores | default([]) | map(attribute='name') | list) -%}
+        {%- set ns.out = ns.out + [{'storage': st.name, 'server': st.server | default(''), 'datastore': st.datastore | default(''),
+             'namespace': st.namespace | default(''),
+             'pbs_server_id': m.src.server_id if m.src else none, 'pbs_server': m.src.name if m.src else none,
+             'matched_by': m.how, 'datastore_found': found}] -%}
+      {%- endfor -%}
+      {{ ns.out }}
+
+    # Coverage per guest
+    cov_guests: >-
+      {%- macro age(secs) -%}
+        {%- if secs < 7200 -%}{{ (secs // 60) | int }} min{%- elif secs < 172800 -%}{{ (secs // 3600) | int }} h{%- else -%}{{ (secs // 86400) | int }} days{%- endif -%}
+      {%- endmacro -%}
+      {%- set rank = {'missing': 6, 'stale': 5, 'name_mismatch': 4, 'unmonitored': 3, 'other_storage': 2, 'ok': 1} -%}
+      {%- set ns = namespace(out=[]) -%}
+      {%- for g in pve.guests | default([]) if g.vmid is not none -%}
+        {%- set jobs = pve.backup_jobs | default([]) | selectattr('enabled') | selectattr('guests', 'contains', g.vmid) | list -%}
+        {%- set gkind = 'ct' if g.kind == 'lxc' else 'vm' -%}
+        {%- set group = gkind ~ '/' ~ g.vmid -%}
+        {%- set t = namespace(list=[]) -%}
+        {%- for j in jobs -%}
+          {%- set stname = j.storage | default('', true) -%}
+          {%- set st = (cov_storages | selectattr('storage', 'equalto', stname) | list + [none]) | first -%}
+          {%- if st is none -%}
+            {%- set t.list = t.list + [{'storage': stname, 'pbs_server': none, 'datastore': '', 'namespace': '', 'group': group,
+                 'state': 'other_storage', 'last_backup': none, 'count': 0, 'comment': none, 'verify_state': none}] -%}
+          {%- elif st.storage not in (t.list | map(attribute='storage') | list) -%}
+            {%- set tg = {'storage': st.storage, 'pbs_server': st.pbs_server, 'datastore': st.datastore, 'namespace': st.namespace,
+                          'group': group, 'state': 'unmonitored', 'last_backup': none, 'count': 0, 'comment': none, 'verify_state': none} -%}
+            {%- if st.pbs_server_id is not none and st.datastore_found -%}
+              {%- set src = sources | selectattr('server_id', 'equalto', st.pbs_server_id) | first -%}
+              {%- set pg = (src.data.groups | default([]) | selectattr('store', 'equalto', st.datastore) | selectattr('ns', 'equalto', st.namespace)
+                            | selectattr('kind', 'equalto', gkind) | selectattr('id', 'equalto', g.vmid | string) | list + [none]) | first -%}
+              {%- if pg is none -%}
+                {%- set tg = tg | combine({'state': 'missing'}) -%}
+              {%- else -%}
+                {%- set old = pg.last_backup is none or (now_ts | int) - (pg.last_backup | int) > (max_age | int) * 3600 -%}
+                {#- PVE writes the guest name as comment with the default notes template -#}
+                {%- set names_guest = (j.notes_template | default('', true) | trim) == '{{guestname}}' -%}
+                {%- set mismatch = names_guest and pg.comment and pg.comment != g.name -%}
+                {%- set tg = tg | combine({'state': 'stale' if old else ('name_mismatch' if mismatch else 'ok'),
+                     'last_backup': pg.last_backup, 'count': pg.count, 'comment': pg.comment, 'verify_state': pg.verify_state}) -%}
+              {%- endif -%}
+            {%- endif -%}
+            {%- set t.list = t.list + [tg] -%}
+          {%- endif -%}
+        {%- endfor -%}
+        {%- if (g.vmid | string) in ignored -%}
+          {%- set state, message = 'ignored', 'not checked (ignored)' -%}
+        {%- elif not jobs -%}
+          {%- set state, message = 'not_in_job', ('template, in no backup job' if g.template else 'in no backup job') -%}
+        {%- else -%}
+          {%- set worst = namespace(t=none) -%}
+          {%- for x in t.list if worst.t is none or rank.get(x.state, 0) > rank.get(worst.t.state, 0) -%}
+            {%- set worst.t = x -%}
+          {%- endfor -%}
+          {%- set x = worst.t -%}
+          {%- set at = (x.pbs_server or x.storage) ~ '/' ~ x.datastore ~ ((' (ns ' ~ x.namespace ~ ')') if x.namespace else '') -%}
+          {%- set state = x.state -%}
+          {%- if state == 'missing' -%}
+            {%- set message = 'no backup group ' ~ x.group ~ ' on ' ~ at -%}
+          {%- elif state == 'stale' -%}
+            {%- set message = ('newest backup on ' ~ at ~ ' is ' ~ age((now_ts | int) - (x.last_backup | int)) ~ ' old')
+                              if x.last_backup is not none else ('no snapshot in ' ~ x.group ~ ' on ' ~ at) -%}
+          {%- elif state == 'name_mismatch' -%}
+            {%- set message = 'backup ' ~ x.group ~ ' on ' ~ at ~ " belongs to '" ~ x.comment ~ "' (VMID reused?)" -%}
+          {%- elif state == 'unmonitored' -%}
+            {%- set message = 'backup target ' ~ x.storage ~ ' (' ~ ((cov_storages | selectattr('storage', 'equalto', x.storage) | first).server)
+                              ~ ') is not a monitored Proxmox Backup Server' -%}
+          {%- elif state == 'other_storage' -%}
+            {%- set message = 'backed up to storage ' ~ x.storage ~ ' (not a Proxmox Backup Server)' -%}
+          {%- else -%}
+            {%- set message = ('newest backup ' ~ age((now_ts | int) - (x.last_backup | int)) ~ ' old') if x.last_backup is not none else 'ok' -%}
+          {%- endif -%}
+        {%- endif -%}
+        {%- set ns.out = ns.out + [{'vmid': g.vmid, 'name': g.name, 'kind': g.kind, 'node': g.node, 'template': g.template,
+             'jobs': jobs | map(attribute='comment') | zip(jobs | map(attribute='id')) | map('select') | map('first') | list,
+             'state': state, 'message': message, 'targets': t.list}] -%}
+      {%- endfor -%}
+      {{ ns.out | sort(attribute='vmid') }}
+
+    # Backup groups without a guest of this cluster
+    cov_orphans: >-
+      {%- set vmids = pve.guests | default([]) | map(attribute='vmid') | reject('none') | map('string') | list -%}
+      {%- set ns = namespace(out=[], seen=[]) -%}
+      {%- for st in cov_storages if st.pbs_server_id is not none -%}
+        {%- set key = st.pbs_server_id ~ '|' ~ st.datastore ~ '|' ~ st.namespace -%}
+        {%- if key not in ns.seen -%}
+          {%- set ns.seen = ns.seen + [key] -%}
+          {%- set src = sources | selectattr('server_id', 'equalto', st.pbs_server_id) | first -%}
+          {%- for g in src.data.groups | default([]) if g.store == st.datastore and g.ns == st.namespace
+                 and g.kind in ['vm', 'ct'] and (g.id | string) not in vmids -%}
+            {%- set ns.out = ns.out + [{'pbs_server': src.name, 'datastore': g.store, 'namespace': g.ns, 'group': g.kind ~ '/' ~ g.id,
+                 'last_backup': g.last_backup, 'count': g.count, 'comment': g.comment, 'size_bytes': g.size_bytes}] -%}
+          {%- endfor -%}
+        {%- endif -%}
+      {%- endfor -%}
+      {{ ns.out }}
+  tasks:
+    - name: Write result
+      ansible.builtin.copy:
+        content: >-
+          {{ {'node': pve.node | default(none), 'cluster_name': pve.cluster_name | default(none), 'error': pve.error | default(none),
+              'max_age_hours': max_age | int, 'report_not_in_job': report_not_in_job | default(true) | bool,
+              'storages': cov_storages, 'guests': cov_guests, 'orphans': cov_orphans} | to_json }}
+        dest: "{{ output_file }}"
+        mode: "0600"
+      delegate_to: localhost

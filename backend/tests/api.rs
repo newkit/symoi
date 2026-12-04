@@ -82,8 +82,9 @@ async fn api_end_to_end() {
     assert_eq!(kinds.as_array().unwrap().len(), 28);
     let kind = |k: &str| kinds.as_array().unwrap().iter().find(|x| x["kind"] == k).unwrap().clone();
     assert_eq!((kind("pbs")["requires"].clone(), kind("pbs")["playbook"].as_str()), (json!(["pbs"]), Some("pbs.yml")));
-    assert_eq!((kind("backup_coverage")["requires"].clone(), kind("backup_coverage")["playbook"].is_null()), (json!(["proxmox"]), true),
-        "runs inside the backend");
+    assert_eq!((kind("backup_coverage")["requires"].clone(), kind("backup_coverage")["playbook"].as_str()),
+        (json!(["proxmox"]), Some("backup_coverage.yml")), "a native playbook");
+    assert!(kind("log_analysis")["playbook"].is_null(), "runs inside the backend");
     let ws = kinds.as_array().unwrap().iter().find(|k| k["kind"] == "webserver").unwrap();
     assert_eq!(ws["requires"], json!(["apache", "nginx"]));
     let cl = kinds.as_array().unwrap().iter().find(|k| k["kind"] == "cleanup").unwrap();

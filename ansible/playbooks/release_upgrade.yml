@@ -44,9 +44,10 @@
       NEEDRESTART_MODE: a
       UCF_FORCE_CONFFOLD: "1"
       LANG: C
-    apt_opts: -y -q -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold
     # long-running steps (async on the server); the backend allows 3 hours
     long_timeout: 9000
+    # prefix for the configuration files read by the checks (tests)
+    symo_root: ""
     task_timeout: 300
     symo_checks: []
     symo_repos: []

@@ -1,68 +1,105 @@
 ---
-# Release upgrade checks: dnf repositories (Fedora). Changes nothing (the
-# metadata is loaded into a throw-away cache directory).
-# Every enabled repository other than Fedora's own is loaded for the target
-# release (--releasever): if its metadata cannot be loaded there, the
-# repository is not available for the target. Signatures are not checked in
-# this test (no key import); the upgrade itself checks them. dnf's own configuration
-# (proxies, credentials) applies.
+# Release upgrade checks: dnf repositories (Fedora). Changes nothing.
+# The repository files (/etc/yum.repos.d/*.repo) and dnf variables
+# (/etc/dnf/vars) are read with slurp and parsed in Jinja. Every enabled
+# repository other than Fedora's own whose URL contains $releasever is
+# tested for the target release with the uri module: the metalink or
+# mirrorlist must list mirrors, a baseurl must have repodata/repomd.xml.
+# Repositories without $releasever do not change with the release and are
+# reported as unchanged. The requests are made from the server (http_proxy /
+# https_proxy of the environment apply; a proxy in dnf.conf does not).
 # Sets symo_repos and appends a "repositories" check.
-- name: List the enabled repositories
-  ansible.builtin.shell: |
-    if command -v dnf5 >/dev/null 2>&1; then dnf5 -q repo list --enabled; else dnf -q repolist --enabled; fi
-  environment: {LANG: C}
-  register: dnf_repos
-  changed_when: false
-  timeout: "{{ task_timeout }}"
+- name: Find the repository files
+  ansible.builtin.find:
+    paths: "{{ symo_root }}/etc/yum.repos.d"
+    patterns: ["*.repo"]
+  register: dnf_repo_files
+
+- name: Find the dnf variables
+  ansible.builtin.find:
+    paths: ["{{ symo_root }}/etc/dnf/vars"]
+  register: dnf_var_files
+
+- name: Read the repository files and variables
+  ansible.builtin.slurp:
+    src: "{{ item }}"
+  loop: "{{ (dnf_repo_files.files + dnf_var_files.files) | map(attribute='path') | sort }}"
+  register: dnf_files
 
 - name: Third-party repositories
   ansible.builtin.set_fact:
     symo_dnf_repos: >-
       {%- set official = ['fedora', 'updates', 'updates-testing', 'fedora-cisco-openh264', 'updates-archive',
                           'fedora-modular', 'updates-modular', 'updates-testing-modular'] -%}
+      {%- set vars = {'basearch': ansible_facts.architecture, 'arch': ansible_facts.architecture} -%}
+      {%- for f in dnf_files.results if f.item.startswith(symo_root ~ '/etc/dnf/vars/') -%}
+        {%- set _ = vars.update({f.item.split('/') | last: (f.content | b64decode | trim)}) -%}
+      {%- endfor -%}
       {%- set ns = namespace(out=[]) -%}
-      {%- for line in dnf_repos.stdout_lines if line | trim and not (line | trim | lower).startswith('repo id') -%}
-        {%- set id = line.split() | first -%}
-        {%- set ns.out = ns.out + [{'name': id, 'file': '', 'uri': '', 'suite': symo_from.version | string,
-                                    'new_suite': symo_target.version | string, 'official': id in official, 'affected': id not in official}] -%}
+      {%- for f in dnf_files.results if f.item.endswith('.repo') -%}
+        {#- INI: [id] sections with key=value lines -#}
+        {%- set sec = namespace(id=none, kv={}) -%}
+        {%- for line in (f.content | b64decode).splitlines() + ['[]'] -%}
+          {%- set l = line | trim -%}
+          {%- if l.startswith('[') and l.endswith(']') -%}
+            {#- dnf uses the first definition of a repository id -#}
+            {%- if sec.id and (sec.kv.get('enabled', '1') | lower) in ['1', 'true', 'yes'] and sec.id not in ns.out | map(attribute='name') | list -%}
+              {%- set url = sec.kv.get('metalink') or sec.kv.get('mirrorlist') or (sec.kv.get('baseurl', '').replace(',', ' ').split() | first | default('')) -%}
+              {%- set kind = 'metalink' if sec.kv.get('metalink') else ('mirrorlist' if sec.kv.get('mirrorlist') else 'baseurl') -%}
+              {%- set depends = '$releasever' in url or '${releasever}' in url -%}
+              {%- set ns2 = namespace(u=url.replace('${releasever}', symo_target.version | string).replace('$releasever', symo_target.version | string)) -%}
+              {%- for k, v in vars.items() -%}
+                {%- set ns2.u = ns2.u.replace('${' ~ k ~ '}', v).replace('$' ~ k, v) -%}
+              {%- endfor -%}
+              {%- set ns.out = ns.out + [{'name': sec.id, 'file': f.item, 'uri': url, 'url_kind': kind,
+                   'test_url': (ns2.u ~ ('/repodata/repomd.xml' if kind == 'baseurl' else '')) | replace('//repodata', '/repodata'),
+                   'suite': symo_from.version | string, 'new_suite': symo_target.version | string,
+                   'official': sec.id in official, 'affected': sec.id not in official and depends}] -%}
+            {%- endif -%}
+            {%- set sec.id = l[1:-1] | trim -%}
+            {%- set sec.kv = {} -%}
+          {%- elif '=' in l and not l.startswith('#') and not l.startswith(';') -%}
+            {%- set _ = sec.kv.update({l.split('=', 1)[0] | trim | lower: l.split('=', 1)[1] | trim}) -%}
+          {%- endif -%}
+        {%- endfor -%}
       {%- endfor -%}
       {{ ns.out }}
 
-- name: Load the third-party repositories for the target release
-  ansible.builtin.shell: |
-    d=$(mktemp -d) && trap 'rm -rf "$d"' EXIT
-    for id in {{ symo_dnf_repos | selectattr('affected') | map(attribute='name') | map('quote') | join(' ') }}; do
-      if command -v dnf5 >/dev/null 2>&1; then
-        set -- dnf5 -q makecache --repo="$id" --setopt="$id.skip_if_unavailable=false"
-      else
-        set -- dnf -q makecache --disablerepo='*' --enablerepo="$id" --setopt="$id.skip_if_unavailable=False"
-      fi
-      # availability only: no signature check (that would need importing the
-      # repository key – a change); the upgrade itself verifies signatures
-      if "$@" --releasever={{ symo_target.version | quote }} --setopt=cachedir="$d" --setopt=system_cachedir="$d" \
-           --setopt="$id.repo_gpgcheck=0" --setopt="$id.gpgcheck=0" </dev/null >"$d/log" 2>&1; then
-        printf '%s\tok\t\n' "$id"
-      else
-        printf '%s\tmissing\t%s\n' "$id" "$(grep -v '^ *$' "$d/log" | tail -n 1 | cut -c1-200)"
-      fi
-    done
-  environment: {LANG: C}
+- name: Test the third-party repositories for the target release
+  ansible.builtin.uri:
+    url: "{{ item.test_url }}"
+    method: GET
+    timeout: 30
+    return_content: "{{ item.url_kind != 'baseurl' }}"
+    status_code: [200]
+  loop: "{{ symo_dnf_repos | selectattr('affected') | list }}"
+  loop_control:
+    label: "{{ item.name }}"
   register: dnf_tested
-  changed_when: false
-  timeout: 900
+  failed_when: false
 
 - name: Record the repositories
   ansible.builtin.set_fact:
     symo_repos: >-
       {%- set res = {} -%}
-      {%- for line in dnf_tested.stdout_lines if line.split('\t') | length >= 2 -%}
-        {%- set p = line.split('\t') -%}
-        {%- set _ = res.update({p[0]: {'ok': p[1] == 'ok', 'error': (p[2] if p | length > 2 else '') or none}}) -%}
+      {%- for r in dnf_tested.results -%}
+        {%- set body = r.content | default('') -%}
+        {%- if r.status | default(-1) != 200 -%}
+          {%- set t = {'ok': false, 'error': ('HTTP ' ~ r.status) if r.status | default(-1) > 0 else (r.msg | default('no answer') | truncate(200))} -%}
+        {%- elif r.item.url_kind == 'metalink' and not ('<metalink' in body and 'repomd.xml' in body) -%}
+          {%- set t = {'ok': false, 'error': 'metalink lists no mirrors: ' ~ (body | trim | truncate(120))} -%}
+        {%- elif r.item.url_kind == 'mirrorlist' and not (body | regex_search('(?m)^\s*https?://')) -%}
+          {%- set t = {'ok': false, 'error': 'mirrorlist is empty: ' ~ (body | trim | truncate(120))} -%}
+        {%- else -%}
+          {%- set t = {'ok': true, 'error': none} -%}
+        {%- endif -%}
+        {%- set _ = res.update({r.item.name: t}) -%}
       {%- endfor -%}
       {%- set ns = namespace(out=[]) -%}
       {%- for r in symo_dnf_repos -%}
-        {%- set t = res.get(r.name, {'ok': not r.affected, 'error': none if not r.affected else 'not tested'}) -%}
-        {%- set ns.out = ns.out + [r | combine({'available': t.ok, 'error': t.error})] -%}
+        {%- set t = res.get(r.name, {'ok': true, 'error': none}) -%}
+        {%- set ns.out = ns.out + [{'name': r.name, 'file': r.file, 'uri': r.uri, 'suite': r.suite, 'new_suite': r.new_suite,
+             'official': r.official, 'affected': r.affected, 'available': t.ok, 'error': t.error}] -%}
       {%- endfor -%}
       {{ ns.out }}
 
@@ -71,11 +108,12 @@
     symo_checks: >-
       {%- set aff = symo_repos | selectattr('affected') | list -%}
       {%- set missing = aff | rejectattr('available') | list -%}
+      {%- set unchanged = symo_repos | rejectattr('affected') | rejectattr('official') | list | length -%}
       {%- if missing -%}
         {%- set r = {'status': 'error', 'message': (missing | length) ~ ' third-party repositor' ~ ('y is' if missing | length == 1 else 'ies are')
               ~ ' not available for Fedora ' ~ symo_target.version ~ ': ' ~ (missing | map(attribute='name') | join(', '))} -%}
       {%- else -%}
         {%- set r = {'status': 'ok', 'message': (aff | length) ~ ' third-party repositor' ~ ('y' if aff | length == 1 else 'ies')
-              ~ ' available for Fedora ' ~ symo_target.version} -%}
+              ~ ' available for Fedora ' ~ symo_target.version ~ ((', ' ~ unchanged ~ ' unchanged') if unchanged else '')} -%}
       {%- endif -%}
       {{ symo_checks + [{'name': 'repositories'} | combine(r)] }}

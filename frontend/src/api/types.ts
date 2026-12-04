@@ -292,7 +292,7 @@ export interface PbsData {
   failed_tasks: PbsTask[];       // backup related, not OK, last 24 h
   stale_backup_hours: number; check_verify: boolean;
 }
-// Backup coverage (PVE guests ↔ PBS groups), computed in the backend
+// Backup coverage (PVE guests ↔ PBS groups), computed by backup_coverage.yml from the stored PVE / PBS results
 export type CoverageState = "ok" | "missing" | "stale" | "name_mismatch" | "not_in_job" | "unmonitored" | "other_storage" | "ignored";
 export interface CoverageStorage {
   storage: string; server: string; datastore: string; namespace: string;

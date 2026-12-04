@@ -1000,8 +1000,8 @@ async fn detect_capabilities_with_stub_commands() {
     assert!(detect(root_s).await.iter().any(|x| x == "lvm"));
 }
 
-/// The collectors are plain Ansible playbooks – no helper scripts copied to
-/// the servers.
+/// The tasks are plain Ansible playbooks – no helper scripts copied to the
+/// servers, no programs embedded in shell tasks.
 #[test]
 fn collectors_are_native_playbooks() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../ansible/playbooks");
@@ -1009,7 +1009,8 @@ fn collectors_are_native_playbooks() {
     files.extend(std::fs::read_dir(dir.join("includes")).unwrap().map(|e| e.unwrap().path()));
     for f in files.iter().filter(|p| p.extension().is_some_and(|e| e == "yml")) {
         let text = std::fs::read_to_string(f).unwrap();
-        for forbidden in ["ansible.builtin.script", "script:", "files/"] {
+        // no helper scripts and no embedded programs (heredocs, interpreters)
+        for forbidden in ["ansible.builtin.script", "script:", "files/", "<<'", "<<\"", "<<EOF", "python3 -", "python -c", "perl -e"] {
             assert!(!text.contains(forbidden), "{} uses {forbidden}", f.display());
         }
     }
@@ -1167,4 +1168,238 @@ async fn release_upgrade_blocked_without_privileges() {
     assert!(o.error.as_deref().unwrap_or("").contains("nothing was changed"), "{:?}", o.error);
     let d: ReleaseUpgradeData = serde_json::from_value(TaskKind::ReleaseUpgrade.normalize_output(o.result.expect("report kept on failure")).unwrap()).unwrap();
     assert!(!d.check_only && !d.ready && !d.upgraded && d.phase == "checks", "{d:?}");
+}
+
+/// dnf repository check of the release upgrade, with own repository files
+/// (symo_root) and a local HTTP server standing in for the repositories.
+/// Fedora only (the check runs for the distribution of the machine).
+#[tokio::test]
+async fn release_upgrade_dnf_repositories_with_local_server() {
+    if !ansible_available() {
+        return;
+    }
+    let os_release = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
+    if !os_release.lines().any(|l| l == "ID=fedora") {
+        eprintln!("not Fedora – skipping");
+        return;
+    }
+    let cur: u32 = os_release.lines().find_map(|l| l.strip_prefix("VERSION_ID=")).and_then(|v| v.trim_matches('"').parse().ok()).unwrap();
+    let target = cur + 1;
+    let arch = String::from_utf8(Command::new("uname").arg("-m").output().unwrap().stdout).unwrap().trim().to_string();
+
+    // repository content served for the target release
+    let www = tempfile::tempdir().unwrap();
+    let w = www.path();
+    std::fs::create_dir_all(w.join(format!("ok/{target}/{arch}/repodata"))).unwrap();
+    std::fs::write(w.join(format!("ok/{target}/{arch}/repodata/repomd.xml")), "<repomd/>").unwrap();
+    std::fs::write(w.join(format!("metalink-{target}.xml")),
+        r#"<?xml version="1.0"?><metalink version="3.0"><files><file name="repomd.xml"><resources><url>http://m/</url></resources></file></files></metalink>"#).unwrap();
+    std::fs::write(w.join(format!("mirrorlist-{target}")), "# no mirrors for this release\n").unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let mut server = Command::new("python3")
+        .args(["-m", "http.server", "--bind", "127.0.0.1", &port.to_string()])
+        .current_dir(w)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    for _ in 0..50 {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("etc/yum.repos.d")).unwrap();
+    let u = format!("http://127.0.0.1:{port}");
+    std::fs::write(root.path().join("etc/yum.repos.d/a.repo"), format!(
+        "[fedora]\nmetalink=https://mirrors.fedoraproject.org/metalink?repo=fedora-$releasever&arch=$basearch\n\n\
+         [symo-ok]\nname=ok\nbaseurl={u}/ok/$releasever/$basearch/\nenabled=1\n\n\
+         [symo-missing]\nbaseurl={u}/missing/$releasever/\n\n\
+         [symo-static]\nbaseurl={u}/static/\n\n\
+         [symo-disabled]\nbaseurl={u}/disabled/$releasever/\nenabled=0\n\n\
+         [symo-metalink]\nmetalink={u}/metalink-$releasever.xml\n\n\
+         [symo-mirrorlist]\nmirrorlist={u}/mirrorlist-${{releasever}}\n")).unwrap();
+    std::fs::write(root.path().join("etc/yum.repos.d/b.repo"), format!("[symo-ok]\nbaseurl={u}/other/$releasever/\n")).unwrap();
+
+    let vars = json!({"check_only": true, "min_free_gb": 1, "symo_root": root.path().display().to_string(),
+                      "symo_env": {"no_proxy": "127.0.0.1", "NO_PROXY": "127.0.0.1"}});
+    let o = runner().run("release_upgrade.yml", &Target::local(), &vars).await.unwrap();
+    server.kill().ok();
+    assert!(o.success, "{:?}\n{}", o.error, o.output);
+    let d: ReleaseUpgradeData = serde_json::from_value(TaskKind::ReleaseUpgrade.normalize_output(o.result.unwrap()).unwrap()).unwrap();
+    let repo = |name: &str| d.repos.iter().find(|r| r.name == name).unwrap_or_else(|| panic!("{name}: {:?}", d.repos));
+    assert!(repo("fedora").official && !repo("fedora").affected, "Fedora's own repositories are not tested");
+    let ok = repo("symo-ok");
+    assert!(ok.affected && ok.available, "{ok:?}");
+    assert_eq!(d.repos.iter().filter(|r| r.name == "symo-ok").count(), 1, "first definition of an id wins");
+    let missing = repo("symo-missing");
+    assert!(missing.affected && !missing.available && missing.error.as_deref() == Some("HTTP 404"), "{missing:?}");
+    assert!(!repo("symo-static").affected && repo("symo-static").available, "no $releasever: unchanged");
+    assert!(!d.repos.iter().any(|r| r.name == "symo-disabled"), "disabled repositories are skipped");
+    assert!(repo("symo-metalink").available, "{:?}", repo("symo-metalink"));
+    let ml = repo("symo-mirrorlist");
+    assert!(!ml.available && ml.error.as_deref().unwrap_or("").contains("mirrorlist is empty"), "{ml:?}");
+    let check = d.checks.iter().find(|c| c.name == "repositories").unwrap();
+    assert_eq!(check.status, "error");
+    assert!(check.message.starts_with("2 third-party repositories are not available"), "{}", check.message);
+    assert!(check.message.contains("symo-missing") && check.message.contains("symo-mirrorlist"), "{}", check.message);
+}
+
+// ---------------- Backup coverage (no connection, stored data only) ----------------
+
+fn cov_now() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+fn cov_pve() -> Value {
+    let guest = |vmid: u64, name: &str, kind: &str, node: &str, template: bool| {
+        json!({"vmid": vmid, "name": name, "kind": kind, "node": node, "status": "running", "template": template})
+    };
+    json!({
+        "available": true, "error": null, "version": "9.1", "node": "n1", "cluster_name": "c",
+        "guests": [
+            guest(100, "web", "qemu", "n1", false), guest(101, "db", "qemu", "n2", false),
+            guest(102, "newname", "qemu", "n1", false), guest(200, "dns", "lxc", "n1", false),
+            guest(300, "tpl", "qemu", "n1", true), guest(301, "scratch", "qemu", "n1", false)
+        ],
+        "pbs_storages": [
+            {"name": "backup", "server": "10.0.0.9", "datastore": "store1", "namespace": "", "fingerprint": "AA:BB", "disabled": false}
+        ],
+        "backup_jobs": [
+            {"id": "job1", "comment": "nightly", "enabled": true, "storage": "backup", "notes_template": "{{guestname}}", "guests": [100, 101, 102, 200]},
+            {"id": "job2", "comment": null, "enabled": false, "storage": "backup", "notes_template": null, "guests": [301]}
+        ]
+    })
+}
+
+fn cov_group(kind: &str, id: &str, age_h: i64, comment: &str) -> Value {
+    json!({"store": "store1", "ns": "", "kind": kind, "id": id, "count": 3, "last_backup": cov_now() - age_h * 3600,
+           "size_bytes": 1000, "comment": comment, "verify_state": null})
+}
+
+fn cov_pbs(fingerprint: &str, addresses: &[&str], groups: Vec<Value>) -> Value {
+    json!({"server_id": 7, "name": "pbs1", "hostname": "pbs1.example.com", "data": {
+        "hostname": "pbs1.example.com", "addresses": addresses, "fingerprint": fingerprint,
+        "datastores": [{"name": "store1"}], "groups": groups}})
+}
+
+async fn run_coverage(params: Value, pve: Value, sources: Vec<Value>) -> BackupCoverageData {
+    if !ansible_available() {
+        panic!("ansible-playbook required");
+    }
+    let kind = TaskKind::BackupCoverage;
+    let params = kind.sanitize_params(&params).expect("valid params");
+    let params = symoi::executor::coverage_params(params, &pve, &Value::Array(sources));
+    let outcome = runner().run(&kind.playbook(), &Target::local(), &params).await.expect("runner error");
+    assert!(outcome.success, "backup coverage failed: {:?}\n{}", outcome.error, outcome.output);
+    let v = kind.normalize_output(outcome.result.unwrap()).unwrap();
+    serde_json::from_value(v).unwrap()
+}
+
+fn cov_state(d: &BackupCoverageData, vmid: u64) -> String {
+    d.guests.iter().find(|g| g.vmid == vmid).unwrap().state.clone()
+}
+
+#[tokio::test]
+async fn backup_coverage_states_per_guest() {
+    if !ansible_available() {
+        return;
+    }
+    let src = cov_pbs("aa:bb", &["10.0.0.99"], vec![
+        cov_group("vm", "100", 10, "web"),
+        cov_group("vm", "101", 50, "db"),
+        cov_group("vm", "102", 5, "oldname"),
+        cov_group("vm", "999", 5, "gone"),
+    ]);
+    let d = run_coverage(json!({}), cov_pve(), vec![src]).await;
+    assert_eq!(d.storages[0].matched_by.as_deref(), Some("fingerprint"), "case-insensitive fingerprint");
+    assert!(d.storages[0].datastore_found);
+    assert_eq!(d.max_age_hours, 36);
+    assert!(d.report_not_in_job);
+    assert_eq!(cov_state(&d, 100), "ok");
+    assert_eq!(cov_state(&d, 101), "stale");
+    assert_eq!(cov_state(&d, 102), "name_mismatch");
+    assert_eq!(cov_state(&d, 200), "missing", "ct/200 does not exist");
+    assert_eq!(cov_state(&d, 300), "not_in_job");
+    assert_eq!(cov_state(&d, 301), "not_in_job", "only in a disabled job");
+    let g = |id: u64| d.guests.iter().find(|g| g.vmid == id).unwrap();
+    assert!(g(200).message.contains("ct/200"), "{}", g(200).message);
+    assert_eq!(g(300).message, "template, in no backup job");
+    assert!(g(101).message.contains("is 2 days old"), "{}", g(101).message);
+    assert!(g(102).message.contains("belongs to 'oldname'"), "{}", g(102).message);
+    assert_eq!(g(100).jobs, vec!["nightly".to_string()]);
+    assert_eq!(d.guests.iter().map(|g| g.vmid).collect::<Vec<_>>(), vec![100, 101, 102, 200, 300, 301], "sorted by VMID");
+    assert_eq!(d.orphans.len(), 1);
+    assert_eq!(d.orphans[0].group, "vm/999");
+    assert_eq!((d.node.as_deref(), d.cluster_name.as_deref()), (Some("n1"), Some("c")));
+}
+
+#[tokio::test]
+async fn backup_coverage_matching_by_address_and_hostname() {
+    if !ansible_available() {
+        return;
+    }
+    let d = run_coverage(json!({}), cov_pve(), vec![cov_pbs("cc:dd", &["10.0.0.9"], vec![])]).await;
+    assert_eq!(d.storages[0].matched_by.as_deref(), Some("address"));
+    assert_eq!(cov_state(&d, 100), "missing");
+    let mut p = cov_pve();
+    p["pbs_storages"][0]["server"] = json!("PBS1");
+    p["pbs_storages"][0]["fingerprint"] = Value::Null;
+    let d = run_coverage(json!({}), p, vec![cov_pbs("cc:dd", &[], vec![])]).await;
+    assert_eq!(d.storages[0].matched_by.as_deref(), Some("hostname"), "short name of the configured host name");
+    // no monitored PBS: unmonitored, not missing
+    let d = run_coverage(json!({}), cov_pve(), vec![]).await;
+    assert_eq!(d.storages[0].pbs_server, None);
+    assert_eq!(cov_state(&d, 100), "unmonitored");
+    assert!(d.orphans.is_empty());
+}
+
+#[tokio::test]
+async fn backup_coverage_ignored_and_params() {
+    if !ansible_available() {
+        return;
+    }
+    let params = json!({"max_age_hours": 100, "ignore_vmids": ["200"], "report_not_in_job": false});
+    let src = cov_pbs("aa:bb", &[], vec![cov_group("vm", "100", 10, "web"), cov_group("vm", "101", 50, "db")]);
+    let d = run_coverage(params, cov_pve(), vec![src]).await;
+    assert!(!d.report_not_in_job);
+    assert_eq!(d.max_age_hours, 100);
+    assert_eq!(cov_state(&d, 101), "ok", "within 100 hours");
+    assert_eq!(cov_state(&d, 200), "ignored");
+    // a different namespace does not count
+    let mut pv = cov_pve();
+    pv["pbs_storages"][0]["namespace"] = json!("prod");
+    let src = cov_pbs("aa:bb", &[], vec![cov_group("vm", "100", 10, "web")]);
+    assert_eq!(cov_state(&run_coverage(json!({}), pv, vec![src]).await, 100), "missing");
+}
+
+/// Guest names, job comments and snapshot comments come from the servers:
+/// they must reach the result literally and never be templated by Ansible.
+#[tokio::test]
+async fn backup_coverage_does_not_template_server_data() {
+    if !ansible_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("PWNED");
+    let evil = format!("{{{{ lookup('pipe', 'touch {}') }}}}", marker.display());
+    let mut p = cov_pve();
+    p["guests"][0]["name"] = json!(evil);
+    p["guests"][1]["name"] = json!("{{guestname}}");
+    p["backup_jobs"][0]["comment"] = json!(evil);
+    p["cluster_name"] = json!(evil);
+    let mut src = cov_pbs("aa:bb", &[], vec![cov_group("vm", "100", 1, "{{ undefined_var }}"), cov_group("vm", "999", 1, &evil)]);
+    src["name"] = json!(format!("pbs {evil}"));
+    let d = run_coverage(json!({}), p, vec![src]).await;
+    assert!(!marker.exists(), "a lookup in the data was executed");
+    let g = |id: u64| d.guests.iter().find(|g| g.vmid == id).unwrap();
+    assert_eq!(g(100).name, evil);
+    assert_eq!(g(101).name, "{{guestname}}");
+    assert_eq!(g(100).jobs, vec![evil.clone()]);
+    assert_eq!(d.cluster_name.as_deref(), Some(evil.as_str()));
+    assert_eq!(g(100).targets[0].comment.as_deref(), Some("{{ undefined_var }}"));
+    assert!(g(100).message.contains("{{ undefined_var }}"), "{}", g(100).message);
+    assert_eq!(d.orphans[0].comment.as_deref(), Some(evil.as_str()));
 }

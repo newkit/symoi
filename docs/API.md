@@ -17,7 +17,7 @@ export type TaskKind =
   | "upgrade" | "autoremove" | "cleanup" | "reboot"          // maintenance: changes the server
   | "release_upgrade"
   | "pbs"                                                    // Proxmox Backup Server (capability pbs)
-  | "backup_coverage"                                        // PVE guests ↔ PBS backups, runs inside the backend
+  | "backup_coverage"                                        // PVE guests ↔ PBS backups, playbook on stored data, no connection
   | "log_analysis"                                           // analyze: LLM, runs inside the backend
   | "custom";                                                // own playbook (Task.playbook)
 

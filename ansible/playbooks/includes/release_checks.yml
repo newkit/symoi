@@ -4,17 +4,25 @@
 # warning | error, message} to symo_checks and sets symo_from, symo_target
 # ({version, codename, name}) and symo_repos.
 # Ansible's virtualization facts show the host's hypervisor inside a container
-- name: Detect a container
-  ansible.builtin.shell: |
-    { [ -f /run/.containerenv ] || [ -f /.dockerenv ]; } && echo container
-    command -v systemd-detect-virt >/dev/null 2>&1 && systemd-detect-virt --container --quiet && echo container
-    true
-  register: container_detect
+- name: Container marker files
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop: [/run/.containerenv, /.dockerenv]
+  register: container_markers
+
+- name: Container according to systemd
+  ansible.builtin.command:
+    argv: [systemd-detect-virt, --container]
+  register: container_virt
   changed_when: false
+  failed_when: false
 
 - name: Container or not
   ansible.builtin.set_fact:
-    in_container: "{{ in_container | bool or 'container' in container_detect.stdout_lines }}"
+    in_container: >-
+      {{ in_container | bool
+         or container_markers.results | selectattr('stat.exists') | list | length > 0
+         or (container_virt.rc | default(1) == 0 and (container_virt.stdout | default('') | trim) not in ['', 'none']) }}
 
 - name: Current release
   ansible.builtin.set_fact:
@@ -32,20 +40,18 @@
 # Proxmox VE / Backup Server are Debian based, but upgrading them like plain
 # Debian breaks them (pve8to9 / pbs3to4 procedures, own repositories)
 - name: Detect Proxmox products
-  ansible.builtin.shell: |
-    [ -d /etc/pve ] && echo pve
-    command -v pveversion >/dev/null 2>&1 && echo pve
-    command -v proxmox-backup-manager >/dev/null 2>&1 && echo pbs
-    true
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop: [/etc/pve, /usr/bin/pveversion, /etc/proxmox-backup, /usr/sbin/proxmox-backup-manager]
   register: proxmox_detect
-  changed_when: false
 
 - name: Check the distribution
   ansible.builtin.set_fact:
-    symo_supported: "{{ family != 'unsupported' and proxmox_detect.stdout | trim == '' }}"
+    symo_supported: "{{ family != 'unsupported' and proxmox_detect.results | selectattr('stat.exists') | list | length == 0 }}"
     symo_checks: >-
-      {%- set pve = 'pve' in proxmox_detect.stdout_lines -%}
-      {%- set pbs = 'pbs' in proxmox_detect.stdout_lines -%}
+      {%- set found = proxmox_detect.results | selectattr('stat.exists') | map(attribute='item') | list -%}
+      {%- set pve = found | select('in', ['/etc/pve', '/usr/bin/pveversion']) | list | length > 0 -%}
+      {%- set pbs = found | select('in', ['/etc/proxmox-backup', '/usr/sbin/proxmox-backup-manager']) | list | length > 0 -%}
       {%- if pve or pbs -%}
         {%- set msg = (('Proxmox VE' if pve else 'Proxmox Backup Server') ~ ' has its own upgrade procedure ('
                        ~ ('pve8to9' if pve else 'pbs3to4') ~ ', Proxmox repositories) – not supported here') -%}
@@ -141,10 +147,9 @@
       failed_when: false
 
     - name: Find do-release-upgrade
-      ansible.builtin.shell: command -v do-release-upgrade
+      ansible.builtin.stat:
+        path: /usr/bin/do-release-upgrade
       register: ubu_dru
-      changed_when: false
-      failed_when: false
 
     - name: Upgrade policy
       ansible.builtin.set_fact:
@@ -153,23 +158,22 @@
           {%- set m = txt | regex_findall('(?m)^\s*Prompt\s*=\s*(\w+)') -%}
           {{ (m | last | lower) if m else 'lts' }}
 
-    # fetched with apt's transport: honours the apt proxy configuration
+    # fetched from the server (http_proxy / https_proxy of the environment apply)
     - name: Releases offered by Ubuntu
-      ansible.builtin.shell: |
-        d=$(mktemp -d) && trap 'rm -rf "$d"' EXIT
-        /usr/lib/apt/apt-helper download-file "https://changelogs.ubuntu.com/meta-release{{ '-lts' if ubu_prompt == 'lts' else '' }}" "$d/m" >"$d/log" 2>&1 \
-          && cat "$d/m" || { tail -n 3 "$d/log" >&2; exit 1; }
+      ansible.builtin.uri:
+        url: "https://changelogs.ubuntu.com/meta-release{{ '-lts' if ubu_prompt == 'lts' else '' }}"
+        return_content: true
+        timeout: 60
+        status_code: [200]
       register: ubu_meta
-      changed_when: false
       failed_when: false
-      timeout: 120
       when: ubu_prompt != 'never'
 
     - name: Check the Ubuntu target
       ansible.builtin.set_fact:
         ubu_next: >-
           {%- set ns = namespace(found=false, next={}) -%}
-          {%- for block in (ubu_meta.stdout | default('')).split('\n\n') -%}
+          {%- for block in (ubu_meta.content | default('')).split('\n\n') -%}
             {%- set e = {} -%}
             {%- for line in block.splitlines() if ':' in line -%}
               {%- set _ = e.update({line.split(':', 1)[0] | trim: line.split(':', 1)[1] | trim}) -%}
@@ -188,14 +192,14 @@
           codename: "{{ ubu_next.Dist | default('') }}"
           name: "Ubuntu {{ ubu_next.Version | default('?') }} ({{ ubu_next.Dist | default('?') }})"
         symo_checks: >-
-          {%- if ubu_dru.rc != 0 -%}
+          {%- if not ubu_dru.stat.exists -%}
             {%- set r = {'status': 'error', 'message': 'do-release-upgrade is missing – install ubuntu-release-upgrader-core'} -%}
           {%- elif ubu_prompt == 'never' -%}
             {%- set r = {'status': 'error', 'message': 'release upgrades are disabled (Prompt=never in /etc/update-manager/release-upgrades)'} -%}
           {%- elif target_release | default('') | string | trim -%}
             {%- set r = {'status': 'error', 'message': 'a target release cannot be chosen on Ubuntu – do-release-upgrade goes to the next release offered (policy: ' ~ ubu_prompt ~ ')'} -%}
-          {%- elif ubu_meta.rc | default(1) != 0 -%}
-            {%- set r = {'status': 'error', 'message': 'could not read the releases offered by Ubuntu: ' ~ (ubu_meta.stderr | default('no answer') | trim | truncate(200))} -%}
+          {%- elif ubu_meta.status | default(-1) != 200 -%}
+            {%- set r = {'status': 'error', 'message': 'could not read the releases offered by Ubuntu: ' ~ (ubu_meta.msg | default('no answer') | trim | truncate(200))} -%}
           {%- elif not ubu_next -%}
             {%- set r = {'status': 'error', 'message': 'no newer release is offered for ' ~ symo_from.codename ~ ' (policy: ' ~ ubu_prompt ~ ')'} -%}
           {%- else -%}
@@ -280,26 +284,26 @@
   when: symo_supported | bool and family == 'debian' and symo_target.codename
   block:
     - name: Read the target's Release file
-      ansible.builtin.shell: |
-        d=$(mktemp -d) && trap 'rm -rf "$d"' EXIT
-        /usr/lib/apt/apt-helper download-file "{{ (symo_repos | selectattr('official') | selectattr('suite', 'equalto', symo_from.codename)
-            | map(attribute='uri') | first | default('http://deb.debian.org/debian')) | regex_replace('/+$', '') }}/dists/{{ symo_target.codename }}/Release" "$d/r" >"$d/log" 2>&1 \
-          && grep -m1 '^Suite:' "$d/r" || { tail -n 3 "$d/log" >&2; exit 1; }
+      ansible.builtin.uri:
+        url: >-
+          {{ (symo_repos | selectattr('official') | selectattr('suite', 'equalto', symo_from.codename) | selectattr('uri', 'match', '^https?://')
+              | map(attribute='uri') | first | default('http://deb.debian.org/debian')) | regex_replace('/+$', '') }}/dists/{{ symo_target.codename }}/Release
+        return_content: true
+        timeout: 60
+        status_code: [200]
       register: deb_release
-      changed_when: false
       failed_when: false
-      timeout: 120
 
     - name: Record the release state
       ansible.builtin.set_fact:
         symo_checks: >-
-          {%- set suite = (deb_release.stdout | default('')) | regex_findall('(?m)^Suite:\s*(\S+)') | first | default('') -%}
+          {%- set suite = (deb_release.content | default('')) | regex_findall('(?m)^Suite:\s*(\S+)') | first | default('') -%}
           {%- if suite in ['stable', 'oldstable'] -%}
             {%- set r = {'status': 'ok', 'message': symo_target.codename ~ ' is released (' ~ suite ~ ')'} -%}
           {%- elif suite -%}
             {%- set r = {'status': 'warning' if allow_unreleased | default(false) | bool else 'error',
                          'message': symo_target.codename ~ ' is not released yet (' ~ suite ~ ')' ~ (' – allowed by parameter' if allow_unreleased | default(false) | bool else '')} -%}
           {%- else -%}
-            {%- set r = {'status': 'error', 'message': 'could not read the Release file of ' ~ symo_target.codename ~ ': ' ~ (deb_release.stderr | default('no answer') | trim | truncate(200))} -%}
+            {%- set r = {'status': 'error', 'message': 'could not read the Release file of ' ~ symo_target.codename ~ ': ' ~ (deb_release.msg | default('no answer') | trim | truncate(200))} -%}
           {%- endif -%}
           {{ symo_checks + [{'name': 'target released'} | combine(r)] }}

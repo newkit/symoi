@@ -1,43 +1,32 @@
 ---
 # Release upgrade checks: apt repositories (Debian / Ubuntu). Changes nothing.
-# Every enabled source whose suite contains the current codename (bookworm,
-# bookworm-security, bookworm-pgdg, …) is tested for the target codename:
-# <uri>/dists/<new suite>/InRelease (or Release) must exist. The download
-# uses apt's own transport (apt-helper), so apt proxies and auth.conf apply.
-# Suites without the codename (stable, ./ flat repositories) are not touched
-# by the upgrade and reported as unchanged.
+# The sources (sources.list, *.list, deb822 *.sources) are read with slurp and
+# parsed in Jinja. Every enabled source whose suite contains the current
+# codename (bookworm, bookworm-security, bookworm-pgdg, …) is tested for the
+# target codename with the uri module: <uri>/dists/<new suite>/InRelease (or
+# Release) must exist. The request is made from the server (http_proxy /
+# https_proxy of the environment apply; apt's own proxy settings and
+# auth.conf do not). Suites without the codename (stable, ./ flat
+# repositories) are not touched by the upgrade and reported as unchanged.
 # Sets symo_repos and appends a "repositories" check.
-- name: List the enabled apt sources
-  ansible.builtin.shell: |
-    for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list; do
-      [ -f "$f" ] || continue
-      sed -e 's/#.*//' "$f" | awk -v f="$f" '
-        $1 == "deb" || $1 == "deb-src" {
-          i = 2
-          if ($2 ~ /^\[/) { while (i <= NF && $i !~ /\]$/) i++; i++ }
-          if (i + 1 <= NF) printf "%s\t%s\t%s\n", f, $i, $(i + 1)
-        }'
-    done
-    for f in /etc/apt/sources.list.d/*.sources; do
-      [ -f "$f" ] || continue
-      awk -v f="$f" '
-        function flush(   n, m, a, b, u, s) {
-          if (uris != "" && enabled != "no") {
-            n = split(uris, u, " "); m = split(suites, s, " ")
-            for (a = 1; a <= n; a++) for (b = 1; b <= m; b++) printf "%s\t%s\t%s\n", f, u[a], s[b]
-          }
-          uris = ""; suites = ""; enabled = ""
-        }
-        /^[[:space:]]*#/ { next }
-        /^[[:space:]]*$/ { flush(); next }
-        {
-          k = tolower($1); sub(/:$/, "", k); v = $0; sub(/^[^:]*:[[:space:]]*/, "", v)
-          if (k == "uris") uris = v; else if (k == "suites") suites = v; else if (k == "enabled") enabled = tolower(v)
-        }
-        END { flush() }' "$f"
-    done
+- name: Find the apt source files
+  ansible.builtin.find:
+    paths: "{{ symo_root }}/etc/apt/sources.list.d"
+    patterns: ["*.list", "*.sources"]
+  register: apt_source_files
+
+- name: Main sources.list
+  ansible.builtin.stat:
+    path: "{{ symo_root }}/etc/apt/sources.list"
+  register: apt_main_list
+
+- name: Read the apt sources
+  ansible.builtin.slurp:
+    src: "{{ item }}"
+  loop: >-
+    {{ ([symo_root ~ '/etc/apt/sources.list'] if apt_main_list.stat.exists else [])
+       + (apt_source_files.files | map(attribute='path') | sort) }}
   register: apt_sources
-  changed_when: false
 
 - name: Repositories that depend on the release
   ansible.builtin.set_fact:
@@ -45,62 +34,99 @@
       {%- set cur = symo_from.codename -%}
       {%- set pat = '^(.*[-/_])?' ~ cur ~ '([-/_].*)?$' -%}
       {%- set official = '^[a-z+]*://([a-z0-9.-]+\.)?(debian\.org|ubuntu\.com|canonical\.com)(/|$)' -%}
-      {%- set ns = namespace(out=[], seen=[]) -%}
-      {%- for line in apt_sources.stdout_lines if line.split('\t') | length == 3 -%}
-        {%- set f, uri, suite = line.split('\t') -%}
-        {%- set key = uri | regex_replace('/+$', '') ~ ' ' ~ suite -%}
-        {%- if key not in ns.seen -%}
-          {%- set ns.seen = ns.seen + [key] -%}
+      {%- set ns = namespace(entries=[], out=[], seen=[]) -%}
+      {%- for f in apt_sources.results -%}
+        {%- set text = f.content | b64decode -%}
+        {%- if f.item.endswith('.sources') -%}
+          {#- deb822: stanzas separated by empty lines, "Key: value" fields -#}
+          {%- for stanza in (text | regex_replace('(?m)^[ \t]+$', '')).split('\n\n') -%}
+            {%- set fields = {} -%}
+            {%- for line in stanza.splitlines() if line.strip() and not line.lstrip().startswith('#') and ':' in line -%}
+              {%- set _ = fields.update({line.split(':', 1)[0] | trim | lower: line.split(':', 1)[1] | trim}) -%}
+            {%- endfor -%}
+            {%- if fields.get('uris') and (fields.get('enabled', 'yes') | lower) != 'no' -%}
+              {%- for u in fields.uris.split() -%}
+                {%- for s in fields.get('suites', '').split() -%}
+                  {%- set ns.entries = ns.entries + [[f.item, u, s]] -%}
+                {%- endfor -%}
+              {%- endfor -%}
+            {%- endif -%}
+          {%- endfor -%}
+        {%- else -%}
+          {#- one-line format: deb [options] uri suite components -#}
+          {%- for line in text.splitlines() -%}
+            {%- set m = line | regex_replace('#.*$', '') | regex_findall('^\s*deb(?:-src)?\s+(?:\[[^\]]*\]\s+)?(\S+)\s+(\S+)') -%}
+            {%- if m -%}
+              {%- set ns.entries = ns.entries + [[f.item, m[0][0], m[0][1]]] -%}
+            {%- endif -%}
+          {%- endfor -%}
+        {%- endif -%}
+      {%- endfor -%}
+      {%- for f, uri, suite in ns.entries -%}
+        {%- set u = uri | regex_replace('/+$', '') -%}
+        {%- if (u ~ ' ' ~ suite) not in ns.seen -%}
+          {%- set ns.seen = ns.seen + [u ~ ' ' ~ suite] -%}
           {%- set affected = cur and suite is match(pat) -%}
           {%- set ns.out = ns.out + [{
-                'name': uri | regex_replace('^[a-z+]*://', '') | regex_replace('/.*$', ''),
-                'file': f, 'uri': uri | regex_replace('/+$', ''), 'suite': suite,
+                'name': u | regex_replace('^[a-z+]*://', '') | regex_replace('/.*$', ''),
+                'file': f, 'uri': u, 'suite': suite,
                 'new_suite': suite | regex_replace('(^|[-/_])' ~ cur ~ '($|[-/_])', '\\1' ~ symo_target.codename ~ '\\2') if affected else suite,
-                'official': uri is match(official),
+                'official': u is match(official),
                 'affected': affected}] -%}
         {%- endif -%}
       {%- endfor -%}
       {{ ns.out }}
 
-- name: Test the repositories for the target release
-  ansible.builtin.shell:
-    executable: /bin/bash
-    cmd: |
-      d=$(mktemp -d) && trap 'rm -rf "$d"' EXIT
-      while IFS=' ' read -r uri suite; do
-        [ -n "$uri" ] || continue
-        case "$uri" in
-          http://*|https://*|ftp://*|tor+*|mirror+*) ;;
-          *) printf '%s\t%s\tmissing\tscheme cannot be checked (%s)\n' "$uri" "$suite" "${uri%%:*}"; continue ;;
-        esac
-        base="$uri/dists/$suite"
-        if /usr/lib/apt/apt-helper download-file "$base/InRelease" "$d/f" >"$d/log" 2>&1 \
-           || /usr/lib/apt/apt-helper download-file "$base/Release" "$d/f" >"$d/log" 2>&1; then
-          printf '%s\t%s\tok\t\n' "$uri" "$suite"
-        else
-          printf '%s\t%s\tmissing\t%s\n' "$uri" "$suite" "$(grep -v '^ *$' "$d/log" | tail -n 1 | cut -c1-200)"
-        fi
-        rm -f "$d/f"
-      done <<'EOF'
-      {% for r in symo_apt_affected if r.affected %}
-      {{ r.uri }} {{ r.new_suite }}
-      {% endfor %}
-      EOF
-  register: apt_tested
-  changed_when: false
-  timeout: 600
+- name: Release files to test
+  ansible.builtin.set_fact:
+    apt_to_test: >-
+      {{ symo_apt_affected | selectattr('affected') | selectattr('uri', 'match', '^https?://')
+         | map(attribute='uri') | zip(symo_apt_affected | selectattr('affected') | selectattr('uri', 'match', '^https?://')
+         | map(attribute='new_suite')) | map('join', ' ') | unique | list }}
+
+- name: Test InRelease for the target release
+  ansible.builtin.uri:
+    url: "{{ item.split(' ')[0] }}/dists/{{ item.split(' ')[1] }}/InRelease"
+    method: GET
+    timeout: 30
+    status_code: [200]
+  loop: "{{ apt_to_test }}"
+  register: apt_inrelease
+  failed_when: false
+
+- name: Test Release where InRelease is missing
+  ansible.builtin.uri:
+    url: "{{ item.item.split(' ')[0] }}/dists/{{ item.item.split(' ')[1] }}/Release"
+    method: GET
+    timeout: 30
+    status_code: [200]
+  loop: "{{ apt_inrelease.results | rejectattr('status', 'equalto', 200) | list }}"
+  loop_control:
+    label: "{{ item.item }}"
+  register: apt_release
+  failed_when: false
 
 - name: Record the repositories
   ansible.builtin.set_fact:
     symo_repos: >-
       {%- set res = {} -%}
-      {%- for line in apt_tested.stdout_lines if line.split('\t') | length >= 3 -%}
-        {%- set p = line.split('\t') -%}
-        {%- set _ = res.update({p[0] ~ ' ' ~ p[1]: {'ok': p[2] == 'ok', 'error': (p[3] if p | length > 3 else '') or none}}) -%}
+      {%- for r in apt_inrelease.results if r.status | default(-1) == 200 -%}
+        {%- set _ = res.update({r.item: {'ok': true, 'error': none}}) -%}
+      {%- endfor -%}
+      {%- for r in apt_release.results -%}
+        {%- set ok = r.status | default(-1) == 200 -%}
+        {%- set err = 'HTTP ' ~ r.status if r.status | default(-1) > 0 else (r.msg | default('no answer') | truncate(200)) -%}
+        {%- set _ = res.update({r.item.item: {'ok': ok, 'error': none if ok else err}}) -%}
       {%- endfor -%}
       {%- set ns = namespace(out=[]) -%}
       {%- for r in symo_apt_affected -%}
-        {%- set t = res.get(r.uri ~ ' ' ~ r.new_suite, {'ok': not r.affected, 'error': none if not r.affected else 'not tested'}) -%}
+        {%- if not r.affected -%}
+          {%- set t = {'ok': true, 'error': none} -%}
+        {%- elif r.uri is not match('^https?://') -%}
+          {%- set t = {'ok': false, 'error': 'scheme cannot be checked (' ~ r.uri.split(':')[0] ~ ')'} -%}
+        {%- else -%}
+          {%- set t = res.get(r.uri ~ ' ' ~ r.new_suite, {'ok': false, 'error': 'not tested'}) -%}
+        {%- endif -%}
         {%- set ns.out = ns.out + [r | combine({'available': t.ok, 'error': t.error})] -%}
       {%- endfor -%}
       {{ ns.out }}

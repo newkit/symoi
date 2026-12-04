@@ -21,7 +21,7 @@ in a web UI with a green / yellow / red status per server.
 | Status | LVM: volume groups, physical volumes (missing), logical volumes (state, health), thin pool / snapshot usage | `lvm.yml` |
 | Status | Proxmox VE: quorum, nodes, VMs/containers, storages, last backup jobs (`pvesh`) | `proxmox.yml` |
 | Status | Proxmox Backup Server: datastores (usage, estimated full date), garbage collection, verify/sync/prune jobs, backup groups (age, verification), failed backup tasks | `pbs.yml` |
-| Status | **Backup coverage**: every guest of a Proxmox VE cluster in a backup job has a recent backup on the (monitored) PBS; guests in no job | – (runs in the backend) |
+| Status | **Backup coverage**: every guest of a Proxmox VE cluster in a backup job has a recent backup on the (monitored) PBS; guests in no job | `backup_coverage.yml` (stored data only, no connection) |
 | Status | pfSense: version, pf state/state table, rules, CARP, gateways, services | `pfsense.yml` |
 | Status | OPNsense: version, pf state/state table, rules, CARP, gateways | `opnsense.yml` |
 | Status | Apache / nginx: version, running/enabled, config test, ports, vhosts, TLS certificate expiry, access/error logs, usage statistics | `webserver.yml` |

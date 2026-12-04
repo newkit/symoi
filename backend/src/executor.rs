@@ -1,7 +1,7 @@
 //! Executes a task on a server: run the playbook, store results and logs.
 
 use crate::{
-    analysis, coverage,
+    analysis,
     ansible::{Outcome, Playbook, Runner, Target},
     db,
     kinds::{LogsData, LogsDataFile, LogsPlaybookFile, LogsPlaybookOutput, OsInfoData, ProxmoxData, TaskKind},
@@ -143,6 +143,13 @@ impl Executor {
             None if kind == TaskKind::Custom => anyhow::bail!("custom task without a playbook"),
             None => Playbook::File(&file),
         };
+        let params = match kind {
+            TaskKind::BackupCoverage => match self.coverage_vars(server, params).await? {
+                Ok(p) => p,
+                Err(e) => return Ok((String::new(), Err((false, e)))),
+            },
+            _ => params,
+        };
         let outcome = runner.run_playbook(playbook, &target, &params, timeout).await?;
         if !outcome.success {
             let err = outcome.error.clone().unwrap_or_else(|| "unknown error".into());
@@ -237,40 +244,40 @@ impl Executor {
                     Err(e) => Ok((String::new(), Err((false, e)))),
                 }
             }
-            TaskKind::BackupCoverage => {
-                let pve: Option<ProxmoxData> = sqlx::query_as::<_, (Value,)>(
-                    "SELECT data FROM results WHERE server_id = $1 AND kind = 'proxmox' ORDER BY collected_at DESC LIMIT 1",
-                )
-                .bind(server.id)
-                .fetch_optional(pool)
-                .await?
-                .and_then(|(v,)| serde_json::from_value(v).ok());
-                let Some(pve) = pve.filter(|p| p.available && p.error.is_none()) else {
-                    return Ok((String::new(), Err((false, "no Proxmox VE data of this server yet – run the Proxmox VE task first".into()))));
-                };
-                // newest result of every monitored, enabled Backup Server
-                let rows = sqlx::query_as::<_, (i64, String, String, Value)>(
-                    "SELECT DISTINCT ON (r.server_id) r.server_id, s.name, s.hostname, r.data FROM results r \
-                     JOIN servers s ON s.id = r.server_id WHERE r.kind = 'pbs' AND s.enabled \
-                     ORDER BY r.server_id, r.collected_at DESC",
-                )
-                .fetch_all(pool)
-                .await?;
-                let sources: Vec<coverage::PbsSource> = rows
-                    .into_iter()
-                    .filter_map(|(server_id, name, hostname, v)| {
-                        serde_json::from_value(v).ok().map(|data| coverage::PbsSource { server_id, name, hostname, data })
-                    })
-                    .collect();
-                let p = coverage::CoverageParams::from_value(params);
-                let data = coverage::compute(&pve, &sources, &p, chrono::Utc::now().timestamp());
-                let log = coverage::summary(&data);
-                let data = serde_json::to_value(data)?;
-                self.store_result(server.id, task.id, run_id, kind, &data).await?;
-                Ok((log, Ok(())))
-            }
             _ => anyhow::bail!("{kind} has no internal implementation"),
         }
+    }
+
+    /// Backup coverage compares stored data only: the latest Proxmox VE result
+    /// of this server and the latest result of every monitored Backup Server
+    /// are passed to the playbook as variables.
+    async fn coverage_vars(&self, server: &ServerRow, params: Value) -> anyhow::Result<Result<Value, String>> {
+        let pool = &self.inner.pool;
+        let pve: Option<Value> = sqlx::query_as::<_, (Value,)>(
+            "SELECT data FROM results WHERE server_id = $1 AND kind = 'proxmox' ORDER BY collected_at DESC LIMIT 1",
+        )
+        .bind(server.id)
+        .fetch_optional(pool)
+        .await?
+        .map(|(v,)| v);
+        let Some(pve) = pve.filter(|p| {
+            serde_json::from_value::<ProxmoxData>(p.clone()).is_ok_and(|d| d.available && d.error.is_none())
+        }) else {
+            return Ok(Err("no Proxmox VE data of this server yet – run the Proxmox VE task first".into()));
+        };
+        // newest result of every monitored, enabled Backup Server
+        let rows = sqlx::query_as::<_, (i64, String, String, Value)>(
+            "SELECT DISTINCT ON (r.server_id) r.server_id, s.name, s.hostname, r.data FROM results r \
+             JOIN servers s ON s.id = r.server_id WHERE r.kind = 'pbs' AND s.enabled \
+             ORDER BY r.server_id, r.collected_at DESC",
+        )
+        .fetch_all(pool)
+        .await?;
+        let sources: Vec<Value> = rows
+            .into_iter()
+            .map(|(server_id, name, hostname, data)| json!({"server_id": server_id, "name": name, "hostname": hostname, "data": data}))
+            .collect();
+        Ok(Ok(coverage_params(params, &pve, &Value::Array(sources))))
     }
 
     /// Queue the given kinds' tasks for this server right away (data is
@@ -400,9 +407,42 @@ fn truncate_output(s: &str) -> String {
     format!("{}\n\n… [{} bytes truncated] …\n\n{}", &s[..head], tail - head, &s[tail..])
 }
 
+/// Task parameters plus the stored data for the backup coverage playbook.
+/// The data is base64 encoded JSON: Ansible templates strings in extra vars,
+/// and guest names or notes templates ("{{guestname}}") come from the servers.
+pub fn coverage_params(params: Value, pve: &Value, sources: &Value) -> Value {
+    use base64::Engine;
+    let b64 = |v: &Value| base64::engine::general_purpose::STANDARD.encode(v.to_string());
+    let mut p = match params {
+        Value::Object(m) => m,
+        _ => serde_json::Map::new(),
+    };
+    p.insert("symo_pve_b64".into(), Value::String(b64(pve)));
+    p.insert("symo_pbs_servers_b64".into(), Value::String(b64(sources)));
+    Value::Object(p)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::truncate_output;
+    use super::{coverage_params, truncate_output};
+    use base64::Engine;
+    use serde_json::json;
+
+    #[test]
+    fn coverage_params_encode_the_data() {
+        let pve = json!({"guests": [{"vmid": 100, "name": "{{ lookup('pipe','id') }}"}]});
+        let src = json!([{"server_id": 1, "name": "pbs", "hostname": "pbs1", "data": {}}]);
+        let p = coverage_params(json!({"max_age_hours": 12}), &pve, &src);
+        assert_eq!(p["max_age_hours"], 12);
+        let dec = |k: &str| -> serde_json::Value {
+            let raw = base64::engine::general_purpose::STANDARD.decode(p[k].as_str().unwrap()).unwrap();
+            serde_json::from_slice(&raw).unwrap()
+        };
+        assert_eq!(dec("symo_pve_b64"), pve);
+        assert_eq!(dec("symo_pbs_servers_b64"), src);
+        // no template markers reach the extra vars
+        assert!(!p.to_string().contains("{{"));
+    }
 
     #[test]
     fn output_truncation_keeps_head_and_tail() {

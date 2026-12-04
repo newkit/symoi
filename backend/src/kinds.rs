@@ -137,7 +137,7 @@ impl TaskKind {
 
     /// Runs inside the backend (no ansible, no connection to the server).
     pub fn is_internal(&self) -> bool {
-        matches!(self, TaskKind::LogAnalysis | TaskKind::BackupCoverage)
+        matches!(self, TaskKind::LogAnalysis)
     }
 
     pub fn group(&self) -> TaskGroup {

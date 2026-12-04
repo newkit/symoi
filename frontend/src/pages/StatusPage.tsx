@@ -8,7 +8,7 @@ import { useThresholds } from "../lib/settings";
 import { useServerStatus } from "../lib/statusPoll";
 import { formatNumber, formatPercent, relativeTime } from "../lib/format";
 import { levelToStatus, metricLevel, statusRank, statusStyle } from "../lib/status";
-import { MUTE_ALL, muteCategoryLabel, mutedUntilLabel } from "../lib/mute";
+import { MUTE_ALL, muteLabel, mutedUntilLabel } from "../lib/mute";
 import { EmptyState, ErrorBox, IssueList, PageHeader, Spinner, StatusIcon, StatusLight } from "../components/ui";
 import type { Settings } from "../api/types";
 
@@ -50,7 +50,7 @@ function ServerCard({ s, t }: { s: ServerStatus; t: Settings }) {
             {s.mutes.length > 0 && (
               <span
                 className="inline-flex items-center gap-0.5 rounded bg-zinc-200 px-1.5 py-0.5 text-[10px] font-medium uppercase text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400"
-                title={s.mutes.map((m) => `${muteCategoryLabel(m.category)} muted ${mutedUntilLabel(m)}`).join("\n")}
+                title={s.mutes.map((m) => `${muteLabel(m)} muted ${mutedUntilLabel(m)}`).join("\n")}
               >
                 <BellOff className="size-3" /> {s.mutes.some((m) => m.category === MUTE_ALL) ? "muted" : `${s.mutes.length} muted`}
               </span>

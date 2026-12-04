@@ -35,6 +35,10 @@ pub enum IssueSeverity {
 pub struct Issue {
     pub severity: IssueSeverity,
     pub category: String,
+    /// The entry the issue is about within its category (mount point,
+    /// storage, VM, …), so it can be muted on its own; None = the category
+    /// as a whole (CPU, memory, contact, …).
+    pub subject: Option<String>,
     pub message: String,
     /// Muted issues are reported but do not influence the status color.
     pub muted: bool,
@@ -94,8 +98,9 @@ pub struct StatusInput<'a> {
     pub failed_runs: Vec<(TaskKind, String)>,
     /// Latest result data per kind.
     pub latest: &'a HashMap<TaskKind, Value>,
-    /// Actively muted issue categories (`MUTE_ALL` mutes everything).
-    pub muted: &'a HashSet<String>,
+    /// Active mutes as (category, subject): subject "" = the whole category,
+    /// category `MUTE_ALL` = every alarm of the server.
+    pub muted: &'a HashSet<(String, String)>,
     /// Latest result of each custom task (task name, data).
     pub custom: &'a [(String, Value)],
 }
@@ -124,22 +129,30 @@ fn human_duration(secs: i64) -> String {
     }
 }
 
+/// Is an issue muted: all alarms, its whole category, or exactly its entry.
+pub fn is_muted(muted: &HashSet<(String, String)>, category: &str, subject: Option<&str>) -> bool {
+    let has = |c: &str, s: &str| muted.contains(&(c.to_string(), s.to_string()));
+    has(MUTE_ALL, "") || has(category, "") || subject.is_some_and(|s| !s.is_empty() && has(category, s))
+}
+
 pub fn evaluate(s: &Settings, input: &StatusInput) -> Evaluation {
     let mut issues: Vec<Issue> = Vec::new();
-    let mut push = |sev: IssueSeverity, cat: &str, msg: String| {
-        issues.push(Issue { severity: sev, category: cat.into(), message: msg, muted: false })
+    // subject: the entry an issue is about (filesystem, storage, VM, …) so
+    // that it can be muted on its own; None = the category as a whole
+    let mut push = |sev: IssueSeverity, cat: &str, subject: Option<String>, msg: String| {
+        issues.push(Issue { severity: sev, category: cat.into(), subject, message: msg, muted: false })
     };
     let mut summary = Summary::default();
     let latest = input.latest;
 
     // ---- contact ----
     if let Some(err) = &input.unreachable {
-        push(IssueSeverity::Critical, "contact", format!("Server unreachable: {err}"));
+        push(IssueSeverity::Critical, "contact", None, format!("Server unreachable: {err}"));
     }
     if let Some(t) = input.last_contact {
         let age = (input.now - t).num_seconds();
         if age > s.stale_after_seconds {
-            push(IssueSeverity::Critical, "contact", format!("No successful contact for {}", human_duration(age)));
+            push(IssueSeverity::Critical, "contact", None, format!("No successful contact for {}", human_duration(age)));
         }
     }
 
@@ -149,18 +162,18 @@ pub fn evaluate(s: &Settings, input: &StatusInput) -> Evaluation {
         summary.cpu_load_per_core = Some(per_core);
         let msg = || format!("CPU load {:.2} per core (load5 {:.2} on {} CPUs)", per_core, cpu.load5, cpu.cpu_count);
         if per_core >= s.cpu_load_crit {
-            push(IssueSeverity::Critical, "cpu", msg());
+            push(IssueSeverity::Critical, "cpu", None, msg());
         } else if per_core >= s.cpu_load_warn {
-            push(IssueSeverity::Warning, "cpu", msg());
+            push(IssueSeverity::Warning, "cpu", None, msg());
         }
     }
     if let Some(mem) = get::<MemoryData>(latest, TaskKind::Memory) {
         summary.mem_used_percent = Some(mem.mem_used_percent);
         let msg = || format!("Memory usage {:.1}%", mem.mem_used_percent);
         if mem.mem_used_percent >= s.memory_crit {
-            push(IssueSeverity::Critical, "memory", msg());
+            push(IssueSeverity::Critical, "memory", None, msg());
         } else if mem.mem_used_percent >= s.memory_warn {
-            push(IssueSeverity::Warning, "memory", msg());
+            push(IssueSeverity::Warning, "memory", None, msg());
         }
     }
     if let Some(disk) = get::<DiskData>(latest, TaskKind::Disk) {
@@ -169,9 +182,9 @@ pub fn evaluate(s: &Settings, input: &StatusInput) -> Evaluation {
         for fs in disk.filesystems.iter().filter(|f| f.size_kb > 0) {
             let msg = || format!("Filesystem {} is {:.1}% full", fs.mount, fs.used_percent);
             if fs.used_percent >= s.disk_crit {
-                push(IssueSeverity::Critical, "disk", msg());
+                push(IssueSeverity::Critical, "disk", Some(fs.mount.clone()), msg());
             } else if fs.used_percent >= s.disk_warn {
-                push(IssueSeverity::Warning, "disk", msg());
+                push(IssueSeverity::Warning, "disk", Some(fs.mount.clone()), msg());
             }
         }
     }
@@ -181,9 +194,9 @@ pub fn evaluate(s: &Settings, input: &StatusInput) -> Evaluation {
             summary.io_pressure_pct = Some(some.avg60);
             let msg = || format!("IO pressure: tasks stalled on IO {:.1}% of the time (avg60)", some.avg60);
             if some.avg60 >= s.io_pressure_crit {
-                push(IssueSeverity::Critical, "io_pressure", msg());
+                push(IssueSeverity::Critical, "io_pressure", None, msg());
             } else if some.avg60 >= s.io_pressure_warn {
-                push(IssueSeverity::Warning, "io_pressure", msg());
+                push(IssueSeverity::Warning, "io_pressure", None, msg());
             }
         } else if io.available && io.method == "iowait" {
             // kernels without PSI: iowait is the closest equivalent signal
@@ -192,9 +205,9 @@ pub fn evaluate(s: &Settings, input: &StatusInput) -> Evaluation {
                 summary.io_pressure_pct = Some(pct);
                 let msg = || format!("IO pressure: CPU idle waiting for IO {:.1}% of the time (iowait)", pct);
                 if pct >= s.io_pressure_crit {
-                    push(IssueSeverity::Critical, "io_pressure", msg());
+                    push(IssueSeverity::Critical, "io_pressure", None, msg());
                 } else if pct >= s.io_pressure_warn {
-                    push(IssueSeverity::Warning, "io_pressure", msg());
+                    push(IssueSeverity::Warning, "io_pressure", None, msg());
                 }
             }
         }
@@ -207,9 +220,9 @@ pub fn evaluate(s: &Settings, input: &StatusInput) -> Evaluation {
         for d in &dio.devices {
             let msg = || format!("Disk {} is {:.0}% busy (disk IO load)", d.name, d.utilization_percent);
             if d.utilization_percent >= s.disk_io_crit {
-                push(IssueSeverity::Critical, "disk_io", msg());
+                push(IssueSeverity::Critical, "disk_io", Some(d.name.clone()), msg());
             } else if d.utilization_percent >= s.disk_io_warn {
-                push(IssueSeverity::Warning, "disk_io", msg());
+                push(IssueSeverity::Warning, "disk_io", Some(d.name.clone()), msg());
             }
         }
     }
@@ -219,29 +232,30 @@ pub fn evaluate(s: &Settings, input: &StatusInput) -> Evaluation {
             if let Some(u) = i.utilization_percent {
                 let msg = || format!("Interface {} is at {:.0}% of its link speed", i.name, u);
                 if u >= s.net_util_crit {
-                    push(IssueSeverity::Critical, "net_io", msg());
+                    push(IssueSeverity::Critical, "net_io", Some(i.name.clone()), msg());
                 } else if u >= s.net_util_warn {
-                    push(IssueSeverity::Warning, "net_io", msg());
+                    push(IssueSeverity::Warning, "net_io", Some(i.name.clone()), msg());
                 }
             }
             let errors = i.rx_errors + i.tx_errors;
             if errors > 0 {
-                push(IssueSeverity::Warning, "net_io", format!("{errors} error(s) on interface {} during the last sample", i.name));
+                push(IssueSeverity::Warning, "net_io", Some(format!("{} errors", i.name)), format!("{errors} error(s) on interface {} during the last sample", i.name));
             }
         }
     }
     if let Some(net) = get::<NetworkData>(latest, TaskKind::Network) {
         summary.network_reachable = Some(net.reachable && net.port_open != Some(false));
         if !net.reachable {
-            push(IssueSeverity::Critical, "network", format!("Target {} is not reachable", net.target));
+            push(IssueSeverity::Critical, "network", None, format!("Target {} is not reachable", net.target));
         } else {
             if let (Some(port), Some(false)) = (net.port, net.port_open) {
-                push(IssueSeverity::Critical, "network", format!("TCP port {port} on {} is not reachable", net.target));
+                push(IssueSeverity::Critical, "network", None, format!("TCP port {port} on {} is not reachable", net.target));
             }
             if net.packet_loss_percent > 0.0 && net.received > 0 {
                 push(
                     IssueSeverity::Warning,
                     "network",
+                    None,
                     format!("{}% packet loss to {}", round1(net.packet_loss_percent), net.target),
                 );
             }
@@ -256,10 +270,10 @@ pub fn evaluate(s: &Settings, input: &StatusInput) -> Evaluation {
         summary.upgradable_count = Some(up.upgradable.len());
         summary.removable_count = Some(up.removable.len());
         if !up.upgradable.is_empty() {
-            push(IssueSeverity::Warning, "updates", format!("{} package(s) can be upgraded", up.upgradable.len()));
+            push(IssueSeverity::Warning, "updates", Some("upgradable".into()), format!("{} package(s) can be upgraded", up.upgradable.len()));
         }
         if !up.removable.is_empty() {
-            push(IssueSeverity::Warning, "updates", format!("{} package(s) can be removed", up.removable.len()));
+            push(IssueSeverity::Warning, "updates", Some("removable".into()), format!("{} package(s) can be removed", up.removable.len()));
         }
     }
     if let Some(logs) = get::<LogsData>(latest, TaskKind::Logs) {
@@ -269,7 +283,7 @@ pub fn evaluate(s: &Settings, input: &StatusInput) -> Evaluation {
         summary.log_warnings = Some(warnings);
         if errors > 0 {
             let files = logs.files.iter().filter(|f| f.error_count > 0).count();
-            push(IssueSeverity::Warning, "logs", format!("{errors} error line(s) in {files} log file(s)"));
+            push(IssueSeverity::Warning, "logs", None, format!("{errors} error line(s) in {files} log file(s)"));
         }
     }
 
@@ -282,15 +296,15 @@ pub fn evaluate(s: &Settings, input: &StatusInput) -> Evaluation {
         }
         for e in c.engines.iter().filter(|e| e.available) {
             if let Some(err) = &e.error {
-                push(IssueSeverity::Warning, "containers", format!("{}: {}", e.engine, err.chars().take(160).collect::<String>()));
+                push(IssueSeverity::Warning, "containers", Some(e.engine.clone()), format!("{}: {}", e.engine, err.chars().take(160).collect::<String>()));
             }
         }
         for (engine, x) in &all {
             if x.health.as_deref() == Some("unhealthy") {
-                push(IssueSeverity::Warning, "containers", format!("Container {} ({engine}) is unhealthy", x.name));
+                push(IssueSeverity::Warning, "containers", Some(x.name.clone()), format!("Container {} ({engine}) is unhealthy", x.name));
             }
             if matches!(x.state.as_str(), "restarting" | "dead") {
-                push(IssueSeverity::Warning, "containers", format!("Container {} ({engine}) is {}", x.name, x.state));
+                push(IssueSeverity::Warning, "containers", Some(x.name.clone()), format!("Container {} ({engine}) is {}", x.name, x.state));
             }
         }
     }
@@ -299,7 +313,7 @@ pub fn evaluate(s: &Settings, input: &StatusInput) -> Evaluation {
     if let Some(v) = get::<LibvirtData>(latest, TaskKind::Libvirt) {
         if v.available {
             if let Some(err) = &v.error {
-                push(IssueSeverity::Warning, "libvirt", format!("libvirt ({}): {}", v.uri, err.chars().take(160).collect::<String>()));
+                push(IssueSeverity::Warning, "libvirt", None, format!("libvirt ({}): {}", v.uri, err.chars().take(160).collect::<String>()));
             } else {
                 summary.vms_total = Some(v.domains.len());
                 summary.vms_running = Some(v.domains.iter().filter(|d| d.state == "running").count());
@@ -307,32 +321,32 @@ pub fn evaluate(s: &Settings, input: &StatusInput) -> Evaluation {
         }
         for d in &v.domains {
             match d.state.as_str() {
-                "crashed" => push(IssueSeverity::Critical, "libvirt", format!("VM {} has crashed", d.name)),
-                "paused" => push(IssueSeverity::Warning, "libvirt", format!("VM {} is paused", d.name)),
+                "crashed" => push(IssueSeverity::Critical, "libvirt", Some(format!("VM {}", d.name)), format!("VM {} has crashed", d.name)),
+                "paused" => push(IssueSeverity::Warning, "libvirt", Some(format!("VM {}", d.name)), format!("VM {} is paused", d.name)),
                 "running" => {}
                 other if d.autostart == Some(true) => {
-                    push(IssueSeverity::Warning, "libvirt", format!("VM {} is {other} although it is set to autostart", d.name))
+                    push(IssueSeverity::Warning, "libvirt", Some(format!("VM {}", d.name)), format!("VM {} is {other} although it is set to autostart", d.name))
                 }
                 _ => {}
             }
         }
         for p in &v.pools {
             if p.state != "running" {
-                push(IssueSeverity::Warning, "libvirt", format!("Storage pool {} is {}", p.name, p.state));
+                push(IssueSeverity::Warning, "libvirt", Some(format!("pool {}", p.name)), format!("Storage pool {} is {}", p.name, p.state));
             } else if let (Some(cap), Some(alloc)) = (p.capacity_bytes, p.allocation_bytes) {
                 if cap > 0 {
                     let used = alloc as f64 * 100.0 / cap as f64;
                     let msg = || format!("Storage pool {} is {used:.1}% full", p.name);
                     if used >= s.disk_crit {
-                        push(IssueSeverity::Critical, "libvirt", msg());
+                        push(IssueSeverity::Critical, "libvirt", Some(format!("pool {}", p.name)), msg());
                     } else if used >= s.disk_warn {
-                        push(IssueSeverity::Warning, "libvirt", msg());
+                        push(IssueSeverity::Warning, "libvirt", Some(format!("pool {}", p.name)), msg());
                     }
                 }
             }
         }
         for n in v.networks.iter().filter(|n| !n.active && n.autostart) {
-            push(IssueSeverity::Warning, "libvirt", format!("Network {} is inactive although it is set to autostart", n.name));
+            push(IssueSeverity::Warning, "libvirt", Some(format!("network {}", n.name)), format!("Network {} is inactive although it is set to autostart", n.name));
         }
     }
 
@@ -350,16 +364,16 @@ pub fn evaluate(s: &Settings, input: &StatusInput) -> Evaluation {
                 _ => "LXC",
             };
             if let Some(err) = &m.error {
-                push(IssueSeverity::Warning, "lxc", format!("{mgr}: {}", err.chars().take(160).collect::<String>()));
+                push(IssueSeverity::Warning, "lxc", Some(mgr.into()), format!("{mgr}: {}", err.chars().take(160).collect::<String>()));
             }
             for c in &m.containers {
                 let what = if c.kind == "vm" { "VM" } else { "Container" };
                 match c.state.as_str() {
                     "running" => {}
-                    "frozen" => push(IssueSeverity::Warning, "lxc", format!("{mgr} {what} {} is frozen", c.name)),
-                    "error" | "aborting" => push(IssueSeverity::Critical, "lxc", format!("{mgr} {what} {} is in state {}", c.name, c.state)),
+                    "frozen" => push(IssueSeverity::Warning, "lxc", Some(format!("{mgr} {}", c.name)), format!("{mgr} {what} {} is frozen", c.name)),
+                    "error" | "aborting" => push(IssueSeverity::Critical, "lxc", Some(format!("{mgr} {}", c.name)), format!("{mgr} {what} {} is in state {}", c.name, c.state)),
                     other if c.autostart => {
-                        push(IssueSeverity::Warning, "lxc", format!("{mgr} {what} {} is {other} although it is set to autostart", c.name))
+                        push(IssueSeverity::Warning, "lxc", Some(format!("{mgr} {}", c.name)), format!("{mgr} {what} {} is {other} although it is set to autostart", c.name))
                     }
                     _ => {}
                 }
@@ -370,13 +384,13 @@ pub fn evaluate(s: &Settings, input: &StatusInput) -> Evaluation {
     // LVM
     if let Some(l) = get::<LvmData>(latest, TaskKind::Lvm) {
         if let Some(err) = l.error.as_ref().filter(|_| l.available) {
-            push(IssueSeverity::Warning, "lvm", format!("LVM: {}", err.chars().take(160).collect::<String>()));
+            push(IssueSeverity::Warning, "lvm", None, format!("LVM: {}", err.chars().take(160).collect::<String>()));
         }
         for vg in l.vgs.iter().filter(|v| v.partial) {
-            push(IssueSeverity::Critical, "lvm", format!("Volume group {} is partial (physical volume missing)", vg.name));
+            push(IssueSeverity::Critical, "lvm", Some(format!("VG {}", vg.name)), format!("Volume group {} is partial (physical volume missing)", vg.name));
         }
         for pv in l.pvs.iter().filter(|p| p.missing) {
-            push(IssueSeverity::Critical, "lvm", format!("Physical volume {} of {} is missing", pv.name, if pv.vg.is_empty() { "?" } else { &pv.vg }));
+            push(IssueSeverity::Critical, "lvm", Some(format!("PV {}", pv.name)), format!("Physical volume {} of {} is missing", pv.name, if pv.vg.is_empty() { "?" } else { &pv.vg }));
         }
         let level = |pct: f64| {
             if pct >= s.disk_crit {
@@ -395,23 +409,23 @@ pub fn evaluate(s: &Settings, input: &StatusInput) -> Evaluation {
                     let Some(v) = v else { continue };
                     thin_max = Some(thin_max.map_or(v, |m: f64| m.max(v)));
                     if let Some(sev) = level(v) {
-                        push(sev, "lvm", format!("Thin pool {name} {part} is {v:.1}% full"));
+                        push(sev, "lvm", Some(format!("{name} {part}")), format!("Thin pool {name} {part} is {v:.1}% full"));
                     }
                 }
             }
             if lv.state.contains("invalid") || lv.state.contains("merge failed") {
-                push(IssueSeverity::Critical, "lvm", format!("Logical volume {name}: {}", lv.state));
+                push(IssueSeverity::Critical, "lvm", Some(name.clone()), format!("Logical volume {name}: {}", lv.state));
             } else if lv.kind == "snapshot" {
                 if let Some(sev) = lv.data_percent.and_then(level) {
-                    push(sev, "lvm", format!("Snapshot {name} is {:.1}% full", lv.data_percent.unwrap_or(0.0)));
+                    push(sev, "lvm", Some(name.clone()), format!("Snapshot {name} is {:.1}% full", lv.data_percent.unwrap_or(0.0)));
                 }
             }
             match lv.health.as_deref() {
                 None | Some("writemostly") => {}
                 Some(h @ ("partial" | "failed" | "needs repair" | "data space out")) => {
-                    push(IssueSeverity::Critical, "lvm", format!("Logical volume {name}: {h}"))
+                    push(IssueSeverity::Critical, "lvm", Some(name.clone()), format!("Logical volume {name}: {h}"))
                 }
-                Some(h) => push(IssueSeverity::Warning, "lvm", format!("Logical volume {name}: {h}")),
+                Some(h) => push(IssueSeverity::Warning, "lvm", Some(name.clone()), format!("Logical volume {name}: {h}")),
             }
         }
         summary.lvm_thin_max_percent = thin_max.map(round1);
@@ -420,17 +434,17 @@ pub fn evaluate(s: &Settings, input: &StatusInput) -> Evaluation {
     // Proxmox VE
     if let Some(p) = get::<ProxmoxData>(latest, TaskKind::Proxmox) {
         if let Some(err) = p.error.as_ref().filter(|_| p.available) {
-            push(IssueSeverity::Warning, "proxmox", format!("Proxmox VE: {}", err.chars().take(160).collect::<String>()));
+            push(IssueSeverity::Warning, "proxmox", None, format!("Proxmox VE: {}", err.chars().take(160).collect::<String>()));
         } else if p.available {
             let guests: Vec<_> = p.guests.iter().filter(|g| !g.template).collect();
             summary.pve_guests_total = Some(guests.len());
             summary.pve_guests_running = Some(guests.iter().filter(|g| g.status == "running").count());
         }
         if p.quorate == Some(false) {
-            push(IssueSeverity::Critical, "proxmox", format!("Cluster {} has lost quorum", p.cluster_name.as_deref().unwrap_or("")));
+            push(IssueSeverity::Critical, "proxmox", Some("quorum".into()), format!("Cluster {} has lost quorum", p.cluster_name.as_deref().unwrap_or("")));
         }
         for n in p.nodes.iter().filter(|n| !n.online) {
-            push(IssueSeverity::Critical, "proxmox", format!("Cluster node {} is offline", n.name));
+            push(IssueSeverity::Critical, "proxmox", Some(format!("node {}", n.name)), format!("Cluster node {} is offline", n.name));
         }
         // shared storages are listed once per node – report each storage once
         let mut seen = HashSet::new();
@@ -438,23 +452,24 @@ pub fn evaluate(s: &Settings, input: &StatusInput) -> Evaluation {
             if !seen.insert((st.name.as_str(), if st.shared { "" } else { st.node.as_str() })) {
                 continue;
             }
+            let storage = || if st.shared { format!("storage {}", st.name) } else { format!("storage {} on {}", st.name, st.node) };
             if st.status != "available" {
-                push(IssueSeverity::Warning, "proxmox", format!("Storage {} on {} is {}", st.name, st.node, st.status));
+                push(IssueSeverity::Warning, "proxmox", Some(storage()), format!("Storage {} on {} is {}", st.name, st.node, st.status));
             } else if let (Some(total), Some(used)) = (st.total_bytes, st.used_bytes) {
                 if total > 0 {
                     let pct = used as f64 * 100.0 / total as f64;
                     let msg = || format!("Storage {} on {} is {pct:.1}% full", st.name, st.node);
                     if pct >= s.disk_crit {
-                        push(IssueSeverity::Critical, "proxmox", msg());
+                        push(IssueSeverity::Critical, "proxmox", Some(storage()), msg());
                     } else if pct >= s.disk_warn {
-                        push(IssueSeverity::Warning, "proxmox", msg());
+                        push(IssueSeverity::Warning, "proxmox", Some(storage()), msg());
                     }
                 }
             }
         }
         if let Some(b) = p.backups.iter().find(|b| b.status != "running") {
             if b.status != "OK" {
-                push(IssueSeverity::Warning, "proxmox", format!("Last backup job failed: {}", b.status.chars().take(160).collect::<String>()));
+                push(IssueSeverity::Warning, "proxmox", Some("backup".into()), format!("Last backup job failed: {}", b.status.chars().take(160).collect::<String>()));
             }
         }
     }
@@ -465,36 +480,36 @@ pub fn evaluate(s: &Settings, input: &StatusInput) -> Evaluation {
         let cat = kind.as_str();
         let name = kind.label();
         if f.pf_enabled == Some(false) {
-            push(IssueSeverity::Critical, cat, format!("{name}: packet filter is disabled"));
+            push(IssueSeverity::Critical, cat, Some("packet filter".into()), format!("{name}: packet filter is disabled"));
         }
         if let Some(pct) = f.state_usage_percent() {
             summary.firewall_states_percent = Some(round1(pct));
             let msg = || format!("{name}: state table {pct:.1}% full ({} of {})", f.states_current.unwrap_or(0), f.states_limit.unwrap_or(0));
             if pct >= s.disk_crit {
-                push(IssueSeverity::Critical, cat, msg());
+                push(IssueSeverity::Critical, cat, Some("state table".into()), msg());
             } else if pct >= s.disk_warn {
-                push(IssueSeverity::Warning, cat, msg());
+                push(IssueSeverity::Warning, cat, Some("state table".into()), msg());
             }
         }
         for g in f.gateways.iter().flatten() {
             match g.status.as_str() {
                 "online" => {}
-                "down" | "force_down" | "offline" => push(IssueSeverity::Critical, cat, format!("{name}: gateway {} is down", g.name)),
+                "down" | "force_down" | "offline" => push(IssueSeverity::Critical, cat, Some(format!("gateway {}", g.name)), format!("{name}: gateway {} is down", g.name)),
                 other => {
                     let detail = match (g.loss_percent, g.delay_ms) {
                         (Some(l), Some(d)) => format!(" ({l}% loss, {d} ms)"),
                         _ => String::new(),
                     };
-                    push(IssueSeverity::Warning, cat, format!("{name}: gateway {} reports {other}{detail}", g.name))
+                    push(IssueSeverity::Warning, cat, Some(format!("gateway {}", g.name)), format!("{name}: gateway {} reports {other}{detail}", g.name))
                 }
             }
         }
         for v in f.carp.iter().filter(|v| v.state == "INIT") {
-            push(IssueSeverity::Warning, cat, format!("{name}: CARP vhid {} on {} is in INIT state", v.vhid, v.interface));
+            push(IssueSeverity::Warning, cat, Some(format!("CARP {} on {}", v.vhid, v.interface)), format!("{name}: CARP vhid {} on {} is in INIT state", v.vhid, v.interface));
         }
         for sv in f.services.iter().flatten().filter(|sv| !sv.running) {
             let d = if sv.description.is_empty() { String::new() } else { format!(" ({})", sv.description) };
-            push(IssueSeverity::Warning, cat, format!("{name}: service {}{d} is not running", sv.name));
+            push(IssueSeverity::Warning, cat, Some(format!("service {}", sv.name)), format!("{name}: service {}{d} is not running", sv.name));
         }
     }
 
@@ -506,11 +521,11 @@ pub fn evaluate(s: &Settings, input: &StatusInput) -> Evaluation {
         for x in &w.servers {
             let name = if x.software == "nginx" { "nginx" } else { "Apache" };
             if !x.running && x.enabled == Some(true) {
-                push(IssueSeverity::Critical, "webserver", format!("{name} is not running although it is enabled"));
+                push(IssueSeverity::Critical, "webserver", Some(name.into()), format!("{name} is not running although it is enabled"));
             }
             if x.config_ok == Some(false) {
                 let e = x.config_error.as_deref().unwrap_or("").chars().take(160).collect::<String>();
-                push(IssueSeverity::Warning, "webserver", format!("{name} configuration test failed: {e}"));
+                push(IssueSeverity::Warning, "webserver", Some(format!("{name} config")), format!("{name} configuration test failed: {e}"));
             }
             for u in &x.usage {
                 // at least 50 requests, so that a few errors on a quiet server do not alarm
@@ -518,17 +533,17 @@ pub fn evaluate(s: &Settings, input: &StatusInput) -> Evaluation {
                     let file = u.path.rsplit('/').next().unwrap_or(&u.path);
                     let msg = || format!("{name}: {pct:.1}% of {} requests failed with 5xx ({file})", u.requests);
                     if pct >= 25.0 {
-                        push(IssueSeverity::Critical, "webserver", msg());
+                        push(IssueSeverity::Critical, "webserver", Some(format!("{name} {file}")), msg());
                     } else if pct >= 5.0 {
-                        push(IssueSeverity::Warning, "webserver", msg());
+                        push(IssueSeverity::Warning, "webserver", Some(format!("{name} {file}")), msg());
                     }
                 }
             }
             for c in &x.certificates {
                 match c.days_left {
-                    Some(d) if d < 0 => push(IssueSeverity::Critical, "webserver", format!("{name}: certificate {} expired {} day(s) ago", c.path, -d)),
-                    Some(d) if d < 7 => push(IssueSeverity::Critical, "webserver", format!("{name}: certificate {} expires in {d} day(s)", c.path)),
-                    Some(d) if d < 30 => push(IssueSeverity::Warning, "webserver", format!("{name}: certificate {} expires in {d} days", c.path)),
+                    Some(d) if d < 0 => push(IssueSeverity::Critical, "webserver", Some(c.path.clone()), format!("{name}: certificate {} expired {} day(s) ago", c.path, -d)),
+                    Some(d) if d < 7 => push(IssueSeverity::Critical, "webserver", Some(c.path.clone()), format!("{name}: certificate {} expires in {d} day(s)", c.path)),
+                    Some(d) if d < 30 => push(IssueSeverity::Warning, "webserver", Some(c.path.clone()), format!("{name}: certificate {} expires in {d} days", c.path)),
                     _ => {}
                 }
             }
@@ -542,8 +557,8 @@ pub fn evaluate(s: &Settings, input: &StatusInput) -> Evaluation {
         let n = a.findings.iter().filter(|f| f.severity != "info").count();
         let msg = format!("Log analysis ({n} finding{}): {short}", if n == 1 { "" } else { "s" });
         match a.severity.as_str() {
-            "critical" => push(IssueSeverity::Critical, "log_analysis", msg),
-            "warning" => push(IssueSeverity::Warning, "log_analysis", msg),
+            "critical" => push(IssueSeverity::Critical, "log_analysis", None, msg),
+            "warning" => push(IssueSeverity::Warning, "log_analysis", None, msg),
             _ => {}
         }
     }
@@ -553,7 +568,7 @@ pub fn evaluate(s: &Settings, input: &StatusInput) -> Evaluation {
         let os_boot = get::<OsInfoData>(latest, TaskKind::OsInfo).map(|o| o.boot_id).unwrap_or_default();
         let rebooted_since = !os_boot.is_empty() && !up.boot_id.is_empty() && os_boot != up.boot_id;
         if up.reboot_required && !rebooted_since {
-            push(IssueSeverity::Warning, "upgrade", "Reboot required to complete the last server update".into());
+            push(IssueSeverity::Warning, "upgrade", None, "Reboot required to complete the last server update".into());
         }
     }
 
@@ -563,20 +578,19 @@ pub fn evaluate(s: &Settings, input: &StatusInput) -> Evaluation {
         let msg = data.get("message").and_then(Value::as_str).map(|m| m.chars().take(200).collect::<String>());
         let text = || format!("{name}: {}", msg.clone().unwrap_or_else(|| status.clone()));
         match status.as_str() {
-            "critical" | "crit" | "error" => push(IssueSeverity::Critical, "custom", text()),
-            "warning" | "warn" => push(IssueSeverity::Warning, "custom", text()),
+            "critical" | "crit" | "error" => push(IssueSeverity::Critical, "custom", Some(name.clone()), text()),
+            "warning" | "warn" => push(IssueSeverity::Warning, "custom", Some(name.clone()), text()),
             _ => {}
         }
     }
 
     for (kind, err) in &input.failed_runs {
-        push(IssueSeverity::Warning, kind.as_str(), format!("Last {} run failed: {err}", kind.label()));
+        push(IssueSeverity::Warning, kind.as_str(), Some("last run".into()), format!("Last {} run failed: {err}", kind.label()));
     }
 
     // ---- mutes ----
-    let mute_all = input.muted.contains(MUTE_ALL);
     for i in &mut issues {
-        i.muted = mute_all || input.muted.contains(&i.category);
+        i.muted = is_muted(input.muted, &i.category, i.subject.as_deref());
     }
     let active = || issues.iter().filter(|i| !i.muted);
 
@@ -616,7 +630,14 @@ mod tests {
     }
 
     fn eval_muted(latest: HashMap<TaskKind, Value>, muted: &[&str], f: impl FnOnce(&mut StatusInput)) -> Evaluation {
-        let muted: HashSet<String> = muted.iter().map(|s| s.to_string()).collect();
+        // "category" mutes the whole category, "category|subject" one entry
+        let muted: HashSet<(String, String)> = muted
+            .iter()
+            .map(|m| {
+                let (c, s) = m.split_once('|').unwrap_or((m, ""));
+                (c.to_string(), s.to_string())
+            })
+            .collect();
         let now = Utc::now();
         let mut input = StatusInput {
             enabled: true,
@@ -820,6 +841,40 @@ mod tests {
         let e = eval_muted(latest, &[MUTE_ALL], |_| {});
         assert_eq!(e.status, StatusColor::Green);
         assert!(e.issues.iter().all(|i| i.muted));
+    }
+
+    #[test]
+    fn muting_one_entry_keeps_the_others_active() {
+        // two full filesystems (e.g. backup and data storage): muting one must not mute the other
+        let two = json!({"filesystems": [
+            {"device": "/dev/sdb1", "fstype": "xfs", "size_kb": 1000, "used_kb": 950, "available_kb": 50, "used_percent": 95.0, "mount": "/backup"},
+            {"device": "/dev/sdc1", "fstype": "xfs", "size_kb": 1000, "used_kb": 960, "available_kb": 40, "used_percent": 96.0, "mount": "/data"}]});
+        let latest = HashMap::from([(TaskKind::Disk, two)]);
+        let e = eval_muted(latest.clone(), &["disk|/backup"], |_| {});
+        let by = |m: &str| e.issues.iter().find(|i| i.subject.as_deref() == Some(m)).unwrap().muted;
+        assert!(by("/backup"), "{:?}", e.issues);
+        assert!(!by("/data"), "the other filesystem stays active: {:?}", e.issues);
+        assert_eq!(e.status, StatusColor::Red);
+        // both entries muted, or the whole category
+        assert_eq!(eval_muted(latest.clone(), &["disk|/backup", "disk|/data"], |_| {}).status, StatusColor::Green);
+        assert_eq!(eval_muted(latest, &["disk"], |_| {}).status, StatusColor::Green);
+
+        // Proxmox storages: per storage (and node for local storages)
+        let mut pve = proxmox(Some(true), true, ("available", 95), "OK");
+        pve["storages"].as_array_mut().unwrap().push(json!(
+            {"name": "backup", "node": "pve1", "kind": "nfs", "status": "available", "shared": true, "total_bytes": 100, "used_bytes": 97}));
+        let latest = HashMap::from([(TaskKind::Proxmox, pve)]);
+        let e = eval_muted(latest, &["proxmox|storage backup"], |_| {});
+        let subjects: Vec<_> = e.issues.iter().map(|i| (i.subject.as_deref().unwrap_or(""), i.muted)).collect();
+        assert_eq!(subjects, vec![("storage local on pve1", false), ("storage backup", true)]);
+    }
+
+    #[test]
+    fn issues_without_entry_have_no_subject() {
+        let e = eval(HashMap::from([(TaskKind::Cpu, json!({"load1": 9.0, "load5": 9.0, "load15": 9.0, "cpu_count": 1, "running_procs": 1, "total_procs": 1}))]));
+        assert_eq!(e.issues[0].subject, None);
+        // an entry mute never matches a category-wide issue
+        assert!(!is_muted(&HashSet::from([("cpu".to_string(), "x".to_string())]), "cpu", None));
     }
 
     #[test]

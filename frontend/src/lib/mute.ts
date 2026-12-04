@@ -23,13 +23,28 @@ export function muteDurationLabel(seconds: number): string {
   return `${value} ${value === 1 ? singular : unit}`;
 }
 
-/** Mute affecting a category: the specific one first, otherwise the "all alarms" mute. */
-export function findMute(mutes: Mute[], category: MuteCategory): Mute | undefined {
-  return mutes.find((m) => m.category === category) ?? mutes.find((m) => m.category === MUTE_ALL);
+/**
+ * Mute affecting an issue: the one of exactly its entry (subject) first, then
+ * the whole category, then "all alarms". A mute of one entry never affects
+ * another entry of the same category (e.g. two full filesystems).
+ */
+export function findMute(mutes: Mute[], category: MuteCategory, subject?: string | null): Mute | undefined {
+  const sub = (m: Mute) => m.subject ?? "";
+  return (
+    (subject ? mutes.find((m) => m.category === category && sub(m) === subject) : undefined) ??
+    mutes.find((m) => m.category === category && sub(m) === "") ??
+    mutes.find((m) => m.category === MUTE_ALL)
+  );
 }
 
 export function muteCategoryLabel(category: MuteCategory): string {
   return category === MUTE_ALL ? "all alarms" : category.replace("_", " ");
+}
+
+/** Label of a mute or of what a mute would cover: "disk /backup", "disk" (whole category), "all alarms". */
+export function muteLabel(m: { category: MuteCategory; subject?: string | null }): string {
+  const c = muteCategoryLabel(m.category);
+  return m.subject ? `${c} ${m.subject}` : c;
 }
 
 export function mutedUntilLabel(m: Pick<Mute, "muted_until">): string {

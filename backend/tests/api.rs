@@ -458,6 +458,17 @@ async fn api_end_to_end() {
     let (s, _) = call(&app, "POST", "/api/mutes", Some(json!({"server_id": 999999, "category": "*"}))).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
 
+    // a mute of one entry (subject) leaves the other entries of the category active
+    let (s, me) = call(&app, "POST", "/api/mutes",
+        Some(json!({"server_id": web1_id, "category": "updates", "subject": "removable", "duration_seconds": 300}))).await;
+    assert_eq!((s, me["subject"].as_str()), (StatusCode::CREATED, Some("removable")), "{me}");
+    let st = status_of(web1_id).await;
+    let upd = st["issues"].as_array().unwrap().iter().find(|i| i["category"] == "updates").unwrap().clone();
+    assert_eq!((upd["subject"].as_str(), upd["muted"].as_bool()), (Some("upgradable"), Some(false)), "{st}");
+    let (s, _) = call(&app, "POST", "/api/mutes", Some(json!({"server_id": web1_id, "category": "*", "subject": "x"}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "'*' takes no subject");
+    assert_eq!(call(&app, "DELETE", &format!("/api/mutes/{}", me["id"]), None).await.0, StatusCode::NO_CONTENT);
+
     let (s, m1) = call(&app, "POST", "/api/mutes",
         Some(json!({"server_id": web1_id, "category": "updates", "duration_seconds": 300, "reason": "patch window"}))).await;
     assert_eq!(s, StatusCode::CREATED, "{m1}");

@@ -178,14 +178,14 @@ pub struct ServerStatusData {
     pub custom: Vec<CustomResult>,
 }
 
-pub const MUTE_COLS: &str = "id, server_id, category, muted_until, reason, created_at";
+pub const MUTE_COLS: &str = "id, server_id, category, subject, muted_until, reason, created_at";
 
 /// Mutes that have not expired yet.
 pub async fn active_mutes(pool: &PgPool, server_id: Option<i64>) -> sqlx::Result<Vec<Mute>> {
     sqlx::query_as(&format!(
         "SELECT {MUTE_COLS} FROM mutes
          WHERE (muted_until IS NULL OR muted_until > now()) AND ($1::bigint IS NULL OR server_id = $1)
-         ORDER BY server_id, category"
+         ORDER BY server_id, category, subject"
     ))
     .bind(server_id)
     .fetch_all(pool)
@@ -357,7 +357,7 @@ fn evaluate_server(
     // Data of a kind whose most recent run failed is outdated: it is still
     // returned for display, but must not drive the status (the failure itself
     // is reported as an issue).
-    let muted: HashSet<String> = mutes.iter().map(|m| m.category.clone()).collect();
+    let muted: HashSet<(String, String)> = mutes.iter().map(|m| (m.category.clone(), m.subject.clone())).collect();
 
     let custom: Vec<CustomResult> = custom.into_iter().filter(|c| custom_tasks.iter().any(|t| t.id == c.task_id)).collect();
     let custom_status: Vec<(String, Value)> =

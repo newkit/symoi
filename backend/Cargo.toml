@@ -1,6 +1,6 @@
 [package]
 name = "symoi"
-version = "0.0.31"
+version = "0.0.32"
 edition = "2021"
 description = "Linux server monitoring backend (Axum + Ansible + PostgreSQL)"
 

@@ -367,6 +367,9 @@ pub struct Mute {
     pub server_id: i64,
     /// Issue category (`cpu`, `disk`, `contact`, …) or `*` for all alarms.
     pub category: String,
+    /// One entry of the category (the issue's `subject`, e.g. a mount point);
+    /// "" = the whole category.
+    pub subject: String,
     /// `None` = muted indefinitely.
     pub muted_until: Option<DateTime<Utc>>,
     pub reason: String,
@@ -377,6 +380,9 @@ pub struct Mute {
 pub struct MuteInput {
     pub server_id: i64,
     pub category: String,
+    /// Mute only this entry of the category (an issue's `subject`); None / "" = the whole category.
+    #[serde(default)]
+    pub subject: Option<String>,
     /// `None` or 0 = indefinitely.
     pub duration_seconds: Option<i64>,
     pub reason: Option<String>,

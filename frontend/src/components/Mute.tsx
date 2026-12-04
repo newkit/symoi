@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Bell, BellOff, ChevronDown, X } from "lucide-react";
 import type { Mute } from "../api/types";
-import { muteCategoryLabel, muteDurationLabel, mutedUntilLabel } from "../lib/mute";
+import { muteDurationLabel, muteLabel, mutedUntilLabel } from "../lib/mute";
 
 /** Button with a dropdown of the configured mute durations. */
 export function MuteMenu({
@@ -85,14 +85,14 @@ export function ActiveMutes({ mutes, onUnmute, busy }: { mutes: Mute[]; onUnmute
           className="inline-flex items-center gap-1 rounded-full bg-zinc-100 py-0.5 pl-2 pr-1 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300"
           title={m.reason || undefined}
         >
-          <strong className="font-medium">{muteCategoryLabel(m.category)}</strong> {mutedUntilLabel(m)}
+          <strong className="font-medium">{muteLabel(m)}</strong> {mutedUntilLabel(m)}
           {onUnmute && (
             <button
               type="button"
               className="rounded-full p-0.5 hover:bg-zinc-200 disabled:opacity-50 dark:hover:bg-zinc-700"
               onClick={() => onUnmute(m)}
               disabled={busy}
-              aria-label={`Unmute ${muteCategoryLabel(m.category)}`}
+              aria-label={`Unmute ${muteLabel(m)}`}
               title="Unmute"
             >
               <X className="size-3" />

@@ -5,7 +5,7 @@ import { api, errorMessage } from "../../api/client";
 import type { CpuData, DiskData, LvmData, IoPressureData, MemoryData, Mute, MuteCategory, NetworkData, OsInfoData, ServerStatusDetail, Settings, StatusColor, UpdatesData } from "../../api/types";
 import { ActiveMutes, MuteMenu, UnmuteButton } from "../../components/Mute";
 import { RunTasksMenu } from "../../components/RunTasksMenu";
-import { MUTE_ALL, findMute, muteCategoryLabel, muteDurationLabel } from "../../lib/mute";
+import { MUTE_ALL, findMute, muteDurationLabel, muteLabel } from "../../lib/mute";
 import { useAsync } from "../../lib/useAsync";
 import { useThresholds } from "../../lib/settings";
 import { formatDuration, formatKb, formatMs, formatNumber, formatPercent, relativeTime, formatDateTime } from "../../lib/format";
@@ -200,11 +200,12 @@ export function ServerDetailPage() {
   const t = useThresholds();
   const toast = useToast();
   const [muting, setMuting] = useState(false);
-  const mute = async (category: MuteCategory, seconds: number) => {
+  // subject: mute only this entry of the category (e.g. one of several full filesystems)
+  const mute = async (category: MuteCategory, seconds: number, subject?: string | null) => {
     setMuting(true);
     try {
-      await api.createMute({ server_id: serverId, category, duration_seconds: seconds });
-      toast.success(`Muted ${muteCategoryLabel(category)}${seconds === 0 ? " indefinitely" : ` for ${muteDurationLabel(seconds)}`}`);
+      await api.createMute({ server_id: serverId, category, subject: subject || null, duration_seconds: seconds });
+      toast.success(`Muted ${muteLabel({ category, subject })}${seconds === 0 ? " indefinitely" : ` for ${muteDurationLabel(seconds)}`}`);
       await res.reload();
     } catch (e) {
       toast.error(errorMessage(e));
@@ -216,7 +217,7 @@ export function ServerDetailPage() {
     setMuting(true);
     try {
       await api.deleteMute(m.id);
-      toast.success(`Unmuted ${muteCategoryLabel(m.category)}`);
+      toast.success(`Unmuted ${muteLabel(m)}`);
       await res.reload();
     } catch (e) {
       toast.error(errorMessage(e));
@@ -275,8 +276,16 @@ export function ServerDetailPage() {
             <IssueList
               issues={d.issues}
               actions={(i) => {
-                const m = findMute(d.mutes, i.category);
-                if (!m) return <MuteMenu compact durations={t.mute_durations_seconds} onMute={(s) => void mute(i.category, s)} disabled={muting} />;
+                const m = findMute(d.mutes, i.category, i.subject);
+                if (!m)
+                  return (
+                    <MuteMenu
+                      compact
+                      durations={t.mute_durations_seconds}
+                      onMute={(s) => void mute(i.category, s, i.subject)}
+                      disabled={muting}
+                    />
+                  );
                 // muted through "all alarms": unmuting happens via the chip below
                 return m.category === MUTE_ALL ? null : <UnmuteButton onClick={() => void unmute(m)} disabled={muting} />;
               }}

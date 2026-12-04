@@ -140,6 +140,9 @@ pub struct TaskEntry {
 pub struct MuteEntry {
     pub server: String,
     pub category: String,
+    /// one entry of the category; "" (or missing in older files) = the whole category
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub subject: String,
     /// None = indefinitely
     #[serde(default)]
     pub muted_until: Option<DateTime<Utc>>,
@@ -199,9 +202,9 @@ pub async fn build_export(st: &AppState, secrets: bool) -> AppResult<ConfigFile>
         llm.api_key.clear();
     }
     let tasks = crate::db::task_rows(pool).await?;
-    let mutes: Vec<(i64, String, Option<DateTime<Utc>>, String)> = sqlx::query_as(
-        "SELECT server_id, category, muted_until, reason FROM mutes
-         WHERE muted_until IS NULL OR muted_until > now() ORDER BY server_id, category",
+    let mutes: Vec<(i64, String, String, Option<DateTime<Utc>>, String)> = sqlx::query_as(
+        "SELECT server_id, category, subject, muted_until, reason FROM mutes
+         WHERE muted_until IS NULL OR muted_until > now() ORDER BY server_id, category, subject",
     )
     .fetch_all(pool)
     .await?;
@@ -263,8 +266,8 @@ pub async fn build_export(st: &AppState, secrets: bool) -> AppResult<ConfigFile>
             .collect(),
         mutes: mutes
             .into_iter()
-            .filter_map(|(sid, category, muted_until, reason)| {
-                Some(MuteEntry { server: server_name.get(&sid)?.clone(), category, muted_until, reason })
+            .filter_map(|(sid, category, subject, muted_until, reason)| {
+                Some(MuteEntry { server: server_name.get(&sid)?.clone(), category, subject, muted_until, reason })
             })
             .collect(),
         net_analysis: prefs
@@ -406,6 +409,9 @@ pub fn validate_file(c: &ConfigFile) -> AppResult<()> {
         }
         if m.category.trim().is_empty() || m.category.len() > 64 {
             return Err(bad(format!("mute of '{}': invalid category", m.server)));
+        }
+        if m.subject.len() > 500 {
+            return Err(bad(format!("mute of '{}': subject is too long", m.server)));
         }
     }
     for p in &c.net_analysis {
@@ -745,11 +751,14 @@ pub async fn apply(st: &AppState, tx: &mut Transaction<'_, Postgres>, c: &Config
         // mutes / preferences not in the file
         let sids: Vec<i64> = active.iter().map(|(s, _)| *s).collect();
         let cats: Vec<String> = active.iter().map(|(_, m)| m.category.clone()).collect();
+        let subjects: Vec<String> = active.iter().map(|(_, m)| m.subject.clone()).collect();
         mcounts.deleted = sqlx::query(
-            "DELETE FROM mutes WHERE (server_id, category) NOT IN (SELECT * FROM unnest($1::bigint[], $2::text[]))",
+            "DELETE FROM mutes WHERE (server_id, category, subject) NOT IN
+               (SELECT * FROM unnest($1::bigint[], $2::text[], $3::text[]))",
         )
         .bind(&sids)
         .bind(&cats)
+        .bind(&subjects)
         .execute(&mut **tx)
         .await?
         .rows_affected() as usize;
@@ -759,8 +768,8 @@ pub async fn apply(st: &AppState, tx: &mut Transaction<'_, Postgres>, c: &Config
     for (sid, m) in active {
         // returns a row only when inserted or really changed
         let res = sqlx::query(
-            "INSERT INTO mutes (server_id, category, muted_until, reason) VALUES ($1, $2, $3, $4)
-             ON CONFLICT (server_id, category) DO UPDATE SET muted_until = EXCLUDED.muted_until, reason = EXCLUDED.reason
+            "INSERT INTO mutes (server_id, category, muted_until, reason, subject) VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT (server_id, category, subject) DO UPDATE SET muted_until = EXCLUDED.muted_until, reason = EXCLUDED.reason
                WHERE (mutes.muted_until, mutes.reason) IS DISTINCT FROM (EXCLUDED.muted_until, EXCLUDED.reason)
              RETURNING (xmax = 0) AS inserted",
         )
@@ -768,6 +777,7 @@ pub async fn apply(st: &AppState, tx: &mut Transaction<'_, Postgres>, c: &Config
         .bind(&m.category)
         .bind(m.muted_until)
         .bind(&m.reason)
+        .bind(&m.subject)
         .fetch_optional(&mut **tx)
         .await?;
         match res.map(|r| sqlx::Row::get::<bool, _>(&r, "inserted")) {

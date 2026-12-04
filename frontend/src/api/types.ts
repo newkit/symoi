@@ -333,6 +333,7 @@ export interface LogFileDetail extends LogFile { findings: LogFinding[]; content
 export interface Issue {
   severity: "warning" | "critical";
   category: TaskKind | "contact";
+  subject?: string | null;              // the entry within the category (mount point, storage, VM, …); null = the category as a whole
   message: string;
   muted: boolean;                       // muted issues do not influence the status color
 }
@@ -378,6 +379,7 @@ export interface Mute {
   id: number;
   server_id: number;
   category: MuteCategory;
+  subject: string;                      // one entry of the category (an issue's subject); "" = the whole category
   muted_until: string | null;           // null = indefinitely
   reason: string;
   created_at: string;
@@ -385,6 +387,7 @@ export interface Mute {
 export interface MuteInput {
   server_id: number;
   category: MuteCategory;
+  subject?: string | null;              // mute only this entry (an issue's subject); omitted / "" = the whole category
   duration_seconds?: number | null;     // null / 0 = indefinitely; muting again replaces the mute
   reason?: string;
 }

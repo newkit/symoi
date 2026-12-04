@@ -343,6 +343,7 @@ export interface LogFileDetail extends LogFile { findings: LogFinding[]; content
 export interface Issue {
   severity: "warning" | "critical";
   category: TaskKind | "contact";
+  subject: string | null;               // the entry within the category (mount point, storage, VM, …); null = the category as a whole
   message: string;
   muted: boolean;                       // muted issues do not influence the status color
 }
@@ -432,6 +433,7 @@ export interface Mute {
   id: number;
   server_id: number;
   category: MuteCategory;
+  subject: string;                      // one entry of the category (an issue's subject); "" = the whole category
   muted_until: string | null;           // null = indefinitely
   reason: string;
   created_at: string;
@@ -439,7 +441,8 @@ export interface Mute {
 export interface MuteInput {
   server_id: number;
   category: MuteCategory;
-  duration_seconds?: number | null;     // null / 0 = indefinitely; muting again replaces the mute
+  subject?: string | null;              // mute only this entry (an issue's subject); omitted / "" = the whole category; not with "*"
+  duration_seconds?: number | null;     // null / 0 = indefinitely; muting the same category + subject again replaces the mute
   reason?: string;
 }
 // GET    /api/mutes?server_id=  -> Mute[]   (active mutes only; expired mutes are ignored and cleaned up hourly)
@@ -596,5 +599,7 @@ export type NetEvent =
 * After an "Update server" run that needs a reboot, a warning (`upgrade`) is shown until
   `os_info` reports a different `boot_id`.
 
-Muted issues (category muted on the server, or `*` = all alarms muted) are still
-returned with `muted: true` but are ignored when computing the color.
+Muted issues are still returned with `muted: true` but are ignored when computing the
+color. An issue is muted by a mute of exactly its entry (same `category` and `subject`,
+e.g. `disk` + `/backup` – other full filesystems stay active), of its whole category
+(`subject` ""), or by `*` (all alarms of the server).

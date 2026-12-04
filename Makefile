@@ -89,7 +89,7 @@ test-frontend:     ## frontend unit tests (vitest)
 test-e2e:          ## browser smoke tests (Playwright) against the RUNNING app (SYMO_E2E_URL, default :5173)
 	cd frontend && npx playwright test $(ARGS)
 
-test-config:       ## tests of the config loader
+test-config:       ## tests of the config loader and the scripts
 	scripts/test.sh config
 
 lint-playbooks:    ## ansible syntax check of all playbooks

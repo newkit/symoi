@@ -227,3 +227,69 @@ pub async fn run(State(st): State<AppState>, Path(id): Path<i64>, body: Bytes) -
     let queued = queue(&st, &selected, &servers);
     Ok(Json(json!({ "queued": queued, "servers": servers.len() })))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+
+    fn task(id: i64, kind: &str, parameters: Value) -> TaskRow {
+        TaskRow {
+            id,
+            name: format!("{kind} task"),
+            kind: kind.into(),
+            description: String::new(),
+            parameters,
+            server_ids: vec![],
+            group_ids: vec![],
+            periodic: false,
+            interval_seconds: None,
+            enabled: true,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            all_servers: true,
+            excluded_server_ids: vec![],
+            playbook: None,
+        }
+    }
+
+    fn ov(v: Value) -> serde_json::Map<String, Value> {
+        v.as_object().unwrap().clone()
+    }
+
+    fn stored_upgrade() -> TaskRow {
+        let params = TaskKind::ReleaseUpgrade.sanitize_params(&json!({"min_free_gb": 10})).unwrap();
+        task(1, "release_upgrade", params)
+    }
+
+    #[test]
+    fn no_overrides_keep_the_tasks() {
+        let tasks = vec![stored_upgrade(), task(2, "cpu", json!({}))];
+        let params = |ts: Vec<TaskRow>| ts.into_iter().map(|t| (t.id, t.parameters)).collect::<Vec<_>>();
+        assert_eq!(params(apply_overrides(tasks.clone(), None).unwrap()), params(tasks.clone()));
+        assert_eq!(params(apply_overrides(tasks.clone(), Some(&ov(json!({})))).unwrap()), params(tasks), "empty object = no overrides");
+    }
+
+    #[test]
+    fn check_only_switched_off_for_this_run() {
+        let tasks = vec![stored_upgrade(), task(2, "cpu", json!({}))];
+        let out = apply_overrides(tasks, Some(&ov(json!({"check_only": false})))).unwrap();
+        assert_eq!(out[0].parameters["check_only"], false);
+        assert_eq!(out[0].parameters["min_free_gb"], 10, "stored parameters are kept");
+        assert_eq!(out[1].parameters, json!({}), "tasks without the parameter are untouched");
+    }
+
+    #[test]
+    fn overrides_are_validated() {
+        // not run-overridable (only check_only is)
+        let err = apply_overrides(vec![stored_upgrade()], Some(&ov(json!({"min_free_gb": 1})))).unwrap_err();
+        assert!(err.to_string().contains("min_free_gb"), "{err}");
+        // no selected task accepts it
+        let err = apply_overrides(vec![task(2, "cpu", json!({}))], Some(&ov(json!({"check_only": false})))).unwrap_err();
+        assert!(err.to_string().contains("check_only"), "{err}");
+        // wrong type
+        assert!(apply_overrides(vec![stored_upgrade()], Some(&ov(json!({"check_only": "maybe"})))).is_err());
+        // injected ansible variables never pass
+        assert!(apply_overrides(vec![stored_upgrade()], Some(&ov(json!({"ansible_become_pass": "x"})))).is_err());
+    }
+}

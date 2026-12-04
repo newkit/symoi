@@ -1137,3 +1137,34 @@ async fn inline_playbooks() {
     let off = Runner { custom_playbooks: false, ..runner() };
     assert!(off.run_playbook(symoi::ansible::Playbook::Inline(custom), &Target::local(), &json!({}), Duration::from_secs(30)).await.is_err());
 }
+
+/// Release upgrade on the local machine without root: the privileges check
+/// blocks it. Check-only reports it; with check_only=false the run stops
+/// before changing anything and still delivers the check report.
+/// Never runs as root (it could upgrade the machine running the tests).
+#[tokio::test]
+async fn release_upgrade_blocked_without_privileges() {
+    if !ansible_available() {
+        return;
+    }
+    let uid = Command::new("id").arg("-u").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+    if uid == "0" || uid.is_empty() {
+        eprintln!("running as root – skipping (the test must not be able to upgrade this machine)");
+        return;
+    }
+    let r = runner();
+    let o = r.run("release_upgrade.yml", &Target::local(), &json!({"check_only": true, "min_free_gb": 1})).await.unwrap();
+    assert!(o.success, "check-only always succeeds: {:?}\n{}", o.error, o.output);
+    let d: ReleaseUpgradeData = serde_json::from_value(TaskKind::ReleaseUpgrade.normalize_output(o.result.unwrap()).unwrap()).unwrap();
+    assert!(d.check_only && !d.ready && !d.upgraded && !d.rebooted, "{d:?}");
+    assert_eq!(d.phase, "checks");
+    let privileges = d.checks.iter().find(|c| c.name == "privileges").unwrap_or_else(|| panic!("{:?}", d.checks));
+    assert_eq!(privileges.status, "error");
+    assert!(d.checks.iter().all(|c| ["ok", "warning", "error"].contains(&c.status.as_str())), "{:?}", d.checks);
+
+    let o = r.run("release_upgrade.yml", &Target::local(), &json!({"check_only": false, "min_free_gb": 1})).await.unwrap();
+    assert!(!o.success, "blocked upgrade fails the run");
+    assert!(o.error.as_deref().unwrap_or("").contains("nothing was changed"), "{:?}", o.error);
+    let d: ReleaseUpgradeData = serde_json::from_value(TaskKind::ReleaseUpgrade.normalize_output(o.result.expect("report kept on failure")).unwrap()).unwrap();
+    assert!(!d.check_only && !d.ready && !d.upgraded && d.phase == "checks", "{d:?}");
+}

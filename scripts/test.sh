@@ -35,6 +35,7 @@ t_config() {
     step "Config loader and script tests"
     python3 "$ROOT/scripts/lib/test_config.py"
     python3 "$ROOT/scripts/lib/test_node.py"
+    python3 "$ROOT/scripts/lib/test_systemd.py"
 }
 t_playbooks() {
     step "Ansible syntax check"

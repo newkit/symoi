@@ -380,8 +380,8 @@ function CoverageTable({ guests }: { guests: CoverageGuest[] }) {
               <tr key={g.vmid} className={g.template ? "text-zinc-400" : ""}>
                 <td className="text-right">{g.vmid}</td>
                 <td className="font-medium">
-                  {g.name}
-                  <span className="ml-1 text-xs font-normal text-zinc-500">{g.kind === "lxc" ? "container" : g.template ? "template" : "VM"}</span>
+                  {g.name}{" "}
+                  <span className="text-xs font-normal text-zinc-500">{g.kind === "lxc" ? "container" : g.template ? "template" : "VM"}</span>
                 </td>
                 <td className="text-xs">{g.node}</td>
                 <td className="text-xs">{g.jobs.length ? g.jobs.join(", ") : "–"}</td>

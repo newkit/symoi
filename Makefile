@@ -10,11 +10,11 @@ CONFIG = python3 scripts/lib/config.py get
 .DEFAULT_GOAL := help
 .PHONY: help install-deps build build-debug build-test \
         run run-release run-host run-containers db stop status logs service-install service-uninstall \
-        clean distclean config test test-backend test-frontend test-config lint-playbooks target target-stop profile-db profile-db-drop
+        clean distclean config test test-backend test-frontend test-e2e test-config lint-playbooks target target-stop profile-db profile-db-drop
 
 help:              ## list all targets
 	@echo "Symoi – make targets (extra options: ARGS=\"...\")"
-	@grep -hE '^[a-zA-Z_-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "} {printf "  make %-16s %s\n", $$1, $$2}'
+	@grep -hE '^[a-zA-Z0-9_-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "} {printf "  make %-16s %s\n", $$1, $$2}'
 
 # ---- scripts/install-deps.sh ------------------------------------------------
 install-deps:      ## install OS packages + ansible-core into .venv (scripts/install-deps.sh)
@@ -85,6 +85,9 @@ test-backend:      ## unit, playbook, process and API tests
 
 test-frontend:     ## frontend unit tests (vitest)
 	scripts/test.sh frontend
+
+test-e2e:          ## browser smoke tests (Playwright) against the RUNNING app (SYMO_E2E_URL, default :5173)
+	cd frontend && npx playwright test $(ARGS)
 
 test-config:       ## tests of the config loader
 	scripts/test.sh config

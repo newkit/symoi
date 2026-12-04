@@ -264,6 +264,13 @@ make test
   database. Needs `TEST_DATABASE_URL` pointing to a **throw-away** database (schema is wiped);
   skipped otherwise.
 * **Frontend** – vitest unit tests for formatters, status mapping, params, time ranges, logs.
+* **Browser smoke tests** (`make test-e2e`, `frontend/e2e/`) – Playwright with headless Chromium
+  against the **running** app (`SYMO_E2E_URL`, default the Vite dev server on :5173): status
+  page, every server page with the tabs its capabilities allow, the Backup Server tab and the
+  backup coverage. Read-only (no task is started); servers are discovered through the API, parts
+  without a matching server are skipped. Screenshots land in `frontend/test-results/`.
+  One-time setup: `cd frontend && npx playwright install chromium` (needs a few system
+  libraries – `npx playwright install-deps` lists / installs them).
 
 ### Capabilities: which tasks run where
 

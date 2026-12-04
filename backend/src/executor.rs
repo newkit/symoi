@@ -1,10 +1,10 @@
 //! Executes a task on a server: run the playbook, store results and logs.
 
 use crate::{
-    analysis,
+    analysis, coverage,
     ansible::{Outcome, Playbook, Runner, Target},
     db,
-    kinds::{LogsData, LogsDataFile, LogsPlaybookFile, LogsPlaybookOutput, OsInfoData, TaskKind},
+    kinds::{LogsData, LogsDataFile, LogsPlaybookFile, LogsPlaybookOutput, OsInfoData, ProxmoxData, TaskKind},
     llm, logs,
     models::{ServerRow, TaskRow},
 };
@@ -206,7 +206,7 @@ impl Executor {
         Ok(())
     }
 
-    /// Tasks that run inside the backend (no ansible): the log analysis.
+    /// Tasks that run inside the backend (no ansible): log analysis, backup coverage.
     async fn run_internal(
         &self,
         kind: TaskKind,
@@ -236,6 +236,38 @@ impl Executor {
                     }
                     Err(e) => Ok((String::new(), Err((false, e)))),
                 }
+            }
+            TaskKind::BackupCoverage => {
+                let pve: Option<ProxmoxData> = sqlx::query_as::<_, (Value,)>(
+                    "SELECT data FROM results WHERE server_id = $1 AND kind = 'proxmox' ORDER BY collected_at DESC LIMIT 1",
+                )
+                .bind(server.id)
+                .fetch_optional(pool)
+                .await?
+                .and_then(|(v,)| serde_json::from_value(v).ok());
+                let Some(pve) = pve.filter(|p| p.available && p.error.is_none()) else {
+                    return Ok((String::new(), Err((false, "no Proxmox VE data of this server yet – run the Proxmox VE task first".into()))));
+                };
+                // newest result of every monitored, enabled Backup Server
+                let rows = sqlx::query_as::<_, (i64, String, String, Value)>(
+                    "SELECT DISTINCT ON (r.server_id) r.server_id, s.name, s.hostname, r.data FROM results r \
+                     JOIN servers s ON s.id = r.server_id WHERE r.kind = 'pbs' AND s.enabled \
+                     ORDER BY r.server_id, r.collected_at DESC",
+                )
+                .fetch_all(pool)
+                .await?;
+                let sources: Vec<coverage::PbsSource> = rows
+                    .into_iter()
+                    .filter_map(|(server_id, name, hostname, v)| {
+                        serde_json::from_value(v).ok().map(|data| coverage::PbsSource { server_id, name, hostname, data })
+                    })
+                    .collect();
+                let p = coverage::CoverageParams::from_value(params);
+                let data = coverage::compute(&pve, &sources, &p, chrono::Utc::now().timestamp());
+                let log = coverage::summary(&data);
+                let data = serde_json::to_value(data)?;
+                self.store_result(server.id, task.id, run_id, kind, &data).await?;
+                Ok((log, Ok(())))
             }
             _ => anyhow::bail!("{kind} has no internal implementation"),
         }

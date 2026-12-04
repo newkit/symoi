@@ -1,0 +1,30 @@
+# Symoi as a systemd user service – installed by scripts/install-systemd.sh,
+# which replaces @ROOT@ and @ARGS@. Runs scripts/run.sh in the foreground
+# (default: database container + backend + Vite dev server, as `make run`).
+#
+#   systemctl --user status|restart|stop symoi
+#   journalctl --user -u symoi -f
+[Unit]
+Description=Symoi server monitoring (scripts/run.sh start@ARGS@)
+Documentation=file://@ROOT@/README.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=@ROOT@
+# the user manager's PATH lacks ~/.local/bin (pip installed tools)
+Environment=PATH=%h/.local/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/bin/bash @ROOT@/scripts/run.sh start@ARGS@
+# SIGTERM to run.sh only: it stops the backend (which terminates running
+# playbooks) and the frontend; the database container keeps running
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=45
+# run.sh exits with 130 when stopped by a signal
+SuccessExitStatus=130 143
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

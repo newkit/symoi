@@ -9,7 +9,7 @@ CONFIG = python3 scripts/lib/config.py get
 
 .DEFAULT_GOAL := help
 .PHONY: help install-deps build build-debug build-test \
-        run run-release run-host run-containers db stop status logs \
+        run run-release run-host run-containers db stop status logs service-install service-uninstall \
         clean distclean config test test-backend test-frontend test-config lint-playbooks target target-stop profile-db profile-db-drop
 
 help:              ## list all targets
@@ -54,6 +54,13 @@ status:            ## show what is running (scripts/run.sh status)
 
 logs:              ## follow the logs (scripts/run.sh logs)
 	scripts/run.sh logs
+
+# ---- scripts/install-systemd.sh ---------------------------------------------
+service-install:   ## systemd user service, started at boot (ARGS = run.sh options, e.g. --release)
+	scripts/install-systemd.sh install $(ARGS)
+
+service-uninstall: ## remove the systemd user service
+	scripts/install-systemd.sh uninstall
 
 # ---- scripts/cleanup.sh -----------------------------------------------------
 clean:             ## remove build artifacts (scripts/cleanup.sh)

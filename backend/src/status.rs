@@ -2,7 +2,7 @@
 
 use crate::{
     kinds::{
-        ContainersData, CpuData, FirewallData, LvmData, LxcData, ProxmoxData, WebserverData, DiskData, DiskIoData, IoPressureData, LibvirtData, NetIoData, LogAnalysisData, LogsData, MemoryData, NetworkData, OsInfoData, TaskKind,
+        BackupCoverageData, ContainersData, CpuData, PbsData, FirewallData, LvmData, LxcData, ProxmoxData, WebserverData, DiskData, DiskIoData, IoPressureData, LibvirtData, NetIoData, LogAnalysisData, LogsData, MemoryData, NetworkData, OsInfoData, TaskKind,
         ReleaseUpgradeData, UpdatesData, UpgradeData,
     },
     settings::Settings,
@@ -474,6 +474,107 @@ pub fn evaluate(s: &Settings, input: &StatusInput) -> Evaluation {
         }
     }
 
+    // Proxmox Backup Server
+    if let Some(p) = get::<PbsData>(latest, TaskKind::Pbs) {
+        let date = |ts: i64| DateTime::from_timestamp(ts, 0).map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_default();
+        if let Some(err) = p.error.as_ref().filter(|_| p.available) {
+            push(IssueSeverity::Warning, "pbs", None, format!("Backup Server: {}", err.chars().take(160).collect::<String>()));
+        }
+        for d in &p.datastores {
+            let ds = || format!("datastore {}", d.name);
+            if let Some(e) = &d.error {
+                push(IssueSeverity::Critical, "pbs", Some(ds()), format!("Datastore {} is not available: {}", d.name, e.chars().take(160).collect::<String>()));
+                continue;
+            }
+            if let Some(m) = &d.maintenance {
+                push(IssueSeverity::Warning, "pbs", Some(ds()), format!("Datastore {} is in maintenance mode ({m})", d.name));
+            }
+            if let (Some(total), Some(used)) = (d.total_bytes, d.used_bytes) {
+                if total > 0 {
+                    let pct = used as f64 * 100.0 / total as f64;
+                    let msg = || format!("Datastore {} is {pct:.1}% full", d.name);
+                    if pct >= s.disk_crit {
+                        push(IssueSeverity::Critical, "pbs", Some(ds()), msg());
+                    } else if pct >= s.disk_warn {
+                        push(IssueSeverity::Warning, "pbs", Some(ds()), msg());
+                    }
+                }
+            }
+            if let (true, Some(ts)) = (d.full_soon, d.estimated_full) {
+                let msg = if ts <= input.now.timestamp() {
+                    format!("Datastore {} is estimated to be full already ({}) – free space or prune", d.name, date(ts))
+                } else {
+                    format!("Datastore {} is estimated to be full on {}", d.name, date(ts))
+                };
+                push(IssueSeverity::Warning, "pbs", Some(format!("forecast {}", d.name)), msg);
+            }
+            let gc = || format!("gc {}", d.name);
+            match d.gc_state.as_deref() {
+                Some(st) if st != "OK" => push(IssueSeverity::Warning, "pbs", Some(gc()),
+                    format!("Garbage collection of {} failed: {}", d.name, st.chars().take(160).collect::<String>())),
+                _ if d.gc_too_old => push(IssueSeverity::Warning, "pbs", Some(gc()), match d.gc_last_run {
+                    Some(ts) => format!("Last garbage collection of {} ran on {}", d.name, date(ts)),
+                    None => format!("Garbage collection of {} has never run", d.name),
+                }),
+                _ => {}
+            }
+            if p.check_verify && d.snapshots > 0 && !d.has_verify_job && !d.verify_new {
+                push(IssueSeverity::Warning, "pbs", Some(format!("verify {}", d.name)), format!(
+                    "Datastore {} has no verify job ({} of {} snapshots never verified)", d.name, d.unverified, d.snapshots));
+            }
+        }
+        for j in p.jobs.iter().filter(|j| !j.disabled) {
+            if let Some(st) = j.last_run_state.as_deref().filter(|st| *st != "OK") {
+                let sev = if j.kind == "verify" { IssueSeverity::Critical } else { IssueSeverity::Warning };
+                push(sev, "pbs", Some(format!("{} {}", j.kind, j.id)), format!(
+                    "{} job {} ({}) failed: {}", j.kind, j.id, j.store, st.chars().take(160).collect::<String>()));
+            }
+        }
+        for g in &p.groups {
+            let name = if g.ns.is_empty() { format!("{}/{}/{}", g.store, g.kind, g.id) } else { format!("{}/{}/{}/{}", g.store, g.ns, g.kind, g.id) };
+            let label = match g.comment.as_deref().filter(|c| !c.is_empty()) {
+                Some(c) => format!("{name} ({c})"),
+                None => name.clone(),
+            };
+            if g.verify_state.as_deref() == Some("failed") {
+                push(IssueSeverity::Critical, "pbs", Some(format!("group {name}")), format!("Newest backup of {label} failed verification"));
+            } else if g.stale && !g.ignored {
+                let age = g.last_backup.map(|ts| human_duration(input.now.timestamp() - ts)).unwrap_or_else(|| "?".into());
+                push(IssueSeverity::Warning, "pbs", Some(format!("group {name}")), format!("Newest backup of {label} is {age} old"));
+            }
+        }
+        // failed backup tasks, one issue per task type (warnings are only shown)
+        let mut by_type: std::collections::BTreeMap<&str, Vec<&crate::kinds::PbsTask>> = Default::default();
+        for t in p.failed_tasks.iter().filter(|t| !t.status.starts_with("WARNINGS")) {
+            by_type.entry(t.worker_type.as_str()).or_default().push(t);
+        }
+        for (ty, ts) in by_type {
+            let last = ts.iter().max_by_key(|t| t.starttime).unwrap();
+            push(IssueSeverity::Warning, "pbs", Some(format!("task {ty}")), format!(
+                "{} failed {ty} task(s) in 24 h, last{}: {}", ts.len(),
+                last.worker_id.as_deref().map(|w| format!(" ({w})")).unwrap_or_default(),
+                last.status.chars().take(160).collect::<String>()));
+        }
+    }
+
+    // Backup coverage: guests of this node only (cluster data is collected on every node)
+    if let Some(c) = get::<BackupCoverageData>(latest, TaskKind::BackupCoverage) {
+        let own = |node: &str| c.node.as_deref().is_none_or(|n| n == node);
+        for g in c.guests.iter().filter(|g| own(&g.node)) {
+            let subject = Some(format!("guest {}", g.vmid));
+            let who = format!("{} ({})", g.name, g.vmid);
+            match g.state.as_str() {
+                "missing" => push(IssueSeverity::Critical, "backup_coverage", subject, format!("No backup of {who}: {}", g.message)),
+                "stale" => push(IssueSeverity::Warning, "backup_coverage", subject, format!("Backup of {who} is outdated: {}", g.message)),
+                "name_mismatch" => push(IssueSeverity::Warning, "backup_coverage", subject, format!("Backup of {who}: {}", g.message)),
+                "not_in_job" if !g.template && c.report_not_in_job => {
+                    push(IssueSeverity::Warning, "backup_coverage", subject, format!("{who} is in no backup job"))
+                }
+                _ => {}
+            }
+        }
+    }
+
     // pfSense / OPNsense
     for kind in [TaskKind::Pfsense, TaskKind::Opnsense] {
         let Some(f) = get::<FirewallData>(latest, kind) else { continue };
@@ -901,6 +1002,87 @@ mod tests {
         assert!(e.issues[0].message.starts_with("Release upgrade to Debian 13 (trixie) blocked: 1 repository"), "{}", e.issues[0].message);
         // a passed check raises nothing
         assert!(eval(HashMap::from([(TaskKind::ReleaseUpgrade, report(true, true))])).issues.is_empty());
+    }
+
+    #[test]
+    fn pbs_rules() {
+        let now = Utc::now().timestamp();
+        let ds = |name: &str, used: u64, extra: Value| {
+            let mut d = json!({"name": name, "total_bytes": 100, "used_bytes": used, "avail_bytes": 100 - used,
+                "estimated_full": null, "maintenance": null, "mount_status": null, "error": null, "gc_state": "OK",
+                "gc_last_run": now - 3600, "gc_next_run": null, "gc_schedule": null, "gc_removed_bytes": null,
+                "gc_pending_bytes": null, "snapshots": 3, "unverified": 0, "has_verify_job": true});
+            d.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            d
+        };
+        let group = |id: &str, extra: Value| {
+            let mut g = json!({"store": "s1", "kind": "vm", "id": id, "count": 3, "last_backup": now - 3600, "size_bytes": 1,
+                "comment": "web", "owner": null, "verify_state": "ok"});
+            g.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            g
+        };
+        let pbs = |datastores: Vec<Value>, groups: Vec<Value>, jobs: Value, tasks: Value| {
+            json!({"available": true, "error": null, "version": "4.1", "fingerprint": null, "subscription": null,
+                   "datastores": datastores, "groups": groups, "jobs": jobs, "failed_tasks": tasks, "check_verify": true})
+        };
+        let ok = pbs(vec![ds("s1", 50, json!({}))], vec![group("100", json!({}))], json!([]), json!([]));
+        assert!(eval(one(TaskKind::Pbs, ok)).issues.is_empty());
+
+        let bad = pbs(
+            vec![
+                ds("s1", 95, json!({"full_soon": true, "estimated_full": now - 86400, "has_verify_job": false, "unverified": 3})),
+                ds("s2", 10, json!({"gc_state": "TASK ERROR: x"})),
+                ds("s3", 10, json!({"gc_too_old": true, "gc_last_run": null})),
+            ],
+            vec![group("100", json!({"verify_state": "failed"})), group("101", json!({"stale": true, "last_backup": now - 3 * 86400})),
+                 group("102", json!({"stale": true, "ignored": true}))],
+            json!([{"kind": "verify", "id": "v1", "store": "s1", "schedule": null, "last_run_end": null, "last_run_state": "verification failed",
+                    "next_run": null, "comment": null},
+                   {"kind": "prune", "id": "p1", "store": "s1", "schedule": null, "disabled": true, "last_run_end": null,
+                    "last_run_state": "error", "next_run": null, "comment": null}]),
+            json!([{"worker_type": "backup", "worker_id": "s1:vm/101", "status": "connection error", "starttime": now - 60, "endtime": null},
+                   {"worker_type": "backup", "worker_id": "s1:vm/100", "status": "WARNINGS: 1", "starttime": now - 60, "endtime": null}]),
+        );
+        let e = eval(one(TaskKind::Pbs, bad.clone()));
+        assert_eq!(e.status, StatusColor::Red);
+        let by = |subject: &str| e.issues.iter().find(|i| i.subject.as_deref() == Some(subject)).unwrap_or_else(|| panic!("{subject}: {:?}", e.issues));
+        assert!(e.issues.iter().all(|i| i.category == "pbs"));
+        assert_eq!(by("datastore s1").severity, IssueSeverity::Critical);
+        assert!(by("forecast s1").message.contains("full already"), "{}", by("forecast s1").message);
+        assert!(by("verify s1").message.contains("no verify job"));
+        assert!(by("gc s2").message.contains("failed"));
+        assert!(by("gc s3").message.contains("never run"));
+        assert_eq!(by("verify v1").severity, IssueSeverity::Critical);
+        assert_eq!(by("group s1/vm/100").severity, IssueSeverity::Critical);
+        assert!(by("group s1/vm/101").message.contains("(web) is 3 days old"), "{}", by("group s1/vm/101").message);
+        assert!(by("task backup").message.starts_with("1 failed backup task"), "warnings are not counted");
+        assert!(!e.issues.iter().any(|i| i.subject.as_deref() == Some("group s1/vm/102")), "ignored group");
+        assert!(!e.issues.iter().any(|i| i.subject.as_deref() == Some("prune p1")), "disabled job");
+        // per-entry mutes: one stale group muted, the other issues stay
+        let e = eval_muted(one(TaskKind::Pbs, bad), &["pbs|group s1/vm/101"], |_| {});
+        assert!(e.issues.iter().find(|i| i.subject.as_deref() == Some("group s1/vm/101")).unwrap().muted);
+        assert!(!e.issues.iter().find(|i| i.subject.as_deref() == Some("group s1/vm/100")).unwrap().muted);
+    }
+
+    #[test]
+    fn backup_coverage_rules() {
+        let guest = |vmid: u64, node: &str, state: &str, template: bool| {
+            json!({"vmid": vmid, "name": format!("g{vmid}"), "kind": "qemu", "node": node, "template": template, "jobs": [],
+                   "state": state, "message": "detail", "targets": []})
+        };
+        let data = |report_not_in_job: bool| json!({"node": "n1", "cluster_name": "c", "error": null, "max_age_hours": 36,
+            "report_not_in_job": report_not_in_job, "storages": [], "orphans": [],
+            "guests": [guest(100, "n1", "ok", false), guest(101, "n1", "missing", false), guest(102, "n1", "stale", false),
+                       guest(103, "n1", "not_in_job", false), guest(104, "n1", "not_in_job", true), guest(105, "n2", "missing", false),
+                       guest(106, "n1", "unmonitored", false)]});
+        let e = eval(one(TaskKind::BackupCoverage, data(true)));
+        let subjects: Vec<_> = e.issues.iter().map(|i| i.subject.clone().unwrap()).collect();
+        assert_eq!(subjects, ["guest 101", "guest 102", "guest 103"], "own node only, no templates, no unmonitored");
+        assert_eq!(e.issues[0].severity, IssueSeverity::Critical);
+        assert_eq!(e.issues[0].category, "backup_coverage");
+        assert_eq!(e.status, StatusColor::Red);
+        let e = eval(one(TaskKind::BackupCoverage, data(false)));
+        assert_eq!(e.issues.len(), 2, "guests without a job not reported");
     }
 
     #[test]

@@ -1,0 +1,3 @@
+#!/bin/sh
+# stub: Proxmox Backup Server manager (capability detection only)
+echo "proxmox-backup-server 4.1.0-1 running version: 4.1.0"

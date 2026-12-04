@@ -713,6 +713,54 @@ async fn proxmox_playbook_with_stub_pvesh() {
     let local = d.storages.iter().find(|s| s.name == "local").unwrap();
     assert_eq!((local.total_bytes, local.used_bytes, local.shared), (Some(100_000_000_000), Some(90_000_000_000), false));
     assert_eq!(d.backups[0].status, "job errors", "newest first");
+    // backup configuration (for the backup coverage check)
+    assert_eq!(d.pbs_storages.len(), 2);
+    let pbs = &d.pbs_storages[0];
+    assert_eq!((pbs.name.as_str(), pbs.server.as_str(), pbs.datastore.as_str(), pbs.namespace.as_str(), pbs.disabled),
+        ("backup", "10.0.0.9", "backup", "", false));
+    assert!(d.pbs_storages[1].disabled);
+    let job = &d.backup_jobs[0];
+    assert_eq!((job.enabled, job.storage.as_deref(), job.notes_template.as_deref(), job.guests.clone()),
+        (true, Some("backup"), Some("{{guestname}}"), vec![100, 200]), "notes template kept literally");
+    assert!(!d.backup_jobs[1].enabled && d.backup_jobs[1].error.as_deref().unwrap_or("").contains("permission"));
+}
+
+#[tokio::test]
+async fn pbs_playbook_with_stub_api() {
+    if !ansible_available() {
+        return;
+    }
+    let mut env = stub_env(json!({}));
+    env["ignore_groups"] = json!(["vm/999"]);
+    let o = runner().run("pbs.yml", &Target::local(), &env).await.unwrap();
+    assert!(o.success, "{:?}\n{}", o.error, o.output);
+    let d: PbsData = serde_json::from_value(TaskKind::Pbs.normalize_output(o.result.unwrap()).unwrap()).unwrap();
+    assert!(d.available && d.error.is_none(), "{:?}", d.error);
+    assert_eq!((d.version.as_deref(), d.subscription.as_deref()), (Some("4.1"), Some("notfound")));
+    assert!(d.fingerprint.as_deref().unwrap().starts_with("84:cc:8d"), "lowercase fingerprint");
+    assert!(!d.addresses.is_empty() && !d.hostname.is_empty());
+    let backup = d.datastores.iter().find(|s| s.name == "backup").unwrap();
+    assert!(backup.full_soon && backup.estimated_full.is_some(), "estimated full date in the past");
+    assert_eq!((backup.gc_state.as_deref(), backup.gc_too_old, backup.has_verify_job), (Some("OK"), false, false));
+    assert_eq!((backup.snapshots, backup.unverified), (5, 5));
+    let offsite = d.datastores.iter().find(|s| s.name == "offsite").unwrap();
+    assert!(offsite.gc_state.as_deref().unwrap().contains("TASK ERROR"));
+    assert!(offsite.has_verify_job && offsite.estimated_full.is_none() && !offsite.full_soon, "0 = no estimate");
+    assert_eq!((offsite.snapshots, offsite.verify_failed), (2, 1), "namespaces are counted");
+    let g = |store: &str, ns: &str, kind: &str, id: &str| {
+        d.groups.iter().find(|g| g.store == store && g.ns == ns && g.kind == kind && g.id == id).unwrap_or_else(|| panic!("{store}/{ns}/{kind}/{id}: {:?}", d.groups))
+    };
+    let web = g("backup", "", "vm", "100");
+    assert_eq!((web.count, web.comment.as_deref(), web.stale), (2, Some("web"), false));
+    assert!(g("backup", "", "ct", "200").stale, "3 days old");
+    assert!(g("backup", "", "vm", "999").ignored);
+    assert_eq!(g("offsite", "prod", "vm", "100").verify_state.as_deref(), Some("failed"), "newest snapshot");
+    let verify = d.jobs.iter().find(|j| j.kind == "verify").unwrap();
+    assert!(verify.last_run_state.as_deref().unwrap().contains("verification failed"));
+    assert!(d.jobs.iter().any(|j| j.kind == "prune" && j.disabled));
+    // only backup related, failed, last 24 h: not aptupdate warnings, not the 50 h old backup
+    assert_eq!(d.failed_tasks.len(), 1, "{:?}", d.failed_tasks);
+    assert_eq!(d.failed_tasks[0].worker_id.as_deref(), Some("backup:vm/101"));
 }
 
 #[tokio::test]
@@ -943,7 +991,7 @@ async fn detect_capabilities_with_stub_commands() {
     std::fs::create_dir_all(root.path().join("sys/block/dm-0/dm")).unwrap();
     std::fs::write(root.path().join("sys/block/dm-0/dm/uuid"), "CRYPT-LUKS2-abc").unwrap();
     let caps = detect(root_s.clone()).await;
-    for c in ["linux", "lxc", "libvirt", "proxmox", "opnsense"] {
+    for c in ["linux", "lxc", "libvirt", "proxmox", "pbs", "opnsense"] {
         assert!(caps.iter().any(|x| x == c), "{c} missing: {caps:?}");
     }
     assert!(!caps.iter().any(|x| x == "lvm"), "no active LV: {caps:?}");

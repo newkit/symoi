@@ -14,6 +14,7 @@ export const TAB_REQUIRES: Record<string, string[]> = {
   lxc: ["lxc"],
   lvm: ["lvm"],
   proxmox: ["proxmox"],
+  pbs: ["pbs"],
   firewall: ["pfsense", "opnsense"],
   web: ["apache", "nginx"],
 };
@@ -28,7 +29,8 @@ export const TAB_KINDS: Record<string, TaskKind[]> = {
   vms: ["libvirt"],
   lxc: ["lxc"],
   lvm: ["lvm"],
-  proxmox: ["proxmox"],
+  proxmox: ["proxmox", "backup_coverage"],
+  pbs: ["pbs"],
   firewall: ["pfsense", "opnsense"],
   web: ["webserver"],
 };

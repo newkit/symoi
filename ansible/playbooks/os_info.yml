@@ -9,14 +9,15 @@
   gather_subset: [min]
   tasks:
     # capabilities decide which tasks run and which tabs are shown:
-    #   linux | freebsd/openbsd/netbsd + bsd | proxmox | pfsense | opnsense |
+    #   linux | freebsd/openbsd/netbsd + bsd | proxmox | pbs | pfsense | opnsense |
     #   apache | nginx | docker | podman | libvirt | lvm | lxc
     - name: Detect capabilities
       ansible.builtin.shell: |
-        for c in pvesh opnsense-version apache2 httpd apachectl nginx docker podman virsh lvs lxc-ls lxc incus; do
+        for c in pvesh proxmox-backup-manager opnsense-version apache2 httpd apachectl nginx docker podman virsh lvs lxc-ls lxc incus; do
           command -v "$c" >/dev/null 2>&1 && echo "bin:$c"
         done
         [ -d /etc/pve ] && echo pve-dir
+        [ -d "${SYMO_ROOT:-}/etc/proxmox-backup" ] && echo pbs-dir
         grep -qi pfsense /etc/platform 2>/dev/null && echo pfsense-platform
         [ -e /usr/local/sbin/pfSsh.php ] && echo pfssh
         # active logical volumes: device-mapper uuid "LVM-…" (readable without root)
@@ -51,6 +52,7 @@
           {%- set system = ansible_facts.system | default('') | lower -%}
           {%- set caps = (['linux'] if system == 'linux' else ([system, 'bsd'] if 'bsd' in system else []))
               + (['proxmox'] if 'pve-dir' in found or 'pvesh' in has else [])
+              + (['pbs'] if 'pbs-dir' in found or 'proxmox-backup-manager' in has else [])
               + (['pfsense'] if 'pfsense-platform' in found or 'pfssh' in found else [])
               + (['opnsense'] if 'opnsense-version' in has else [])
               + (['apache'] if has | intersect(['apache2', 'httpd', 'apachectl']) else [])

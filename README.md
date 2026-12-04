@@ -20,6 +20,8 @@ in a web UI with a green / yellow / red status per server.
 | Status | LXC system containers (classic LXC, LXD, Incus): state, autostart, IPv4, memory, CPU time | `lxc.yml` |
 | Status | LVM: volume groups, physical volumes (missing), logical volumes (state, health), thin pool / snapshot usage | `lvm.yml` |
 | Status | Proxmox VE: quorum, nodes, VMs/containers, storages, last backup jobs (`pvesh`) | `proxmox.yml` |
+| Status | Proxmox Backup Server: datastores (usage, estimated full date), garbage collection, verify/sync/prune jobs, backup groups (age, verification), failed backup tasks | `pbs.yml` |
+| Status | **Backup coverage**: every guest of a Proxmox VE cluster in a backup job has a recent backup on the (monitored) PBS; guests in no job | – (runs in the backend) |
 | Status | pfSense: version, pf state/state table, rules, CARP, gateways, services | `pfsense.yml` |
 | Status | OPNsense: version, pf state/state table, rules, CARP, gateways | `opnsense.yml` |
 | Status | Apache / nginx: version, running/enabled, config test, ports, vhosts, TLS certificate expiry, access/error logs, usage statistics | `webserver.yml` |
@@ -155,6 +157,22 @@ stops backend and frontend; the database keeps running.
 | `host` | private PostgreSQL cluster in `.run/postgres` (port 55433), or an existing server via `DATABASE_URL` | on the system | PostgreSQL server binaries (`scripts/install-deps.sh --with-postgres`), Rust, Node |
 | `containers` | container | `backend/Containerfile` (Rust build + ansible-core), `frontend/Containerfile` (nginx, proxies `/api`) via `docker-compose.app.yml`; images are rebuilt as needed | compose tool only |
 
+### Start at boot (systemd)
+
+```bash
+make service-install                 # = scripts/install-systemd.sh install
+make service-install ARGS=--release  # run.sh options, e.g. the release backend serving the built UI
+systemctl --user status|restart|stop symoi
+journalctl --user -u symoi -f        # logs
+make service-uninstall
+```
+
+Installs `~/.config/systemd/user/symoi.service` (from `scripts/systemd/symoi.service.in`),
+a **user** service running `scripts/run.sh start` in the foreground with your podman, ansible
+and repository, enables and starts it, and enables lingering (`loginctl enable-linger`) so
+it starts at boot without a login. It restarts after a crash; stopping it stops backend and
+frontend, the database container keeps running. Stop a `run.sh` started by hand first.
+
 In container mode `localhost` inside the backend container is the container itself –
 monitor the container host via its IP address or `host.containers.internal`. Rootless
 containers cannot `ping`, so the network task needs `check_port` there.
@@ -250,7 +268,7 @@ make test
 ### Capabilities: which tasks run where
 
 The *OS information* task detects what a server offers:
-`linux` or `freebsd`/`openbsd`/`netbsd` + `bsd`, `proxmox`, `pfsense`, `opnsense`, `apache`,
+`linux` or `freebsd`/`openbsd`/`netbsd` + `bsd`, `proxmox`, `pbs` (Proxmox Backup Server), `pfsense`, `opnsense`, `apache`,
 `nginx`, `docker`, `podman`, `libvirt`, `lvm` (an active logical volume exists), `lxc` (LXC, LXD or
 Incus installed). Every task kind declares what it needs
 (`requires` in `/api/task-kinds`):
@@ -259,7 +277,7 @@ Incus installed). Every task kind declares what it needs
   (CPU, memory and disk have BSD branches: `sysctl`, `swapinfo`, `df`/`mount -p`);
 * `linux` – IO pressure, disk IO, network IO, updates, update server, remove unneeded
   packages, clear cache and temp files, upgrade to next release (also run before the first detection);
-* a specific capability – containers (docker/podman), VMs (libvirt), LXC (lxc), LVM (lvm), Proxmox VE, pfSense,
+* a specific capability – containers (docker/podman), VMs (libvirt), LXC (lxc), LVM (lvm), Proxmox VE and backup coverage (proxmox), Proxmox Backup Server (pbs), pfSense,
   OPNsense, web server (apache/nginx). They wait until *OS information* has detected the server.
 
 When **adding or editing a server**, the capabilities can be selected by hand or detected with
@@ -297,6 +315,38 @@ access log (combined, common and vhost_combined format), computed on the server 
 `awk`/`sort`: requests, request rate, traffic, distinct clients, status codes, top 10 paths
 (without query string) and top 10 clients. Alarm: 5xx responses ≥ 5 % (warning) or ≥ 25 %
 (critical) of at least 50 requests.
+
+### Proxmox Backup Server and backup coverage
+
+*Proxmox Backup Server* (`pbs`, needs root or sudo) reads the local API with
+`proxmox-backup-debug api get` – read-only, no API token needed. It reports per datastore the
+usage, PBS's own **estimated full date** (warning when within `full_warn_days`, also when it is
+already in the past), maintenance mode, the last **garbage collection** (failed or older than
+`gc_max_age_days`) and whether snapshots are verified (warning for a datastore with snapshots but
+neither a verify job nor `verify-new`, `check_verify`); the verify / sync / prune jobs (a failed
+verify job is critical); every **backup group** with its newest snapshot (older than
+`stale_backup_hours`, default 36 → warning; `ignore_groups` for retired guests) and the
+verification of the newest snapshot (failed → critical); and the failed backup related tasks of
+the last 24 hours (backup, verify, sync, prune, GC – not `aptupdate`). Every issue is its own
+entry and can be muted on its own. Tab: *Backup Server*.
+
+*Backup coverage* (`backup_coverage`, on Proxmox VE servers) needs no connection: it compares the
+latest *Proxmox VE* data – which now also contains the storages of type `pbs`, the backup jobs
+with the guests PVE resolves for them (`/cluster/backup/<id>/included_volumes`: VMID lists, *all*,
+pools, excludes) and the guests in no job – with the latest data of all monitored Backup Servers:
+
+1. the PVE storage is matched to a monitored PBS by its **certificate fingerprint**, then by
+   address or host name; then datastore and namespace;
+2. per guest in an enabled backup job: no group `vm/<vmid>` / `ct/<vmid>` there → **critical**;
+   newest snapshot older than `max_age_hours` (36) → warning; snapshot comment ≠ guest name
+   (with the default notes template `{{guestname}}`) → warning, the VMID may have been reused;
+3. guests (not templates) in no backup job → warning (`report_not_in_job`, `ignore_vmids`);
+4. backup groups on the matched datastores without a guest in the cluster are listed (with
+   their size) – candidates for removal.
+
+Issues are raised on the node a guest runs on, so a cluster wide job is not reported on every
+node. A backup target that is not a monitored PBS is shown, but not reported. Shown in the
+*Proxmox VE* tab.
 
 ### Clear cache and temp files
 

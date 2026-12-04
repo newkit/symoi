@@ -8,6 +8,7 @@ pub mod ansible;
 pub mod api;
 pub mod capture;
 pub mod config;
+pub mod coverage;
 pub mod db;
 pub mod error;
 pub mod executor;

@@ -16,6 +16,8 @@ export type TaskKind =
   | "proxmox" | "pfsense" | "opnsense" | "webserver"         // only on servers with that capability
   | "upgrade" | "autoremove" | "cleanup" | "reboot"          // maintenance: changes the server
   | "release_upgrade"
+  | "pbs"                                                    // Proxmox Backup Server (capability pbs)
+  | "backup_coverage"                                        // PVE guests ↔ PBS backups, runs inside the backend
   | "log_analysis"                                           // analyze: LLM, runs inside the backend
   | "custom";                                                // own playbook (Task.playbook)
 
@@ -270,7 +272,12 @@ export interface ProxmoxData {
   node: string | null;           // node the data was collected on
   cluster_name: string | null; quorate: boolean | null;   // null without cluster
   nodes: PveNode[]; guests: PveGuest[]; storages: PveStorage[];
-  backups: PveBackup[];          // last vzdump jobs of this node, newest first
+  backups: PveBackup[];
+  // backup configuration (missing in data of older versions)
+  pbs_storages?: { name: string; server: string; datastore: string; namespace: string; fingerprint: string | null; username: string | null; disabled: boolean }[];
+  backup_jobs?: { id: string; comment: string | null; enabled: boolean; schedule: string | null; storage: string | null;
+                  next_run: number | null; notes_template: string | null; guests: number[]; error: string | null }[];   // guests: resolved by PVE
+  not_backed_up?: { vmid: number; name: string; kind: string }[];          // last vzdump jobs of this node, newest first
 }
 // pfSense / OPNsense (same structure)
 export interface CarpVip { interface: string; vhid: number; state: string }   // MASTER | BACKUP | INIT
@@ -311,6 +318,38 @@ export interface WebserverData {
 }
 // result of "Clear cache and temp files"
 export interface CleanupData { dry_run: boolean; freed_bytes: number; steps: { name: string; freed_bytes: number; detail: string }[] }
+// Proxmox Backup Server (unix times). Flags (stale, full_soon, gc_too_old, ignored) are computed with the task parameters.
+export interface PbsData {
+  available: boolean; error: string | null; version: string | null;
+  hostname: string; addresses: string[];
+  fingerprint: string | null;    // sha256 of the API certificate, lowercase – matches the PVE storage fingerprint
+  subscription: string | null;
+  datastores: { name: string; path: string; total_bytes: number | null; used_bytes: number | null; avail_bytes: number | null;
+    estimated_full: number | null; full_soon: boolean; maintenance: string | null; mount_status: string | null; error: string | null;
+    gc_state: string | null; gc_last_run: number | null; gc_next_run: number | null; gc_schedule: string | null;
+    gc_removed_bytes: number | null; gc_pending_bytes: number | null; gc_too_old: boolean;
+    snapshots: number; unverified: number; verify_failed: number; has_verify_job: boolean; verify_new: boolean }[];
+  jobs: { kind: "verify" | "sync" | "prune"; id: string; store: string; schedule: string | null; disabled: boolean;
+    last_run_end: number | null; last_run_state: string | null; next_run: number | null; comment: string | null }[];
+  groups: { store: string; ns: string; kind: string; id: string; count: number; last_backup: number | null; size_bytes: number | null;
+    comment: string | null; owner: string | null; verify_state: "ok" | "failed" | null; verify_failed: number; unverified: number;
+    stale: boolean; ignored: boolean }[];
+  failed_tasks: { worker_type: string; worker_id: string | null; status: string; starttime: number | null; endtime: number | null; upid: string }[];
+  stale_backup_hours: number; check_verify: boolean;
+}
+// result of "Backup coverage" (stored on the Proxmox VE server)
+export interface BackupCoverageData {
+  node: string | null; cluster_name: string | null; error: string | null; max_age_hours: number; report_not_in_job: boolean;
+  storages: { storage: string; server: string; datastore: string; namespace: string; pbs_server_id: number | null;
+    pbs_server: string | null; matched_by: "fingerprint" | "address" | "hostname" | null; datastore_found: boolean }[];
+  guests: { vmid: number; name: string; kind: "qemu" | "lxc"; node: string; template: boolean; jobs: string[];
+    state: "ok" | "missing" | "stale" | "name_mismatch" | "not_in_job" | "unmonitored" | "other_storage" | "ignored";
+    message: string;
+    targets: { storage: string; pbs_server: string | null; datastore: string; namespace: string; group: string; state: string;
+      last_backup: number | null; count: number; comment: string | null; verify_state: string | null }[] }[];
+  orphans: { pbs_server: string; datastore: string; namespace: string; group: string; last_backup: number | null;
+    count: number; comment: string | null; size_bytes: number | null }[];   // groups without a guest of the cluster
+}
 // result of "Upgrade to next release" (also stored when the run failed: blocked checks, failed upgrade)
 export interface ReleaseUpgradeData {
   distribution: string;                          // Fedora | Debian | Ubuntu | …
@@ -625,6 +664,15 @@ export type NetEvent =
   of at least 50 analyzed requests.
 * Capabilities: data and failed runs of task kinds the server does not support (according
   to its latest detected `capabilities`, e.g. nginx removed) are ignored.
+* Proxmox Backup Server (`pbs`): datastore not available (critical), in maintenance, above the
+  disk thresholds (subject `datastore <name>`); estimated full within `full_warn_days` or already
+  (`forecast <name>`); GC failed / too old (`gc <name>`); snapshots without verify job
+  (`verify <store>`); failed verify job (critical) / sync / prune job (`<kind> <id>`); newest
+  snapshot of a group failed verification (critical) or outdated (`group <store>[/<ns>]/<type>/<id>`);
+  failed backup tasks of the last 24 h, per task type (`task <type>`).
+* Backup coverage (`backup_coverage`, subject `guest <vmid>`, only guests on the node of the
+  server): no backup on the PBS (critical), outdated backup, snapshot of another guest (VMID
+  reused?), guest in no backup job (warning; not for templates).
 * Upgrade to next release (`release_upgrade`, subject `check`): the latest check-only run
   found errors that block the upgrade (warning).
 * After an "Update server" run that needs a reboot, a warning (`upgrade`) is shown until

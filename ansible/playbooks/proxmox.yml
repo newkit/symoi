@@ -2,7 +2,11 @@
 # Status: Proxmox VE – version, cluster quorum, nodes, VMs/containers,
 # storages and the last backup jobs of the node (pvesh, JSON output).
 # Needs sudo/become or a root login.
-# Output: {available, error, version, node, cluster_name, quorate, nodes, guests, storages, backups}
+# Backup configuration for the backup coverage check: storages of type pbs,
+# cluster backup jobs with the guests they include (resolved by PVE) and the
+# guests in no job.
+# Output: {available, error, version, node, cluster_name, quorate, nodes, guests, storages, backups,
+#          pbs_storages, backup_jobs, not_backed_up}
 - name: Collect Proxmox VE status
   hosts: all
   gather_facts: true
@@ -46,10 +50,32 @@
       timeout: 120
       when: api_ok | bool
 
+    - name: Query the backup configuration
+      ansible.builtin.command:
+        argv: [pvesh, get, "{{ item }}", --output-format, json]
+      loop: [/storage, /cluster/backup, /cluster/backup-info/not-backed-up]
+      register: backup_cfg
+      changed_when: false
+      failed_when: false
+      timeout: 120
+      when: api_ok | bool
+
+    - name: Guests per backup job
+      ansible.builtin.command:
+        argv: [pvesh, get, "/cluster/backup/{{ item }}/included_volumes", --output-format, json]
+      loop: >-
+        {{ (backup_cfg.results[1].stdout | from_json | map(attribute='id') | list)
+           if api_ok | bool and backup_cfg.results[1].rc == 0 else [] }}
+      register: job_guests
+      changed_when: false
+      failed_when: false
+      timeout: 120
+
     - name: Build result
       ansible.builtin.set_fact:
         symo_result: >-
-          {%- set ns = namespace(error=none, version=none, cluster=none, quorate=none, nodes=[], guests=[], storages=[], backups=[]) -%}
+          {%- set ns = namespace(error=none, version=none, cluster=none, quorate=none, nodes=[], guests=[], storages=[], backups=[],
+                                 pbs=[], jobs=[], unprotected=[]) -%}
           {%- if pvesh.rc == 0 and not api_ok | bool -%}
             {%- set bad = api.results | rejectattr('rc', 'equalto', 0) | first -%}
             {%- set ns.error = (((bad.stderr or bad.stdout or 'pvesh failed') | trim).splitlines() | last)[:500] -%}
@@ -85,10 +111,36 @@
                      'status': t.status | default('running', true), 'id': t.id | default('', true)}] -%}
               {%- endfor -%}
             {%- endif -%}
+            {%- if backup_cfg.results | default([]) | length == 3 -%}
+              {%- if backup_cfg.results[0].rc == 0 -%}
+                {%- for st in backup_cfg.results[0].stdout | from_json if st.type | default('') == 'pbs' -%}
+                  {%- set ns.pbs = ns.pbs + [{'name': st.storage, 'server': st.server | default(''), 'datastore': st.datastore | default(''),
+                       'namespace': st.namespace | default(''), 'fingerprint': st.fingerprint | default(none),
+                       'username': st.username | default(none), 'disabled': st.disable | default(0) | bool}] -%}
+                {%- endfor -%}
+              {%- endif -%}
+              {%- if backup_cfg.results[1].rc == 0 -%}
+                {%- for j in backup_cfg.results[1].stdout | from_json -%}
+                  {%- set inc = (job_guests.results | selectattr('item', 'equalto', j.id) | list + [{}]) | first -%}
+                  {%- set guests = ((inc.stdout | from_json).children | default([]) | map(attribute='id') | map('int') | list)
+                                   if inc.rc | default(1) == 0 else [] -%}
+                  {%- set ns.jobs = ns.jobs + [{'id': j.id, 'comment': j.comment | default(none), 'enabled': j.enabled | default(1) | bool,
+                       'schedule': j.schedule | default(none), 'storage': j.storage | default(none), 'next_run': j['next-run'] | default(none),
+                       'notes_template': j['notes-template'] | default(none), 'guests': guests,
+                       'error': none if inc.rc | default(1) == 0 else (((inc.stderr | default('') or 'included_volumes failed') | trim).splitlines() | last)[:300]}] -%}
+                {%- endfor -%}
+              {%- endif -%}
+              {%- if backup_cfg.results[2].rc == 0 -%}
+                {%- for g in backup_cfg.results[2].stdout | from_json -%}
+                  {%- set ns.unprotected = ns.unprotected + [{'vmid': g.vmid, 'name': g.name | default(''), 'kind': g.type | default('')}] -%}
+                {%- endfor -%}
+              {%- endif -%}
+            {%- endif -%}
           {%- endif -%}
           {{ {'available': pvesh.rc == 0, 'error': ns.error, 'version': ns.version, 'node': pve_node if api_ok | bool else none,
               'cluster_name': ns.cluster, 'quorate': ns.quorate, 'nodes': ns.nodes,
-              'guests': ns.guests | sort(attribute='vmid'), 'storages': ns.storages, 'backups': ns.backups} }}
+              'guests': ns.guests | sort(attribute='vmid'), 'storages': ns.storages, 'backups': ns.backups,
+              'pbs_storages': ns.pbs, 'backup_jobs': ns.jobs, 'not_backed_up': ns.unprotected | sort(attribute='vmid')} }}
 
     - name: Write result
       ansible.builtin.copy:

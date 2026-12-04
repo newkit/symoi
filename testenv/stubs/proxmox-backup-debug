@@ -1,0 +1,37 @@
+#!/bin/sh
+# stub: Proxmox Backup Server API (proxmox-backup-debug api get PATH [--ns NS] …)
+# shaped like PBS 4.1. Datastore "backup": 90% full, estimated full date in the
+# past, no verify job, ct/200 stale (3 days). Datastore "offsite": failed verify
+# job, failed GC, namespace "prod" with a snapshot that failed verification.
+N=$(date +%s)
+H=3600
+[ "$1 $2" = "api get" ] || { echo "stub: unsupported $*" >&2; exit 2; }
+path=$3; shift 3
+ns=""
+while [ $# -gt 0 ]; do [ "$1" = "--ns" ] && ns=$2; shift; done
+snap() { # type id time comment [verification-state]
+  v=""; [ -n "$5" ] && v=",\"verification\":{\"state\":\"$5\",\"upid\":\"UPID:x\"}"
+  printf '{"backup-type":"%s","backup-id":"%s","backup-time":%s,"comment":"%s","owner":"root@pam","protected":false,"size":161061274332,"files":[]%s}' "$1" "$2" "$3" "$4" "$v"
+}
+case "$path" in
+  /version) echo '{"release":"0","repoid":"373da3fa","version":"4.1"}' ;;
+  /status/datastore-usage) echo "[{\"store\":\"backup\",\"total\":5218687217664,\"used\":4698732810240,\"avail\":256870940672,\"estimated-full-date\":$((N - 30*86400)),\"mount-status\":\"nonremovable\",\"history\":[1.0]},{\"store\":\"offsite\",\"total\":1000000000000,\"used\":100000000000,\"avail\":900000000000,\"estimated-full-date\":0,\"mount-status\":\"nonremovable\"}]" ;;
+  /config/datastore) echo '[{"name":"backup","path":"/mnt/datastore/backup","gc-schedule":"9:00"},{"name":"offsite","path":"/mnt/offsite","gc-schedule":"daily"}]' ;;
+  /admin/verify) echo "[{\"id\":\"v-offsite\",\"store\":\"offsite\",\"schedule\":\"daily\",\"last-run-endtime\":$((N - 5*H)),\"last-run-state\":\"verification failed - please check the log for details\",\"next-run\":$((N + 19*H))}]" ;;
+  /admin/sync) echo '[]' ;;
+  /admin/prune) echo "[{\"id\":\"s-10efa826-7833\",\"store\":\"backup\",\"disable\":true,\"keep-last\":3,\"schedule\":\"hourly\",\"last-run-endtime\":$((N - 30*86400)),\"last-run-state\":\"OK\"}]" ;;
+  /nodes/localhost/certificates/info) echo '[{"filename":"proxy.pem","fingerprint":"84:cc:8d:30:a5:e0:6a:cb:ff:47:6e:ea:cb:09:62:47:b3:06:1b:e8:ff:2d:83:6f:09:e8:aa:26:e3:81:ff:5f","subject":"CN = pbs1.example.com"}]' ;;
+  /nodes/localhost/subscription) echo '{"status":"notfound","message":"There is no subscription key"}' ;;
+  /nodes/localhost/tasks) echo "[{\"upid\":\"UPID:pbs1:1:aptupdate\",\"worker_type\":\"aptupdate\",\"worker_id\":null,\"status\":\"WARNINGS: 1\",\"starttime\":$((N - H)),\"endtime\":$((N - H))},{\"upid\":\"UPID:pbs1:2:backup\",\"worker_type\":\"backup\",\"worker_id\":\"backup:vm/101\",\"status\":\"connection error: not connected\",\"starttime\":$((N - 2*H)),\"endtime\":$((N - 2*H))},{\"upid\":\"UPID:pbs1:3:backup\",\"worker_type\":\"backup\",\"worker_id\":\"backup:vm/100\",\"status\":\"unexpected error\",\"starttime\":$((N - 50*H)),\"endtime\":$((N - 50*H))}]" ;;
+  /admin/datastore/backup/gc) echo "{\"store\":\"backup\",\"last-run-endtime\":$((N - 10*H)),\"last-run-state\":\"OK\",\"next-run\":$((N + 14*H)),\"schedule\":\"9:00\",\"removed-bytes\":25418626855,\"pending-bytes\":173386792235}" ;;
+  /admin/datastore/offsite/gc) echo "{\"store\":\"offsite\",\"last-run-endtime\":$((N - 3*H)),\"last-run-state\":\"TASK ERROR: unable to access chunk store\",\"schedule\":\"daily\"}" ;;
+  /admin/datastore/backup/namespace) echo '[{"ns":""}]' ;;
+  /admin/datastore/offsite/namespace) echo '[{"ns":""},{"ns":"prod"}]' ;;
+  /admin/datastore/backup/snapshots)
+    printf '[%s,%s,%s,%s,%s]\n' "$(snap vm 100 $((N - 10*H)) web)" "$(snap vm 100 $((N - 34*H)) web)" \
+      "$(snap vm 101 $((N - 11*H)) db)" "$(snap ct 200 $((N - 72*H)) dns)" "$(snap vm 999 $((N - 12*H)) retired)" ;;
+  /admin/datastore/offsite/snapshots)
+    if [ "$ns" = prod ]; then printf '[%s,%s]\n' "$(snap vm 100 $((N - 20*H)) web failed)" "$(snap vm 100 $((N - 44*H)) web ok)"
+    else echo '[]'; fi ;;
+  *) echo "proxmox-backup-debug stub: unknown path $path" >&2; exit 1 ;;
+esac

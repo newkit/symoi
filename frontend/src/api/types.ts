@@ -6,6 +6,7 @@ export type TaskKind =
   | "os_info" | "packages" | "updates" | "logs"              // status
   | "containers" | "libvirt" | "lxc" | "lvm"
   | "proxmox" | "pfsense" | "opnsense" | "webserver"         // only on servers with that capability
+  | "pbs" | "backup_coverage"
   | "upgrade" | "autoremove" | "cleanup" | "reboot" | "release_upgrade"   // maintenance: changes the server
   | "log_analysis"                                           // analyze: LLM, runs inside the backend
   | "custom";                                                // own playbook (Task.playbook)
@@ -256,6 +257,59 @@ export interface ProxmoxData {
   cluster_name: string | null; quorate: boolean | null;   // null without cluster
   nodes: PveNode[]; guests: PveGuest[]; storages: PveStorage[];
   backups: PveBackup[];          // last vzdump jobs of this node, newest first
+  pbs_storages?: PvePbsStorage[];        // storages of type pbs
+  backup_jobs?: PveBackupJob[];          // cluster backup jobs with the guests they include
+  not_backed_up?: { vmid: number; name: string; kind: string }[];
+}
+export interface PvePbsStorage { name: string; server: string; datastore: string; namespace: string; fingerprint: string | null; username: string | null; disabled: boolean }
+export interface PveBackupJob {
+  id: string; comment: string | null; enabled: boolean; schedule: string | null; storage: string | null;
+  next_run: number | null; notes_template: string | null; guests: number[]; error: string | null;
+}
+// Proxmox Backup Server (unix times)
+export interface PbsDatastore {
+  name: string; path: string; total_bytes: number | null; used_bytes: number | null; avail_bytes: number | null;
+  estimated_full: number | null;   // may be in the past
+  full_soon: boolean; maintenance: string | null; mount_status: string | null; error: string | null;
+  gc_state: string | null; gc_last_run: number | null; gc_next_run: number | null; gc_schedule: string | null;
+  gc_removed_bytes: number | null; gc_pending_bytes: number | null; gc_too_old: boolean;
+  snapshots: number; unverified: number; verify_failed: number; has_verify_job: boolean; verify_new: boolean;
+}
+export interface PbsJob {
+  kind: "verify" | "sync" | "prune"; id: string; store: string; schedule: string | null; disabled: boolean;
+  last_run_end: number | null; last_run_state: string | null; next_run: number | null; comment: string | null;
+}
+export interface PbsGroup {
+  store: string; ns: string; kind: string; id: string; count: number;
+  last_backup: number | null; size_bytes: number | null; comment: string | null; owner: string | null;
+  verify_state: "ok" | "failed" | null; verify_failed: number; unverified: number; stale: boolean; ignored: boolean;
+}
+export interface PbsTask { worker_type: string; worker_id: string | null; status: string; starttime: number | null; endtime: number | null; upid: string }
+export interface PbsData {
+  available: boolean; error: string | null; version: string | null;
+  hostname: string; addresses: string[]; fingerprint: string | null; subscription: string | null;
+  datastores: PbsDatastore[]; jobs: PbsJob[]; groups: PbsGroup[];
+  failed_tasks: PbsTask[];       // backup related, not OK, last 24 h
+  stale_backup_hours: number; check_verify: boolean;
+}
+// Backup coverage (PVE guests ↔ PBS groups), computed in the backend
+export type CoverageState = "ok" | "missing" | "stale" | "name_mismatch" | "not_in_job" | "unmonitored" | "other_storage" | "ignored";
+export interface CoverageStorage {
+  storage: string; server: string; datastore: string; namespace: string;
+  pbs_server_id: number | null; pbs_server: string | null; matched_by: "fingerprint" | "address" | "hostname" | null; datastore_found: boolean;
+}
+export interface CoverageTarget {
+  storage: string; pbs_server: string | null; datastore: string; namespace: string; group: string; state: CoverageState;
+  last_backup: number | null; count: number; comment: string | null; verify_state: string | null;
+}
+export interface CoverageGuest {
+  vmid: number; name: string; kind: "qemu" | "lxc"; node: string; template: boolean; jobs: string[];
+  state: CoverageState; message: string; targets: CoverageTarget[];
+}
+export interface CoverageOrphan { pbs_server: string; datastore: string; namespace: string; group: string; last_backup: number | null; count: number; comment: string | null; size_bytes: number | null }
+export interface BackupCoverageData {
+  node: string | null; cluster_name: string | null; error: string | null; max_age_hours: number; report_not_in_job: boolean;
+  storages: CoverageStorage[]; guests: CoverageGuest[]; orphans: CoverageOrphan[];
 }
 // pfSense / OPNsense (same structure)
 export interface CarpVip { interface: string; vhid: number; state: string }   // MASTER | BACKUP | INIT

@@ -9,6 +9,7 @@ export const KNOWN_CAPABILITIES: { id: string; label: string; group: "System" | 
   { id: "pfsense", label: "pfSense", group: "System" },
   { id: "opnsense", label: "OPNsense", group: "System" },
   { id: "proxmox", label: "Proxmox VE", group: "Virtualization" },
+  { id: "pbs", label: "Proxmox Backup Server", group: "Services" },
   { id: "libvirt", label: "libvirt", group: "Virtualization" },
   { id: "lxc", label: "LXC / LXD / Incus", group: "Virtualization" },
   { id: "docker", label: "Docker", group: "Virtualization" },

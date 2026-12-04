@@ -26,6 +26,11 @@ pub enum TaskKind {
     Pfsense,
     Opnsense,
     Webserver,
+    /// Proxmox Backup Server: datastores, GC, jobs, backup groups, failed tasks
+    Pbs,
+    /// compares the guests of a Proxmox VE cluster with the backups on the
+    /// monitored Backup Servers (runs inside the backend)
+    BackupCoverage,
     Upgrade,
     Autoremove,
     Cleanup,
@@ -50,7 +55,7 @@ pub enum TaskGroup {
 }
 
 impl TaskKind {
-    pub const ALL: [TaskKind; 26] = [
+    pub const ALL: [TaskKind; 28] = [
         TaskKind::Cpu,
         TaskKind::Memory,
         TaskKind::IoPressure,
@@ -70,6 +75,8 @@ impl TaskKind {
         TaskKind::Pfsense,
         TaskKind::Opnsense,
         TaskKind::Webserver,
+        TaskKind::Pbs,
+        TaskKind::BackupCoverage,
         TaskKind::Upgrade,
         TaskKind::Autoremove,
         TaskKind::Cleanup,
@@ -100,6 +107,8 @@ impl TaskKind {
             TaskKind::Pfsense => "pfsense",
             TaskKind::Opnsense => "opnsense",
             TaskKind::Webserver => "webserver",
+            TaskKind::Pbs => "pbs",
+            TaskKind::BackupCoverage => "backup_coverage",
             TaskKind::Cleanup => "cleanup",
             TaskKind::Upgrade => "upgrade",
             TaskKind::Autoremove => "autoremove",
@@ -128,7 +137,7 @@ impl TaskKind {
 
     /// Runs inside the backend (no ansible, no connection to the server).
     pub fn is_internal(&self) -> bool {
-        matches!(self, TaskKind::LogAnalysis)
+        matches!(self, TaskKind::LogAnalysis | TaskKind::BackupCoverage)
     }
 
     pub fn group(&self) -> TaskGroup {
@@ -174,7 +183,8 @@ impl TaskKind {
             TaskKind::Libvirt => Requirement::Any(&["libvirt"]),
             TaskKind::Lxc => Requirement::Any(&["lxc"]),
             TaskKind::Lvm => Requirement::Any(&["lvm"]),
-            TaskKind::Proxmox => Requirement::Any(&["proxmox"]),
+            TaskKind::Proxmox | TaskKind::BackupCoverage => Requirement::Any(&["proxmox"]),
+            TaskKind::Pbs => Requirement::Any(&["pbs"]),
             TaskKind::Pfsense => Requirement::Any(&["pfsense"]),
             TaskKind::Opnsense => Requirement::Any(&["opnsense"]),
             TaskKind::Webserver => Requirement::Any(&["apache", "nginx"]),
@@ -200,7 +210,7 @@ impl TaskKind {
         match self {
             TaskKind::Upgrade => Some(std::time::Duration::from_secs(3600)),
             TaskKind::Autoremove | TaskKind::Cleanup => Some(std::time::Duration::from_secs(1800)),
-            TaskKind::Proxmox => Some(std::time::Duration::from_secs(600)),
+            TaskKind::Proxmox | TaskKind::Pbs => Some(std::time::Duration::from_secs(600)),
             // waits for the server to come back (reboot_timeout_seconds <= 1800)
             TaskKind::Reboot => Some(std::time::Duration::from_secs(2100)),
             // updates, download, upgrade and (Fedora: offline upgrade) reboots
@@ -243,6 +253,8 @@ impl TaskKind {
             TaskKind::Pfsense => "pfSense",
             TaskKind::Opnsense => "OPNsense",
             TaskKind::Webserver => "Web server (Apache/nginx)",
+            TaskKind::Pbs => "Proxmox Backup Server",
+            TaskKind::BackupCoverage => "Backup coverage (PVE → PBS)",
             TaskKind::Cleanup => "Clear cache and temp files",
             TaskKind::Upgrade => "Update server",
             TaskKind::Autoremove => "Remove unneeded packages",
@@ -270,6 +282,8 @@ impl TaskKind {
             TaskKind::Lxc => "LXC system containers – classic LXC (lxc-ls), LXD and Incus: state, autostart, IPv4 addresses, memory and CPU time. Usually needs sudo/become. Only runs where LXC, LXD or Incus is installed.",
             TaskKind::Lvm => "LVM volume groups, physical volumes and logical volumes: size and free space, missing PVs, LV state and health, thin pool and snapshot usage. Needs sudo/become or root. Only runs where LVM volumes are active.",
             TaskKind::Proxmox => "Proxmox VE cluster: quorum, nodes, VMs and containers, storages and the last backup jobs (pvesh). Needs sudo/become or root. Only runs on Proxmox VE hosts.",
+            TaskKind::Pbs => "Proxmox Backup Server: datastores (usage, estimated full date, maintenance), garbage collection, verify / sync / prune jobs, backup groups (age of the newest snapshot, verification) and failed backup tasks of the last 24 hours (proxmox-backup-debug api). Needs sudo/become or root. Only runs on Proxmox Backup Servers.",
+            TaskKind::BackupCoverage => "Checks that every guest of the Proxmox VE cluster that is in a backup job has a recent backup on the Proxmox Backup Server, and reports guests that are in no backup job. Compares the latest Proxmox VE and Proxmox Backup Server data (both servers must be monitored) – no connection to the servers. The PBS is matched by its certificate fingerprint, address or host name.",
             TaskKind::Pfsense => "pfSense firewall: version, packet filter state and state table usage, rules, CARP, gateways (pfSsh.php) and services. Needs sudo/become or root. Only runs on pfSense.",
             TaskKind::Opnsense => "OPNsense firewall: version, packet filter state and state table usage, rules, CARP and gateways. Needs sudo/become or root. Only runs on OPNsense.",
             TaskKind::Webserver => "Apache httpd and nginx: version, running/enabled, configuration test, listening ports, virtual hosts, TLS certificate expiry, the access and error logs (stored and analyzed like the log files) and usage statistics of the access logs (requests, status codes, traffic, clients, top paths). Config test, certificates and logs usually need sudo/become. Only runs where Apache or nginx is installed.",
@@ -293,7 +307,9 @@ impl TaskKind {
 
     pub fn seed_interval(&self) -> Option<i32> {
         match self {
-            TaskKind::OsInfo | TaskKind::Packages | TaskKind::Updates | TaskKind::Logs => Some(3600),
+            TaskKind::OsInfo | TaskKind::Packages | TaskKind::Updates | TaskKind::Logs | TaskKind::Pbs | TaskKind::BackupCoverage => {
+                Some(3600)
+            }
             _ => None,
         }
     }
@@ -368,6 +384,26 @@ impl TaskKind {
                 ParamSpec::new("min_free_gb", "Minimum free space (GB)", ParamType::Number, json!(5),
                     "Free space needed on / and /var (1–100)."),
             ],
+            TaskKind::Pbs => vec![
+                ParamSpec::new("stale_backup_hours", "Backup older than (hours)", ParamType::Number, json!(36),
+                    "Warn when the newest snapshot of a backup group is older than N hours (1–8760)."),
+                ParamSpec::new("ignore_groups", "Ignore groups", ParamType::StringList, json!([]),
+                    "Backup groups not checked for age, e.g. vm/105 or ct/200 (retired guests); store/vm/105 for one datastore."),
+                ParamSpec::new("full_warn_days", "Warn before full (days)", ParamType::Number, json!(30),
+                    "Warn when PBS estimates a datastore to be full within N days (0 = off)."),
+                ParamSpec::new("gc_max_age_days", "Garbage collection max age (days)", ParamType::Number, json!(7),
+                    "Warn when the last garbage collection of a datastore is older than N days (0 = off)."),
+                ParamSpec::new("check_verify", "Require verification", ParamType::Boolean, json!(true),
+                    "Warn about datastores with snapshots but neither a verify job nor verify-new."),
+            ],
+            TaskKind::BackupCoverage => vec![
+                ParamSpec::new("max_age_hours", "Backup older than (hours)", ParamType::Number, json!(36),
+                    "A guest's newest backup on the PBS older than N hours counts as stale (1–8760)."),
+                ParamSpec::new("report_not_in_job", "Report guests without backup job", ParamType::Boolean, json!(true),
+                    "Warn about guests (not templates) that are in no backup job."),
+                ParamSpec::new("ignore_vmids", "Ignore guests", ParamType::StringList, json!([]),
+                    "VMIDs that are not checked at all, e.g. test machines."),
+            ],
             TaskKind::LogAnalysis => vec![
                 ParamSpec::new("period_hours", "Period (hours)", ParamType::Number, json!(24),
                     "Analyze the log files collected in the last N hours (1–720)."),
@@ -437,6 +473,8 @@ impl TaskKind {
             TaskKind::Proxmox => norm::<ProxmoxData>(v),
             TaskKind::Pfsense | TaskKind::Opnsense => norm::<FirewallData>(v),
             TaskKind::Webserver => norm::<WebserverData>(v),
+            TaskKind::Pbs => norm::<PbsData>(v),
+            TaskKind::BackupCoverage => norm::<BackupCoverageData>(v),
             TaskKind::Cleanup => norm::<CleanupData>(v),
             TaskKind::Upgrade => norm::<UpgradeData>(v),
             TaskKind::Autoremove => norm::<AutoremoveData>(v),
@@ -515,6 +553,34 @@ fn validate_value(key: &str, v: &Value) -> Result<(), String> {
         "reboot_timeout_seconds" => {
             if !(60..=1800).contains(&v.as_i64().unwrap_or(0)) {
                 return Err("reboot_timeout_seconds must be between 60 and 1800".into());
+            }
+        }
+        "stale_backup_hours" | "max_age_hours" => {
+            if !(1..=8760).contains(&v.as_i64().unwrap_or(0)) {
+                return Err(format!("{key} must be between 1 and 8760"));
+            }
+        }
+        "full_warn_days" | "gc_max_age_days" => {
+            if !(0..=3650).contains(&v.as_i64().unwrap_or(-1)) {
+                return Err(format!("{key} must be between 0 and 3650"));
+            }
+        }
+        "ignore_groups" => {
+            for g in v.as_array().into_iter().flatten() {
+                let s = g.as_str().unwrap_or_default();
+                let ok = !s.is_empty() && s.len() <= 200 && s.contains('/')
+                    && s.chars().all(|c| c.is_ascii_alphanumeric() || "/._-:".contains(c));
+                if !ok {
+                    return Err(format!("backup group '{s}' must look like vm/105, ct/200 or store/vm/105"));
+                }
+            }
+        }
+        "ignore_vmids" => {
+            for g in v.as_array().into_iter().flatten() {
+                let s = g.as_str().unwrap_or_default();
+                if s.is_empty() || s.len() > 10 || !s.chars().all(|c| c.is_ascii_digit()) {
+                    return Err(format!("'{s}' is not a VMID"));
+                }
             }
         }
         "period_hours" => {
@@ -836,6 +902,10 @@ pub struct Package {
     pub version: String,
     #[serde(default, deserialize_with = "null_as_empty")]
     pub arch: String,
+}
+
+fn yes() -> bool {
+    true
 }
 
 fn null_as_empty<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
@@ -1251,6 +1321,262 @@ pub struct ProxmoxData {
     pub storages: Vec<PveStorage>,
     /// last vzdump jobs of this node, newest first
     pub backups: Vec<PveBackup>,
+    /// storages of type pbs (cluster configuration)
+    #[serde(default)]
+    pub pbs_storages: Vec<PvePbsStorage>,
+    /// cluster backup jobs with the guests they include
+    #[serde(default)]
+    pub backup_jobs: Vec<PveBackupJob>,
+    /// guests that are in no backup job (PVE's own list)
+    #[serde(default)]
+    pub not_backed_up: Vec<PveGuestRef>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PvePbsStorage {
+    pub name: String,
+    /// host name or address of the PBS
+    #[serde(default, deserialize_with = "null_as_empty")]
+    pub server: String,
+    #[serde(default, deserialize_with = "null_as_empty")]
+    pub datastore: String,
+    /// "" = root namespace
+    #[serde(default, deserialize_with = "null_as_empty")]
+    pub namespace: String,
+    /// sha256 certificate fingerprint of the PBS (matching key)
+    pub fingerprint: Option<String>,
+    pub username: Option<String>,
+    #[serde(default)]
+    pub disabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PveBackupJob {
+    pub id: String,
+    pub comment: Option<String>,
+    pub enabled: bool,
+    pub schedule: Option<String>,
+    /// target storage (None = default of the node)
+    pub storage: Option<String>,
+    pub next_run: Option<i64>,
+    pub notes_template: Option<String>,
+    /// guests the job includes (resolved by PVE: vmid list, all, pool, exclude)
+    pub guests: Vec<u64>,
+    /// included_volumes could not be read
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PveGuestRef {
+    pub vmid: u64,
+    #[serde(default, deserialize_with = "null_as_empty")]
+    pub name: String,
+    /// qemu | lxc
+    #[serde(default, deserialize_with = "null_as_empty")]
+    pub kind: String,
+}
+
+// ---------------- Proxmox Backup Server ----------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PbsData {
+    /// proxmox-backup-debug is installed
+    pub available: bool,
+    pub error: Option<String>,
+    pub version: Option<String>,
+    /// fully qualified host name and addresses (matching PVE storages)
+    #[serde(default)]
+    pub hostname: String,
+    #[serde(default)]
+    pub addresses: Vec<String>,
+    /// sha256 fingerprint of the API certificate (lowercase, colons)
+    pub fingerprint: Option<String>,
+    /// subscription status: active | notfound | …
+    pub subscription: Option<String>,
+    pub datastores: Vec<PbsDatastore>,
+    pub jobs: Vec<PbsJob>,
+    pub groups: Vec<PbsGroup>,
+    /// backup related tasks of the last 24 hours that did not end with OK
+    pub failed_tasks: Vec<PbsTask>,
+    /// parameters the flags were computed with
+    #[serde(default)]
+    pub stale_backup_hours: u64,
+    #[serde(default)]
+    pub check_verify: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PbsDatastore {
+    pub name: String,
+    #[serde(default)]
+    pub path: String,
+    pub total_bytes: Option<u64>,
+    pub used_bytes: Option<u64>,
+    pub avail_bytes: Option<u64>,
+    /// PBS's estimate when the datastore is full (unix time; may be in the past)
+    pub estimated_full: Option<i64>,
+    /// estimated full within full_warn_days
+    #[serde(default)]
+    pub full_soon: bool,
+    /// maintenance mode (offline / read-only)
+    pub maintenance: Option<String>,
+    pub mount_status: Option<String>,
+    /// datastore not available
+    pub error: Option<String>,
+    pub gc_state: Option<String>,
+    pub gc_last_run: Option<i64>,
+    pub gc_next_run: Option<i64>,
+    pub gc_schedule: Option<String>,
+    pub gc_removed_bytes: Option<u64>,
+    pub gc_pending_bytes: Option<u64>,
+    /// last GC older than gc_max_age_days (or never ran)
+    #[serde(default)]
+    pub gc_too_old: bool,
+    #[serde(default)]
+    pub snapshots: u64,
+    #[serde(default)]
+    pub unverified: u64,
+    #[serde(default)]
+    pub verify_failed: u64,
+    #[serde(default)]
+    pub has_verify_job: bool,
+    /// new snapshots are verified after the upload (datastore option)
+    #[serde(default)]
+    pub verify_new: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PbsJob {
+    /// verify | sync | prune
+    pub kind: String,
+    pub id: String,
+    #[serde(default)]
+    pub store: String,
+    pub schedule: Option<String>,
+    #[serde(default)]
+    pub disabled: bool,
+    pub last_run_end: Option<i64>,
+    /// OK | error text | None (never ran)
+    pub last_run_state: Option<String>,
+    pub next_run: Option<i64>,
+    pub comment: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PbsGroup {
+    pub store: String,
+    /// "" = root namespace
+    #[serde(default)]
+    pub ns: String,
+    /// vm | ct | host
+    pub kind: String,
+    pub id: String,
+    pub count: u64,
+    /// newest snapshot (unix time)
+    pub last_backup: Option<i64>,
+    /// size of the newest snapshot
+    pub size_bytes: Option<u64>,
+    /// comment of the newest snapshot (PVE: guest name by default)
+    pub comment: Option<String>,
+    pub owner: Option<String>,
+    /// verification of the newest snapshot: ok | failed | None
+    pub verify_state: Option<String>,
+    #[serde(default)]
+    pub verify_failed: u64,
+    #[serde(default)]
+    pub unverified: u64,
+    /// newest snapshot older than stale_backup_hours
+    #[serde(default)]
+    pub stale: bool,
+    /// listed in ignore_groups
+    #[serde(default)]
+    pub ignored: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PbsTask {
+    pub worker_type: String,
+    pub worker_id: Option<String>,
+    pub status: String,
+    pub starttime: Option<i64>,
+    pub endtime: Option<i64>,
+    #[serde(default)]
+    pub upid: String,
+}
+
+// ---------------- Backup coverage (PVE ↔ PBS) ----------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BackupCoverageData {
+    /// PVE node the data belongs to (issues are reported for its guests only)
+    pub node: Option<String>,
+    pub cluster_name: Option<String>,
+    /// why the coverage could not be computed (no Proxmox VE data, …)
+    pub error: Option<String>,
+    pub max_age_hours: u64,
+    /// warn about guests in no backup job
+    #[serde(default = "yes")]
+    pub report_not_in_job: bool,
+    pub storages: Vec<CoverageStorage>,
+    pub guests: Vec<CoverageGuest>,
+    /// groups on the matched datastores without a guest in this cluster
+    pub orphans: Vec<CoverageOrphan>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CoverageStorage {
+    pub storage: String,
+    pub server: String,
+    pub datastore: String,
+    pub namespace: String,
+    pub pbs_server_id: Option<i64>,
+    pub pbs_server: Option<String>,
+    /// fingerprint | address | hostname
+    pub matched_by: Option<String>,
+    /// the datastore exists on the matched PBS
+    pub datastore_found: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CoverageGuest {
+    pub vmid: u64,
+    pub name: String,
+    /// qemu | lxc
+    pub kind: String,
+    pub node: String,
+    pub template: bool,
+    pub jobs: Vec<String>,
+    /// ok | missing | stale | name_mismatch | not_in_job | unmonitored | other_storage | ignored
+    pub state: String,
+    pub message: String,
+    pub targets: Vec<CoverageTarget>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CoverageTarget {
+    pub storage: String,
+    pub pbs_server: Option<String>,
+    pub datastore: String,
+    pub namespace: String,
+    /// vm/<vmid> or ct/<vmid>
+    pub group: String,
+    pub state: String,
+    pub last_backup: Option<i64>,
+    pub count: u64,
+    pub comment: Option<String>,
+    pub verify_state: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CoverageOrphan {
+    pub pbs_server: String,
+    pub datastore: String,
+    pub namespace: String,
+    pub group: String,
+    pub last_backup: Option<i64>,
+    pub count: u64,
+    pub comment: Option<String>,
+    pub size_bytes: Option<u64>,
 }
 
 // ---------------- pfSense / OPNsense ----------------

@@ -1,0 +1,201 @@
+---
+# Status: Proxmox Backup Server – datastores (usage, estimated full date,
+# maintenance), garbage collection, verify / sync / prune jobs, backup groups
+# (newest snapshot, verification) and failed backup tasks of the last 24 hours.
+# Read-only, through the local API (proxmox-backup-debug api get, JSON output).
+# Needs sudo/become or a root login.
+# Parameters: stale_backup_hours, ignore_groups, full_warn_days, gc_max_age_days, check_verify
+# Output: {available, error, version, hostname, addresses, fingerprint, subscription,
+#          datastores, jobs, groups, failed_tasks, stale_backup_hours, check_verify}
+- name: Collect Proxmox Backup Server status
+  hosts: all
+  gather_facts: true
+  gather_subset: [min, network]
+  environment: "{{ symo_tool_env }}"
+  become: "{{ use_become | default(false) | bool }}"
+  vars:
+    stale_hours: "{{ stale_backup_hours | default(36) | int }}"
+    full_days: "{{ full_warn_days | default(30) | int }}"
+    gc_days: "{{ gc_max_age_days | default(7) | int }}"
+    ignored: "{{ ignore_groups | default([]) }}"
+    verify_required: "{{ check_verify | default(true) | bool }}"
+    now_ts: "{{ now(utc=true).timestamp() | int }}"
+    # backup related task types (not aptupdate, logrotate, …)
+    backup_task_types: [backup, reader, verify, verificationjob, verify_group, verify_snapshot, sync, syncjob,
+                        prune, prunejob, garbage_collection, tape-backup, tape-restore, restore]
+  tasks:
+    - name: Find proxmox-backup-debug
+      ansible.builtin.shell: command -v proxmox-backup-debug
+      register: pbsbin
+      changed_when: false
+      failed_when: false
+
+    - name: Query the server
+      ansible.builtin.command:
+        argv: "{{ ['proxmox-backup-debug', 'api', 'get'] + item.split(' ') + ['--output-format', 'json'] }}"
+      loop:
+        - /version
+        - /status/datastore-usage
+        - /config/datastore
+        - /admin/verify
+        - /admin/sync
+        - /admin/prune
+        - /nodes/localhost/certificates/info
+        - /nodes/localhost/subscription
+        - /nodes/localhost/tasks --errors true --limit 300
+      register: api
+      changed_when: false
+      failed_when: false
+      timeout: 120
+      when: pbsbin.rc == 0
+
+    - name: Datastores
+      ansible.builtin.set_fact:
+        # the first three queries are required
+        api_ok: "{{ pbsbin.rc == 0 and api.results[:3] | rejectattr('rc', 'equalto', 0) | list | length == 0 }}"
+        stores: >-
+          {{ (api.results[2].stdout | from_json | map(attribute='name') | list)
+             if pbsbin.rc == 0 and api.results[2].rc == 0 else [] }}
+
+    - name: Garbage collection and namespaces per datastore
+      ansible.builtin.command:
+        argv: [proxmox-backup-debug, api, get, "/admin/datastore/{{ item[0] }}/{{ item[1] }}", --output-format, json]
+      loop: "{{ stores | product(['gc', 'namespace']) | list }}"
+      register: per_store
+      changed_when: false
+      failed_when: false
+      timeout: 120
+      when: api_ok | bool
+
+    - name: Namespaces to read
+      ansible.builtin.set_fact:
+        store_ns: >-
+          {%- set ns = namespace(out=[]) -%}
+          {%- for r in per_store.results | default([]) if r.item is defined and r.item[1] == 'namespace' -%}
+            {%- set names = (r.stdout | from_json | map(attribute='ns') | list) if r.rc | default(1) == 0 else [''] -%}
+            {%- for n in names -%}
+              {%- set ns.out = ns.out + [{'store': r.item[0], 'ns': n | default('', true)}] -%}
+            {%- endfor -%}
+          {%- endfor -%}
+          {{ ns.out }}
+
+    - name: Snapshots per datastore and namespace
+      ansible.builtin.command:
+        argv: >-
+          {{ ['proxmox-backup-debug', 'api', 'get', '/admin/datastore/' ~ item.store ~ '/snapshots']
+             + (['--ns', item.ns] if item.ns else []) + ['--output-format', 'json'] }}
+      loop: "{{ store_ns }}"
+      register: snaps
+      changed_when: false
+      failed_when: false
+      timeout: 300
+      when: api_ok | bool
+
+    - name: Build result
+      ansible.builtin.set_fact:
+        symo_result: >-
+          {%- set ns = namespace(error=none, version=none, fingerprint=none, subscription=none,
+                                 datastores=[], jobs=[], groups=[], tasks=[]) -%}
+          {%- if pbsbin.rc == 0 and not api_ok | bool -%}
+            {%- set bad = api.results[:3] | rejectattr('rc', 'equalto', 0) | first -%}
+            {%- set ns.error = (((bad.stderr or bad.stdout or 'proxmox-backup-debug failed') | trim).splitlines() | last)[:500] -%}
+          {%- elif api_ok | bool -%}
+            {%- set j = namespace(list=[]) -%}
+            {%- set ns.version = (api.results[0].stdout | from_json).version | default(none) -%}
+            {%- set usage = api.results[1].stdout | from_json -%}
+            {%- set config = api.results[2].stdout | from_json -%}
+            {%- if api.results[6].rc == 0 -%}
+              {%- set certs = api.results[6].stdout | from_json | selectattr('filename', 'equalto', 'proxy.pem') | list -%}
+              {%- set ns.fingerprint = (certs[0].fingerprint | lower) if certs else none -%}
+            {%- endif -%}
+            {%- if api.results[7].rc == 0 -%}
+              {%- set ns.subscription = (api.results[7].stdout | from_json).status | default(none) -%}
+            {%- endif -%}
+            {#- jobs -#}
+            {%- for kind, idx in [('verify', 3), ('sync', 4), ('prune', 5)] if api.results[idx].rc == 0 -%}
+              {%- for jb in api.results[idx].stdout | from_json -%}
+                {%- set ns.jobs = ns.jobs + [{'kind': kind, 'id': jb.id | default(''), 'store': jb.store | default(''),
+                     'schedule': jb.schedule | default(none), 'disabled': jb.disable | default(false) | bool,
+                     'last_run_end': jb['last-run-endtime'] | default(none), 'last_run_state': jb['last-run-state'] | default(none),
+                     'next_run': jb['next-run'] | default(none), 'comment': jb.comment | default(none)}] -%}
+              {%- endfor -%}
+            {%- endfor -%}
+            {#- groups: from the snapshots, per datastore and namespace -#}
+            {%- set per = {} -%}
+            {%- for r in snaps.results | default([]) if r.rc | default(1) == 0 -%}
+              {%- set st = namespace(count=0, unverified=0, failed=0) -%}
+              {%- for kind_grp in r.stdout | from_json | groupby('backup-type') -%}
+                {%- for id_grp in kind_grp.list | groupby('backup-id') -%}
+                  {%- set list = id_grp.list | sort(attribute='backup-time', reverse=true) -%}
+                  {%- set newest = list[0] -%}
+                  {%- set failed = list | selectattr('verification', 'defined') | map(attribute='verification')
+                                        | selectattr('state', 'equalto', 'failed') | list | length -%}
+                  {%- set unverified = list | rejectattr('verification', 'defined') | list | length -%}
+                  {%- set gname = kind_grp.grouper ~ '/' ~ id_grp.grouper -%}
+                  {%- set ignore = gname in ignored or (r.item.store ~ '/' ~ gname) in ignored -%}
+                  {%- set age = (now_ts | int) - (newest['backup-time'] | int) -%}
+                  {%- set ns.groups = ns.groups + [{'store': r.item.store, 'ns': r.item.ns, 'kind': kind_grp.grouper, 'id': id_grp.grouper | string,
+                       'count': list | length, 'last_backup': newest['backup-time'], 'size_bytes': newest.size | default(none),
+                       'comment': newest.comment | default(none), 'owner': newest.owner | default(none),
+                       'verify_state': newest.verification.state if newest.verification is defined else none,
+                       'verify_failed': failed, 'unverified': unverified,
+                       'stale': age > (stale_hours | int) * 3600, 'ignored': ignore}] -%}
+                  {%- set st.count = st.count + (list | length) -%}
+                  {%- set st.unverified = st.unverified + unverified -%}
+                  {%- set st.failed = st.failed + failed -%}
+                {%- endfor -%}
+              {%- endfor -%}
+              {%- set prev = per.get(r.item.store, {'count': 0, 'unverified': 0, 'failed': 0}) -%}
+              {%- set _ = per.update({r.item.store: {'count': prev.count + st.count, 'unverified': prev.unverified + st.unverified,
+                                                     'failed': prev.failed + st.failed}}) -%}
+            {%- endfor -%}
+            {#- datastores -#}
+            {%- for c in config -%}
+              {%- set u = (usage | selectattr('store', 'equalto', c.name) | list + [{}]) | first -%}
+              {%- set gcr = (per_store.results | selectattr('item', 'defined') | selectattr('item', 'equalto', [c.name, 'gc']) | list + [{}]) | first -%}
+              {%- set gc = (gcr.stdout | from_json) if gcr.rc | default(1) == 0 else {} -%}
+              {%- set full = u['estimated-full-date'] | default(0) | int -%}
+              {%- set gc_end = gc['last-run-endtime'] | default(none) -%}
+              {%- set counts = per.get(c.name, {'count': 0, 'unverified': 0, 'failed': 0}) -%}
+              {%- set mm = c['maintenance-mode'] | default(none) -%}
+              {%- set ns.datastores = ns.datastores + [{'name': c.name, 'path': c.path | default(''),
+                   'total_bytes': u.total | default(none), 'used_bytes': u.used | default(none), 'avail_bytes': u.avail | default(none),
+                   'estimated_full': full if full > 0 else none,
+                   'full_soon': full > 0 and (full_days | int) > 0 and full - (now_ts | int) < (full_days | int) * 86400,
+                   'maintenance': (mm | regex_replace('^type=', '') | regex_replace(',.*$', '')) if mm else none,
+                   'mount_status': u['mount-status'] | default(none), 'error': u.error | default(none),
+                   'gc_state': gc['last-run-state'] | default(none), 'gc_last_run': gc_end,
+                   'gc_next_run': gc['next-run'] | default(none), 'gc_schedule': gc.schedule | default(c['gc-schedule'] | default(none)),
+                   'gc_removed_bytes': gc['removed-bytes'] | default(none), 'gc_pending_bytes': gc['pending-bytes'] | default(none),
+                   'gc_too_old': (gc_days | int) > 0 and (gc_end is none or (now_ts | int) - (gc_end | int) > (gc_days | int) * 86400),
+                   'snapshots': counts.count, 'unverified': counts.unverified, 'verify_failed': counts.failed,
+                   'has_verify_job': ns.jobs | selectattr('kind', 'equalto', 'verify') | selectattr('store', 'equalto', c.name)
+                                     | rejectattr('disabled') | list | length > 0,
+                   'verify_new': c['verify-new'] | default(false) | bool}] -%}
+            {%- endfor -%}
+            {#- failed backup tasks of the last 24 hours -#}
+            {%- if api.results[8].rc == 0 -%}
+              {%- for t in api.results[8].stdout | from_json
+                     if t.worker_type | default('') in backup_task_types and t.status is defined and t.status
+                        and t.status != 'OK' and (t.starttime | default(0) | int) > (now_ts | int) - 86400 -%}
+                {%- set ns.tasks = ns.tasks + [{'worker_type': t.worker_type, 'worker_id': t.worker_id | default(none),
+                     'status': t.status, 'starttime': t.starttime | default(none), 'endtime': t.endtime | default(none),
+                     'upid': t.upid | default('')}] -%}
+              {%- endfor -%}
+            {%- endif -%}
+          {%- endif -%}
+          {{ {'available': pbsbin.rc == 0, 'error': ns.error, 'version': ns.version,
+              'hostname': ansible_facts.fqdn | default(ansible_facts.hostname | default('')),
+              'addresses': (ansible_facts.all_ipv4_addresses | default([])) + (ansible_facts.all_ipv6_addresses | default([])),
+              'fingerprint': ns.fingerprint, 'subscription': ns.subscription,
+              'datastores': ns.datastores, 'jobs': ns.jobs,
+              'groups': ns.groups | sort(attribute='id') | sort(attribute='kind') | sort(attribute='store'),
+              'failed_tasks': ns.tasks, 'stale_backup_hours': stale_hours | int, 'check_verify': verify_required | bool} }}
+
+    - name: Write result
+      ansible.builtin.copy:
+        content: "{{ symo_result | to_json }}"
+        dest: "{{ output_file }}"
+        mode: "0600"
+      delegate_to: localhost
+      become: false

@@ -2,7 +2,7 @@ import { useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import { ArrowLeft, Pencil, RefreshCw } from "lucide-react";
 import { api, errorMessage } from "../../api/client";
-import type { CpuData, DiskData, LvmData, IoPressureData, MemoryData, Mute, MuteCategory, NetworkData, OsInfoData, ServerStatusDetail, Settings, StatusColor, UpdatesData } from "../../api/types";
+import type { BackupCoverageData, CpuData, DiskData, PbsData, LvmData, IoPressureData, MemoryData, Mute, MuteCategory, NetworkData, OsInfoData, ServerStatusDetail, Settings, StatusColor, UpdatesData } from "../../api/types";
 import { ActiveMutes, MuteMenu, UnmuteButton } from "../../components/Mute";
 import { RunTasksMenu } from "../../components/RunTasksMenu";
 import { MUTE_ALL, findMute, muteDurationLabel, muteLabel } from "../../lib/mute";
@@ -20,12 +20,13 @@ import { AnalysisTab } from "./AnalysisTab";
 import { DiskIoTab, NetIoTab } from "./IoLoadTabs";
 import { ContainersTab, VmsTab } from "./VirtTabs";
 import { FirewallTab, ProxmoxTab, WebserverTab } from "./ServiceTabs";
+import { PbsTab, pbsTile } from "./BackupTabs";
 import { TasksTab } from "./TasksTab";
 import { LvmTab, LxcTab } from "./LvmLxcTabs";
 import { CustomTab } from "./CustomTab";
 import { tabVisible } from "../../lib/tabs";
 
-export type TabId = "overview" | "cpu" | "memory" | "io" | "disk" | "disk_io" | "network" | "net_io" | "os" | "packages" | "updates" | "containers" | "vms" | "lxc" | "lvm" | "proxmox" | "firewall" | "web" | "custom" | "logs" | "analysis" | "tasks" | "runs";
+export type TabId = "overview" | "cpu" | "memory" | "io" | "disk" | "disk_io" | "network" | "net_io" | "os" | "packages" | "updates" | "containers" | "vms" | "lxc" | "lvm" | "proxmox" | "pbs" | "firewall" | "web" | "custom" | "logs" | "analysis" | "tasks" | "runs";
 
 const TABS: { id: TabId; label: string }[] = [
   { id: "overview", label: "Overview" },
@@ -44,6 +45,7 @@ const TABS: { id: TabId; label: string }[] = [
   { id: "lxc", label: "LXC" },
   { id: "lvm", label: "LVM" },
   { id: "proxmox", label: "Proxmox VE" },
+  { id: "pbs", label: "Backup Server" },
   { id: "firewall", label: "Firewall" },
   { id: "web", label: "Web server" },
   { id: "custom", label: "Custom" },
@@ -168,6 +170,20 @@ function Overview({ detail, t, go, visible }: TabProps & { go: (t: TabId) => voi
           onClick={() => go("proxmox")}
         />
       )}
+      {visible("pbs") && detail.latest.pbs && (() => {
+        const tile = pbsTile(detail.latest.pbs.data as PbsData);
+        return <StatTile label="Backup Server" value={tile.value} sub={tile.sub} status={issueStatus(detail, ["pbs"])} onClick={() => go("pbs")} />;
+      })()}
+      {visible("proxmox") && detail.latest.backup_coverage && (() => {
+        const c = detail.latest.backup_coverage.data as BackupCoverageData;
+        const own = c.guests.filter((g) => !c.node || g.node === c.node);
+        const okCount = own.filter((g) => g.state === "ok").length;
+        const inJob = own.filter((g) => g.jobs.length > 0 && g.state !== "ignored").length;
+        return (
+          <StatTile label="Backup coverage" value={`${okCount} / ${inJob}`} sub="guests of this node backed up"
+            status={issueStatus(detail, ["backup_coverage"])} onClick={() => go("proxmox")} />
+        );
+      })()}
       {visible("firewall") && (detail.latest.pfsense || detail.latest.opnsense) && (
         <StatTile
           label="Firewall state table"
@@ -325,6 +341,7 @@ export function ServerDetailPage() {
       {tab === "lxc" && <LxcTab {...props} />}
       {tab === "lvm" && <LvmTab {...props} />}
       {tab === "proxmox" && <ProxmoxTab {...props} />}
+      {tab === "pbs" && <PbsTab {...props} />}
       {tab === "firewall" && <FirewallTab {...props} />}
       {tab === "web" && <WebserverTab {...props} />}
       {tab === "custom" && <CustomTab {...props} />}

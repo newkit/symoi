@@ -8,6 +8,7 @@ import { useSort } from "../../lib/sort";
 import { requestRate } from "../../lib/webUsage";
 import type { TabProps } from "./ServerDetailPage";
 import { StateBadge } from "./VirtTabs";
+import { CoverageSection } from "./BackupTabs";
 
 function NoData({ what }: { what: string }) {
   return (
@@ -90,6 +91,7 @@ export function ProxmoxTab({ detail, t }: TabProps) {
           <PveStorageTable storages={d.storages} t={t} />
         </Section>
       )}
+      <CoverageSection detail={detail} />
       {d.backups.length > 0 && (
         <Section title="Backup jobs (vzdump) of this node">
           <table className="table-base tabular">

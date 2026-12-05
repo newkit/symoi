@@ -89,6 +89,7 @@ Adding or changing a kind usually touches all of these:
 - CLI for accounts: `scripts/user.sh list|add|reset-password|set|delete` (wraps `symoi user …`). Playwright creates `symoi-e2e-*` accounts with it in `e2e/global-setup.ts`.
 
 **Other backend modules:**
+- `notify.rs`: notifications (channels email / webhook / ntfy / gotify, notifier loop with debounce, per-channel state in `notification_state`); API in `api/notifications.rs` (admin only, secrets never returned)
 - `capture.rs`: network analysis (tcpdump / tshark over ssh, streamed via SSE, timestamps anchored to the controller clock)
 - `api/config.rs`: config export / import, merge / replace
 - `sshkeys.rs`

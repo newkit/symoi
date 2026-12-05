@@ -566,6 +566,21 @@ Unchecking a server that is included via "All servers" or a group excludes it; c
 again removes the exclusion or adds the server explicitly. Tasks the server does not support
 (capabilities) stay assigned but are skipped and marked as such.
 
+### Notifications
+
+Under **Settings → Notifications** (admins) Symoi sends messages by **email** (SMTP),
+**ntfy**, **Gotify** or a **webhook** (JSON POST; e.g. for chat bridges):
+
+* a *problem* message when a server gets a new issue (critical first, e.g.
+  `CRITICAL web01: Disk / is 95% full (+1 more)`), a *recovery* message when its issues are
+  resolved, optionally a *reminder* every N minutes while issues stay open
+* per channel: warnings + critical or critical only, quiet hours (time of the Symoi host;
+  messages are held back and the changes sent afterwards)
+* muted issues are not sent; an issue has to last 60 s before it is sent (no messages for
+  short spikes); a failed delivery is retried after 5 minutes
+* the **Send test** button and the delivery log show whether a channel works
+* passwords and tokens are stored but never shown again; leave the field empty to keep them
+
 ### Log analysis with an LLM
 
 The *Log analysis (LLM)* task takes the log files the *Log files* task collected in a period

@@ -7,6 +7,7 @@ mod groups;
 mod keys;
 mod mutes;
 mod net_analysis;
+mod notifications;
 mod servers;
 mod settings;
 mod tasks;
@@ -112,6 +113,11 @@ pub fn api_router(state: AppState) -> Router<AppState> {
         .route("/settings/llm", get(settings::get_llm).put(settings::put_llm))
         .route("/settings/llm/test", post(settings::test_llm))
         .route("/settings/llm/models", post(settings::list_llm_models))
+        // notifications
+        .route("/notifications/channels", get(notifications::list).post(notifications::create))
+        .route("/notifications/channels/{id}", put(notifications::update).delete(notifications::delete))
+        .route("/notifications/channels/{id}/test", post(notifications::test))
+        .route("/notifications/log", get(notifications::log))
         // network analysis (live capture)
         .route("/net-analysis/prefs", get(net_analysis::prefs))
         .route("/net-analysis/prefs/{id}", put(net_analysis::put_prefs))

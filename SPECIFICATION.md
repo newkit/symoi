@@ -32,7 +32,8 @@ collected logs.
 **Not in scope:**
 - agents on the servers (only SSH + Python 3, as Ansible needs)
 - metrics at sub-minute resolution
-- alerting channels (mail, chat) – the status is shown in the UI only
+- chat integrations beyond webhooks (Slack, Teams, … can be fed by the
+  webhook channel or ntfy / Gotify)
 
 ## 2. Principles
 
@@ -99,9 +100,10 @@ Symoi at boot.
 | `mutes` | server (or all), category, subject (one entry or the whole category), until |
 | `net_analysis_prefs` | per server: interface, tool, capture filter |
 | `users`, `sessions`, `audit_log` | accounts, login sessions, security-relevant events (§ 9) |
+| `notification_channels`, `notification_state`, `notification_log` | notification channels incl. secrets, the issues each channel last reported per server, delivery attempts (§ 8) |
 
-Results older than `retention_days` are deleted (the latest result per kind
-is always kept).
+Results, runs, logs and notification log entries older than `retention_days`
+are deleted (the latest result per kind is always kept).
 
 ## 5. Servers, capabilities and task targets
 
@@ -245,6 +247,31 @@ described in README.md and in the header comment of each playbook.
     any OpenAI-compatible endpoint.
   - The API key is never returned. By default only flagged lines are sent.
   - The result is shown in the *Analysis* tab and becomes an issue.
+- **Notifications** (0.0.40, `notify.rs`, admins configure them under
+  Settings):
+  - Channels: email (SMTP: STARTTLS / TLS / none, optional login), webhook
+    (JSON POST, optional Authorization header), ntfy (JSON publish, optional
+    token), Gotify (application token).
+  - Per channel: minimum severity (warning / critical), recovery messages,
+    a reminder interval for open issues (5 min – 1 week), quiet hours
+    (HH:MM, local time of the Symoi host; may wrap midnight).
+  - A notifier loop (30 s) evaluates the status of all enabled servers.
+    Muted issues are left out. An issue counts once it was present for
+    60 s and stays until it was gone for 60 s (no messages for spikes or
+    flapping). After a restart nothing is sent for the first 60 s.
+  - Issue identity = category + subject + severity (the message with its
+    changing values is not part of it; warning → critical is a new issue).
+  - Per channel and server the reported issues are stored: new issues →
+    *problem*; none left → *recovery*; unchanged → *reminder* after the
+    interval; partly resolved → state update without a message.
+  - A failed delivery is logged and retried after 5 minutes. Quiet hours
+    hold messages back; what changed is sent afterwards.
+  - Saving a channel resets its state: open issues are reported once more
+    under the new settings.
+  - Secrets (SMTP password, tokens, Authorization header) are never
+    returned by the API; a left-out secret keeps the stored value, an empty
+    string removes it. Header / address fields reject control characters.
+  - Not part of the configuration export (yet).
 - **Version display:** the UI shows version and git commit, and warns when
   backend and UI versions differ.
 
@@ -376,7 +403,7 @@ Status per plan:
 |---|---|
 | [12.1 User accounts, login and roles](#121-user-accounts-login-and-roles) | done (0.0.38) |
 | [12.5 Failed systemd services and disk health](#125-failed-systemd-services-and-disk-health) | done (0.0.39) |
-| [12.6 Notifications](#126-notifications) | planned – next |
+| [12.6 Notifications](#126-notifications) | done (0.0.40) |
 | [12.2 CVE check with a saved severity filter](#122-cve-check-with-a-saved-severity-filter) | planned |
 | [12.3 Console button (ssh / mosh)](#123-console-button-ssh--mosh) | planned – needs 12.1 |
 | [12.4 Network devices, LLDP topology (Lenovo, FS)](#124-network-devices-and-lldp-topology) | planned – open questions |
@@ -650,9 +677,19 @@ rules and the parameter validation, vitest `lib/diskHealth.test.ts`.
 
 ### 12.6 Notifications
 
-A backend feature (not a task kind): channels (email via SMTP, webhook, ntfy,
-gotify) with a minimum severity, recovery messages, a repeat interval, quiet
-hours, a test button and a delivery log. A notifier loop compares the status
-per server with the last notified state (debounced) and sends changes.
-Configured by admins under Settings.
+Specified in § 8 (Notifications).
 
+**Implemented in 0.0.40:**
+- backend: migration `0011_notifications.sql`, `notify.rs` (channels,
+  validation, secret handling, debounce, decisions, messages, delivery via
+  reqwest / lettre, notifier loop), `api/notifications.rs` (admin only,
+  audit log entries), log retention
+- frontend: Settings → Notifications (channels, test button, delivery log)
+- tests:
+  - unit tests: validation, secrets, quiet hours, debounce, decisions,
+    message texts, delivery to local fake HTTP and SMTP servers
+  - `tests/notifications.rs`: CRUD, secrets, access, test endpoint, the
+    notifier end-to-end (problem, no repeat, quiet hours, recovery, mutes,
+    retry after a failure, reset on update)
+  - vitest `lib/notifications.test.ts`
+  - Playwright `e2e/notifications.spec.ts`

@@ -11,6 +11,7 @@ import { copyText } from "../lib/clipboard";
 import { LlmSettingsSection } from "../components/LlmSettingsSection";
 import { ConfigTransferSection } from "../components/ConfigTransferSection";
 import { AuditLogSection, UsersSection } from "../components/UsersSection";
+import { NotificationsSection } from "../components/NotificationsSection";
 import { useCan } from "../components/Auth";
 import { UNIT_SECONDS, splitDuration, type DurationUnit } from "../lib/mute";
 
@@ -596,11 +597,12 @@ export function SettingsPage() {
   const isAdmin = useCan("admin");
   return (
     <div className="space-y-6">
-      <PageHeader title="Settings" subtitle="SSH credentials, scheduling, status thresholds, the LLM, users and configuration backup" />
+      <PageHeader title="Settings" subtitle="SSH credentials, scheduling, status thresholds, notifications, the LLM, users and configuration backup" />
       {isAdmin && <SshKeysSection />}
       <GeneralSettingsSection />
       {isAdmin && (
         <>
+          <NotificationsSection />
           <LlmSettingsSection />
           <UsersSection />
           <AuditLogSection />

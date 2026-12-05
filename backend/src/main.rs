@@ -29,6 +29,7 @@ async fn main() -> anyhow::Result<()> {
 
     let executor = Executor::new(pool.clone(), Runner::from_config(&config), config.max_concurrent_runs);
     scheduler::start(pool.clone(), executor.clone());
+    symoi::notify::start(pool.clone());
 
     let state = AppState { pool, config: config.clone(), executor, net: symoi::capture::CaptureManager::new() };
     let app = api::router(state);

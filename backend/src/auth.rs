@@ -222,12 +222,13 @@ pub fn access(method: &Method, path: &str) -> Access {
         "/mutes" | "/mutes/{id}" if !read => R(Role::Operator),
         p if p.starts_with("/net-analysis/") => R(Role::Operator),
         p if p.starts_with("/console/") => R(Role::Operator),
-        // admins only, also for reading: keys, secrets, users, audit, config
+        // admins only, also for reading: keys, secrets (LLM, notification channels), users, audit, config
         p if p.starts_with("/ssh-keys")
             || p.starts_with("/users")
             || p.starts_with("/audit")
             || p.starts_with("/config/")
             || p.starts_with("/settings/llm")
+            || p.starts_with("/notifications/")
             || p == "/playbooks/check"
             || p == "/servers/probe"
             || p == "/servers/{id}/test" =>
@@ -344,6 +345,9 @@ mod tests {
         assert_eq!(access(&put, "/settings"), Access::Role(Role::Admin));
         assert_eq!(access(&g, "/ssh-keys"), Access::Role(Role::Admin));
         assert_eq!(access(&g, "/settings/llm"), Access::Role(Role::Admin));
+        assert_eq!(access(&g, "/notifications/channels"), Access::Role(Role::Admin), "channels hold credentials");
+        assert_eq!(access(&g, "/notifications/log"), Access::Role(Role::Admin));
+        assert_eq!(access(&p, "/notifications/channels/{id}/test"), Access::Role(Role::Admin));
         assert_eq!(access(&g, "/config/export"), Access::Role(Role::Admin), "contains secrets");
         assert_eq!(access(&g, "/users"), Access::Role(Role::Admin));
         assert_eq!(access(&g, "/audit"), Access::Role(Role::Admin));
@@ -397,6 +401,9 @@ mod tests {
             ("GET /users", "admin"), ("POST /users", "admin"), ("PUT /users/{id}", "admin"),
             ("DELETE /users/{id}", "admin"), ("POST /users/{id}/reset-password", "admin"),
             ("GET /audit", "admin"),
+            ("GET /notifications/channels", "admin"), ("POST /notifications/channels", "admin"),
+            ("PUT /notifications/channels/{id}", "admin"), ("DELETE /notifications/channels/{id}", "admin"),
+            ("POST /notifications/channels/{id}/test", "admin"), ("GET /notifications/log", "admin"),
         ];
         let label = |a: Access| match a {
             Access::Public => "public",

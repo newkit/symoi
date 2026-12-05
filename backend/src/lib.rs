@@ -16,6 +16,7 @@ pub mod kinds;
 pub mod llm;
 pub mod logs;
 pub mod models;
+pub mod notify;
 pub mod scheduler;
 pub mod settings;
 pub mod sshkeys;

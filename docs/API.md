@@ -754,3 +754,57 @@ export interface AuditEntry { id: number; at: string; username: string | null; i
 ```
 
 `TaskRun.triggered_by`: user who started the run, `null` = scheduler / automatic follow-up.
+
+## Notifications (admin only)
+
+```ts
+export type ChannelKind = "email" | "webhook" | "ntfy" | "gotify";
+export interface NotificationChannel {
+  id: number; name: string; kind: ChannelKind; enabled: boolean;
+  config: Record<string, unknown>;   // without secrets, see below
+  secrets_set: string[];             // secret settings that are stored
+  min_severity: "warning" | "critical"; notify_recovery: boolean;
+  repeat_minutes: number | null;     // 5–10080; null = no reminders
+  quiet_start: string | null; quiet_end: string | null;  // "HH:MM" (Symoi host time), both or none
+  created_at: string;
+}
+// config per kind (secrets marked *):
+//   email:   {host, port?, security: "starttls"|"tls"|"none", username?, password*?, from, to: string[]}
+//   webhook: {url, authorization*?}           // value of the Authorization header
+//   ntfy:    {server = "https://ntfy.sh", topic, token*?}
+//   gotify:  {url, token*}
+// A secret left out (or null) keeps the stored value, "" removes it.
+// GET    /api/notifications/channels               -> NotificationChannel[]
+// POST   /api/notifications/channels  {name, kind, enabled?, config, min_severity?, notify_recovery?,
+//                                       repeat_minutes?, quiet_start?, quiet_end?}   -> 201 NotificationChannel
+// PUT    /api/notifications/channels/{id}  (same body)  -> NotificationChannel (resets what the channel reported)
+// DELETE /api/notifications/channels/{id}           -> 204 (log entries stay)
+// POST   /api/notifications/channels/{id}/test      -> {ok: boolean, error: string | null}
+
+export interface NotificationLogEntry {
+  id: number; at: string; channel_id: number | null; channel_name: string; server_id: number | null; server_name: string | null;
+  event: "problem" | "recovery" | "reminder" | "test"; title: string; ok: boolean; error: string | null;
+}
+// GET /api/notifications/log?limit=50&channel_id=   -> NotificationLogEntry[] (newest first, limit ≤ 1000)
+// audit actions: notification_channel_created / _updated / _deleted
+```
+
+Webhook body (POST, `application/json`):
+
+```ts
+interface NotificationEvent {
+  event: "problem" | "recovery" | "reminder" | "test";
+  server_id: number | null; server: string;
+  status: StatusColor;                       // of the server
+  severity: "warning" | "critical" | null;   // highest open issue; null for recovery / test
+  title: string; text: string;               // the same texts email / ntfy / Gotify get
+  issues: NotifiedIssue[];                   // open issues at or above the channel's minimum severity
+  new_issues: NotifiedIssue[]; resolved_issues: NotifiedIssue[];
+  at: string;
+}
+interface NotifiedIssue { severity: "warning" | "critical"; category: string; subject: string | null; message: string }
+```
+
+ntfy gets `{topic, title, message, priority (4 critical, else 3), tags}` at the server root; Gotify
+`{title, message, priority (8 critical, 5 warning, 4 else)}` at `/message` with `X-Gotify-Key`.
+

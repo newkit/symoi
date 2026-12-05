@@ -646,4 +646,26 @@ export interface User {
 }
 // POST /api/users {username, role}, POST /api/users/{id}/reset-password -> one-time password
 export interface UserWithPassword { user: User; password: string }
+// Notifications (Settings → Notifications, admins only)
+export type ChannelKind = "email" | "webhook" | "ntfy" | "gotify";
+export type MinSeverity = "warning" | "critical";
+export interface NotificationChannel {
+  id: number; name: string; kind: ChannelKind; enabled: boolean;
+  config: Record<string, unknown>;   // settings without secrets
+  secrets_set: string[];             // secret settings that are stored: password | token | authorization
+  min_severity: MinSeverity; notify_recovery: boolean;
+  repeat_minutes: number | null;     // remind about open issues; null = never
+  quiet_start: string | null; quiet_end: string | null;  // "HH:MM", Symoi host time
+  created_at: string;
+}
+/** Create / update. Secrets left out keep their stored value, "" removes them. */
+export interface NotificationChannelInput {
+  name: string; kind: ChannelKind; enabled: boolean; config: Record<string, unknown>;
+  min_severity: MinSeverity; notify_recovery: boolean; repeat_minutes: number | null;
+  quiet_start: string | null; quiet_end: string | null;
+}
+export interface NotificationLogEntry {
+  id: number; at: string; channel_id: number | null; channel_name: string; server_id: number | null; server_name: string | null;
+  event: "problem" | "recovery" | "reminder" | "test"; title: string; ok: boolean; error: string | null;
+}
 export interface AuditEntry { id: number; at: string; username: string | null; ip: string | null; action: string; detail: string }

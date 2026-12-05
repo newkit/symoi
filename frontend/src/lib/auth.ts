@@ -39,6 +39,9 @@ const ACTION_LABELS: Record<string, string> = {
   user_changed: "changed user",
   user_deleted: "deleted user",
   user_set: "set user (command line)",
+  notification_channel_created: "created notification channel",
+  notification_channel_updated: "changed notification channel",
+  notification_channel_deleted: "deleted notification channel",
 };
 
 /** Readable text of an audit log action. */

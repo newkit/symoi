@@ -40,8 +40,7 @@ import type {
   TaskKind,
   TaskKindInfo,
   TaskRun,
-  TaskRunDetail,
-} from "./types";
+  TaskRunDetail, NotificationChannel, NotificationChannelInput, NotificationLogEntry } from "./types";
 
 export class ApiError extends Error {
   status: number;
@@ -125,6 +124,13 @@ export const api = {
   resetUserPassword: (id: number) => post<UserWithPassword>(`/users/${id}/reset-password`),
   deleteUser: (id: number) => del(`/users/${id}`),
   audit: (limit = 200) => get<AuditEntry[]>(`/audit${buildQuery({ limit })}`),
+  // Notifications
+  notificationChannels: () => get<NotificationChannel[]>("/notifications/channels"),
+  createNotificationChannel: (b: NotificationChannelInput) => post<NotificationChannel>("/notifications/channels", b),
+  updateNotificationChannel: (id: number, b: NotificationChannelInput) => put<NotificationChannel>(`/notifications/channels/${id}`, b),
+  deleteNotificationChannel: (id: number) => del(`/notifications/channels/${id}`),
+  testNotificationChannel: (id: number) => post<{ ok: boolean; error: string | null }>(`/notifications/channels/${id}/test`),
+  notificationLog: (limit = 50, channelId?: number) => get<NotificationLogEntry[]>(`/notifications/log${buildQuery({ limit, channel_id: channelId })}`),
 
   // SSH keys
   listSshKeys: () => get<SshKey[]>("/ssh-keys"),

@@ -19,6 +19,7 @@ pub const SERVER_SELECT: &str = "SELECT s.id, s.name, s.hostname, s.port, s.user
                   WHERE m.server_id = s.id), '{}'::bigint[]) AS group_ids, \
         CASE WHEN s.device_type = 'switch' \
              THEN ARRAY['switch'] || CASE WHEN s.snmp IS NULL THEN '{}'::text[] ELSE ARRAY['snmp'] END \
+                                 || CASE WHEN s.username = '' THEN '{}'::text[] ELSE ARRAY['ssh'] END \
              WHEN s.capabilities IS NULL OR s.snmp IS NULL THEN s.capabilities \
              ELSE array_append(s.capabilities, 'snmp') END AS capabilities, \
         s.device_type, s.platform, s.snmp \

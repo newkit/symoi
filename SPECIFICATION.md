@@ -409,7 +409,7 @@ Status per plan:
 | [12.8 Plugins: switch features on and off](#128-plugins-switch-features-on-and-off) | planned |
 | [12.2 CVE check with a saved severity filter](#122-cve-check-with-a-saved-severity-filter) | done (0.0.41) |
 | [12.3 Console button (ssh / mosh)](#123-console-button-ssh--mosh) | done (0.0.42) |
-| [12.4 Network devices, LLDP topology, SNMP, MAC trace](#124-network-devices-and-lldp-topology) | devices and SNMP done (0.0.43); MAC table, LLDP topology, CLI drivers planned |
+| [12.4 Network devices, LLDP topology, SNMP, MAC trace](#124-network-devices-and-lldp-topology) | devices and SNMP done (0.0.43); switch access SSH / SNMP / both, MAC history and MAC trace done (0.0.44); LLDP topology, CLI drivers planned |
 
 ### 12.1 User accounts, login and roles
 
@@ -555,6 +555,18 @@ vendors and models.
 - Test connection of a switch: one SNMP query. Switches have no console
   yet (CLI drivers follow) and their detail page shows the tabs SNMP,
   Tasks and Task runs.
+
+**Implemented in 0.0.44 (switch access: SSH, SNMP or both):**
+- A switch has SSH access when a user is set (empty user = no SSH), SNMP
+  access when SNMP is enabled; at least one is required (400 otherwise).
+  Password authentication needs a password, like servers; no sudo.
+- Derived capability `ssh` for switches with a user (no kind requires it yet;
+  the CLI drivers will).
+- Test connection checks every configured access: `ssh_login.yml` (raw
+  `show version`, exit code ignored, fresh connection) and the SNMP query.
+- Console for switches with SSH: plain ssh only (no mosh, no root shell);
+  without SSH the console API answers 400.
+- Config export / import: no password warning for switches without SSH.
 - Test target: `make target` runs snmpd (v1 / v2c community `symoi-test`,
   v3 user `symoiv3`) on udp 127.0.0.1:1161.
 
@@ -780,6 +792,37 @@ to the CLI).
 - Tests: unit tests for MAC normalization and stay merging, playbook tests
   with recorded MAC tables (CLI output and SNMP walk fixtures), an API test,
   vitest, Playwright for the page.
+
+**Implemented in 0.0.44 (MAC history and MAC trace, over SNMP):**
+- Task kind `mac_table` ("MAC address table (SNMP)", `requires: snmp`,
+  every 15 min): `mac_table.yml` walks Q-BRIDGE-MIB `dot1qTpFdbPort` /
+  `dot1qTpFdbStatus` (FDB id → VLAN via `dot1qVlanFdbId`), else BRIDGE-MIB
+  `dot1dTpFdbPort` / `dot1dTpFdbStatus`, `dot1dBasePortIfIndex`, `ifName` and
+  the ARP table `ipNetToMediaPhysAddress` (`-Ox`). Own MACs (status self),
+  invalid entries, bridge port 0 and multicast MACs are left out. The CLI
+  variant (`show mac address-table`) follows with the CLI drivers.
+- Storage (migration `0013_mac_history.sql`): `mac_sightings (mac, server_id,
+  port, if_index, vlan, first_seen, last_seen)`, unique per (mac, device,
+  port, vlan) – a MAC that comes back to a port it used before extends that
+  row (no separate stays per return) – and `mac_ips (mac, ip, server_id,
+  first_seen, last_seen)` from the ARP tables. `last_seen` = collected_at of
+  the run; "current" = seen by the device's latest successful run.
+- Retention: setting `mac_retention_days` (default 90, 1–3650), independent
+  of `retention_days`.
+- Edge port: until LLDP links exist, the **access port** is the current
+  sighting whose port has the fewest MAC addresses (uplinks carry many);
+  the LLDP flag replaces / refines this with the topology.
+- API: `GET /api/mac-trace?q=` (viewers; MAC in any notation, 4–11 hex
+  digits as a part, or an IPv4 address via the ARP tables; at most 50 MACs)
+  → per MAC: sightings (access port first), IPs, owners (interfaces of
+  Symoi devices with that MAC, from the SNMP task); `GET
+  /api/servers/:id/mac-history` (all sightings of one device).
+- UI: page **Network → MAC trace** (also for viewers), tab **MAC table** on
+  switches and devices with SNMP (current / gone entries, MACs per port,
+  ARP table, links to the trace).
+- Not yet: OUI vendor names (offline IEEE list).
+- Test target: the snmpd of `make target` serves a fake forwarding table
+  (`testenv/fake-bridge.py`, snmpd `pass`).
 
 **Dependencies:** `ansible.netcommon`, `ansible.utils`, `community.network`
 (already installed here), `ansible-pylibssh` or `paramiko`. To be added to

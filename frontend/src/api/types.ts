@@ -8,6 +8,7 @@ export type TaskKind =
   | "services" | "disk_health"                              // systemd units; SMART, RAID, ZFS (linux)
   | "vulnerabilities"                                        // CVEs: OSV.dev (opt-in), dnf advisories, pkg audit
   | "snmp"                                                   // SNMP: system and interfaces (switches, devices with SNMP)
+  | "mac_table"                                              // SNMP: forwarding table (MAC → port / VLAN) and ARP table; feeds the MAC history
   | "proxmox" | "pfsense" | "opnsense" | "webserver"         // only on servers with that capability
   | "pbs" | "backup_coverage"
   | "upgrade" | "autoremove" | "cleanup" | "reboot" | "release_upgrade"   // maintenance: changes the server
@@ -53,7 +54,7 @@ export interface Server {
   group_ids: number[];     // server groups this server belongs to
   // detected by the OS information task: linux, bsd, freebsd, openbsd, netbsd, proxmox, pfsense,
   // opnsense, apache, nginx, docker, podman, libvirt, lvm, lxc; null = not detected yet
-  // switches: ["switch"] plus "snmp" when SNMP is configured; servers with SNMP get "snmp" in addition
+  // switches: ["switch"] plus "snmp" when SNMP is configured and "ssh" when a user is set; servers with SNMP get "snmp" in addition
   capabilities: string[] | null;
   device_type: DeviceType;
   platform: Platform;      // switch driver hint ("" = detect)
@@ -74,7 +75,7 @@ export interface SnmpView {
 }
 /** Secrets: omitted = keep the stored value, "" = remove (community: use the global default). */
 export interface SnmpInput {
-  enabled: boolean;                     // false = SNMP off (switches need SNMP)
+  enabled: boolean;                     // false = SNMP off (a switch needs SSH, SNMP or both)
   version?: SnmpVersion; port?: number;
   community?: string;
   user?: string; level?: SnmpLevel;
@@ -94,7 +95,7 @@ export interface ServerInput {
   description?: string;
   group_ids?: number[];        // on PUT: omitted keeps the membership
   capabilities?: string[];     // selected or probed; omitted keeps them (OS information replaces them with the detected ones)
-  device_type?: DeviceType;    // default "server"; switches need snmp, username may be empty
+  device_type?: DeviceType;    // default "server"; a switch needs a username (SSH), snmp or both; empty username = no SSH
   platform?: Platform;
   snmp?: SnmpInput;            // on PUT: omitted keeps the SNMP settings
 }
@@ -321,6 +322,49 @@ export interface SnmpData {
   interfaces: SnmpInterface[];
   watch_ports: string[];               // the task's ports that must be up
 }
+export interface MacEntry {
+  mac: string;                     // aa:bb:cc:dd:ee:ff
+  vlan: number | null;             // null with BRIDGE-MIB
+  bridge_port: number; if_index: number;
+  port: string;                    // ifName, else "port N"
+  status: string;                  // learned / mgmt / other / unknown
+}
+export interface ArpEntry { ip: string; mac: string; if_index: number }
+export interface MacTableData {
+  available: boolean;
+  error: string | null;
+  version: SnmpVersion | null;
+  source: "q-bridge" | "bridge" | null;   // null: no forwarding table over SNMP
+  entries: MacEntry[];
+  arp: ArpEntry[];
+}
+/** GET /api/mac-trace?q=<MAC | part of a MAC (≥ 4 hex digits) | IPv4> */
+export interface MacSighting {
+  server_id: number; server_name: string;
+  port: string; if_index: number | null; vlan: number | null;
+  first_seen: string; last_seen: string;
+  current: boolean;                // seen by the device's latest successful MAC table run
+  port_macs: number;               // MACs currently on that port (many = uplink)
+  access: boolean;                 // likely the port the host is connected to
+}
+export interface MacIpSighting { ip: string; server_id: number; server_name: string; first_seen: string; last_seen: string }
+export interface MacOwner { server_id: number; server_name: string; interface: string }
+export interface TracedMac {
+  mac: string;
+  last_seen: string | null;
+  owners: MacOwner[];              // interfaces of Symoi devices with this MAC
+  ips: MacIpSighting[];
+  sightings: MacSighting[];        // access port first, then current, then newest
+}
+export interface MacTrace { query: string; kind: "mac" | "mac_part" | "ip"; truncated: boolean; macs: TracedMac[] }
+/** GET /api/servers/:id/mac-history */
+export interface MacHistoryRow {
+  mac: string; port: string; if_index: number | null; vlan: number | null;
+  first_seen: string; last_seen: string; current: boolean;
+  ips: string[];                   // from the ARP tables of all devices
+}
+export interface MacHistory { collected_at: string | null; truncated: boolean; rows: MacHistoryRow[] }
+
 /** GET / PUT /api/settings/snmp (admins): the community is never returned; PUT {community: "..."} sets, "" removes. */
 export interface SnmpDefaults { community_set: boolean }
 
@@ -645,6 +689,7 @@ export interface Settings {
   default_interval_seconds: number;   // default 600
   stale_after_seconds: number;        // no successful contact for this long => red (default 1800)
   retention_days: number;             // results/logs older than this are deleted (default 30)
+  mac_retention_days: number;         // MAC history not seen for this long is deleted (1–3650, default 90)
   cpu_load_warn: number;              // load5 per core (default 1.0)
   cpu_load_crit: number;              // (default 2.0)
   memory_warn: number;                // percent (85)
@@ -754,4 +799,6 @@ export interface ConsoleInfo {
   /** mosh installed on the server (latest package inventory; null = unknown) */
   mosh_remote: boolean | null;
   use_become: boolean; idle_timeout_secs: number;
+  /** a switch: plain ssh only (no mosh, no root shell) */
+  switch: boolean;
 }

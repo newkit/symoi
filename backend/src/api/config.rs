@@ -625,7 +625,8 @@ pub async fn apply(st: &AppState, tx: &mut Transaction<'_, Postgres>, c: &Config
         let stored = existing.get(&s.name);
         // a file without secrets keeps the stored password
         let password = s.password.clone().filter(|p| !p.is_empty()).or_else(|| stored.and_then(|(_, p)| p.clone()));
-        if s.auth_method == "password" && password.is_none() {
+        let ssh = s.device_type != "switch" || !s.username.trim().is_empty();
+        if ssh && s.auth_method == "password" && password.is_none() {
             r.warnings.push(format!("server '{}' uses password authentication but has no password – set it in the server dialog", s.name));
         }
         let new_groups = map_names(&s.groups, &group_ids);

@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { NavLink, Outlet } from "react-router-dom";
-import { Activity, AlertTriangle, KeyRound, ListChecks, LogOut, Menu, Network, Radio, Server, Settings, UserRound, X } from "lucide-react";
+import { Activity, AlertTriangle, KeyRound, ListChecks, LogOut, Menu, Network, Radio, Search, Server, Settings, UserRound, X } from "lucide-react";
 import { api } from "../api/client";
 import { useAsync } from "../lib/useAsync";
 import { backendOutdated, versionLabel } from "../lib/versionCheck";
@@ -19,11 +19,13 @@ const NAV = [
 ];
 
 /** Grouped navigation items (rendered below the main navigation). */
-const NAV_SECTIONS: { label: string; minRole: Role; items: { to: string; label: string; icon: typeof Radio; end: boolean }[] }[] = [
+const NAV_SECTIONS: { label: string; items: { to: string; label: string; icon: typeof Radio; end: boolean; minRole: Role }[] }[] = [
   {
     label: "Network",
-    minRole: "operator", // packet capture
-    items: [{ to: "/network-analysis", label: "Network Analysis", icon: Radio, end: false }],
+    items: [
+      { to: "/mac-trace", label: "MAC trace", icon: Search, end: false, minRole: "viewer" },
+      { to: "/network-analysis", label: "Network Analysis", icon: Radio, end: false, minRole: "operator" }, // packet capture
+    ],
   },
 ];
 
@@ -56,7 +58,7 @@ function NavItems({ onNavigate }: { onNavigate?: () => void }) {
   return (
     <nav className="flex flex-col gap-1">
       {NAV.map((item) => navLink(item, onNavigate))}
-      {NAV_SECTIONS.filter((s) => can(s.minRole)).map((section) => (
+      {NAV_SECTIONS.map((s) => ({ ...s, items: s.items.filter((i) => can(i.minRole)) })).filter((s) => s.items.length > 0).map((section) => (
         <div key={section.label} className="mt-3">
           <div className="flex items-center gap-2 px-3 pb-1 pt-2 text-[11px] font-semibold tracking-wide text-zinc-400 uppercase">
             <Network className="size-3" />

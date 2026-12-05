@@ -110,7 +110,9 @@ pub async fn cleanup(pool: &PgPool) -> anyhow::Result<()> {
         .bind(days)
         .execute(pool)
         .await?;
-    let total = r1.rows_affected()
+    let r7 = crate::macs::cleanup(pool, settings.mac_retention_days).await?;
+    let total = r7
+        + r1.rows_affected()
         + r2.rows_affected()
         + r3.rows_affected()
         + r4.rows_affected()

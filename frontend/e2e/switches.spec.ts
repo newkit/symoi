@@ -19,8 +19,15 @@ test("admins add a switch with SNMP and see its ports", async ({ page }) => {
     await expect(page.getByRole("heading", { name: "Devices", exact: true })).toBeVisible();
     await page.getByRole("button", { name: "Add device" }).click();
     const dialog = page.getByRole("dialog");
-    await dialog.getByText("Switch (SNMP)").click();
-    await expect(dialog.getByLabel("User", { exact: true })).toHaveCount(0); // no SSH login for switches
+    await dialog.getByText("Switch (SSH / SNMP)").click();
+    await expect(dialog.getByLabel("User", { exact: true })).toHaveCount(0); // a new switch starts with SNMP only
+    // neither SSH nor SNMP is refused
+    await dialog.getByText("Poll over SNMP").click();
+    await dialog.getByLabel("Name", { exact: true }).fill(name);
+    await dialog.getByLabel("Hostname / IP").fill(host);
+    await dialog.getByRole("button", { name: "Add device" }).click();
+    await expect(dialog.getByText("A switch needs SSH access, SNMP access or both")).toBeVisible();
+    await dialog.getByText("Poll over SNMP").click();
     await dialog.getByLabel("Name", { exact: true }).fill(name);
     await dialog.getByLabel("Hostname / IP").fill(host);
     await dialog.getByLabel("Platform").selectOption("fs_fsos");
@@ -57,9 +64,9 @@ test("admins add a switch with SNMP and see its ports", async ({ page }) => {
     await row.getByTitle("Test connection").click();
     await expect(page.getByText(`${name}: connection OK`)).toBeVisible({ timeout: 45_000 });
 
-    // poll it: only the SNMP task applies
+    // poll it: only the SNMP tasks apply (snmp, mac_table)
     const queued = await (await page.request.post(`/api/servers/${id}/run`, { headers: H, data: {} })).json();
-    expect(queued.queued).toBe(1);
+    expect(queued.queued).toBe(2);
     await expect
       .poll(async () => (await (await page.request.get(`/api/servers/${id}/status`)).json()).latest.snmp?.data?.available, { timeout: 120_000 })
       .toBe(true);
@@ -70,6 +77,31 @@ test("admins add a switch with SNMP and see its ports", async ({ page }) => {
     await expect(page.getByText("test-switch")).toBeVisible(); // sysName, the SNMP tab opens first
     await expect(page.getByText("Lab rack 1")).toBeVisible();
     await expect(page.getByRole("cell", { name: "lo", exact: true })).toBeVisible();
+
+    // MAC table (fake forwarding table of the test agent, testenv/fake-bridge.py) and MAC trace
+    await expect
+      .poll(async () => (await (await page.request.get(`/api/servers/${id}/status`)).json()).latest.mac_table?.data?.available, { timeout: 120_000 })
+      .toBe(true);
+    await page.reload();
+    await page.getByRole("tab", { name: "MAC table" }).click();
+    await expect(page.getByText("Q-BRIDGE-MIB (per VLAN)")).toBeVisible();
+    const macRow = page.getByRole("row", { name: /02:00:00:00:00:03/ });
+    await expect(macRow).toContainText("port 2");
+    await expect(macRow).toContainText("20");
+    await expect(page.getByRole("row", { name: /02:00:00:00:00:02/ })).toContainText("2 MACs"); // two MACs on bridge port 2
+    await page.getByLabel("Search MAC table").fill("02-00-00-00-00-01");
+    await expect(page.getByRole("row", { name: /02:00:00:00:00/ })).toHaveCount(1);
+    await page.getByRole("link", { name: "02:00:00:00:00:01" }).click();
+    await expect(page).toHaveURL(/\/mac-trace\?q=02%3A00%3A00%3A00%3A00%3A01/);
+    await expect(page.getByTestId("mac-location")).toContainText(`Now on ${name} port lo · VLAN 10`);
+    await expect(page.getByText("access port")).toBeVisible();
+    // search form: invalid input, then a part of a MAC
+    await page.getByLabel("MAC or IP address").fill("zz");
+    await page.getByRole("button", { name: "Trace" }).click();
+    await expect(page.getByText("Not a MAC address or IPv4 address")).toBeVisible();
+    await page.getByLabel("MAC or IP address").fill("0200.0000.00");
+    await page.getByRole("button", { name: "Trace" }).click();
+    await expect(page.getByTestId("traced-mac")).toHaveCount(3);
   } finally {
     if (id) await page.request.delete(`/api/servers/${id}`, { headers: H });
   }
@@ -90,4 +122,56 @@ test("admins set the global default SNMP community", async ({ page }) => {
   await section.getByRole("button", { name: "Remove" }).click();
   await expect(page.getByText("Default community removed")).toBeVisible();
   expect((await (await page.request.get("/api/settings/snmp")).json()).community_set).toBe(false);
+});
+
+// A switch with SSH and SNMP: the "switch" is the disposable test target,
+// reached over SSH (SYMO_TEST_TARGET) and SNMP (SYMO_TEST_SNMP).
+test("a switch can use SSH and SNMP together", async ({ page }) => {
+  test.setTimeout(120_000);
+  const target = process.env.SYMO_TEST_TARGET;
+  test.skip(!snmp || !target, "SYMO_TEST_SNMP / SYMO_TEST_TARGET not set");
+  const [host, port] = snmp!.split(":");
+  const [, sshPort, user, password] = target!.split(":");
+  const name = `symoi-e2e-switch-ssh-${Date.now()}`;
+  let id: number | undefined;
+  try {
+    await page.goto("/servers");
+    await page.getByRole("button", { name: "Add device" }).click();
+    const dialog = page.getByRole("dialog");
+    await dialog.getByText("Switch (SSH / SNMP)").click();
+    await dialog.getByLabel("Name", { exact: true }).fill(name);
+    await dialog.getByLabel("Hostname / IP").fill(host);
+    await dialog.getByText("Log in over SSH").click();
+    await expect(dialog.getByLabel("User", { exact: true })).toHaveValue("admin");
+    await expect(dialog.getByText("Use sudo (become)")).toHaveCount(0);
+    await dialog.getByLabel("SSH port").fill(sshPort);
+    await dialog.getByLabel("User", { exact: true }).fill(user);
+    await dialog.getByText("Password", { exact: true }).click();
+    await dialog.getByLabel(/^Password/).fill(password);
+    await dialog.getByLabel("SNMP port").fill(port);
+    await dialog.getByText("Use the global default community").click();
+    await dialog.getByLabel("Community", { exact: true }).fill("symoi-test");
+    await dialog.getByText("Enabled", { exact: true }).click();
+    await dialog.getByRole("button", { name: "Add device" }).click();
+    await expect(dialog).toHaveCount(0);
+
+    const sw = (await (await page.request.get("/api/servers")).json()).find((s: { name: string }) => s.name === name);
+    id = sw.id;
+    expect(sw).toMatchObject({ device_type: "switch", username: user, port: Number(sshPort), capabilities: ["switch", "snmp", "ssh"] });
+
+    const row = page.getByRole("row", { name: new RegExp(`^${name}`) });
+    await expect(row).toContainText(`${user}@${host}`);
+    // the test checks both accesses
+    const t = await (await page.request.post(`/api/servers/${id}/test`, { headers: H, data: {} })).json();
+    expect(t.success, t.message).toBe(true);
+    expect(t.message).toMatch(/^SSH: SSH login successful · SNMP v2c OK/);
+
+    await page.goto(`/servers/${id}`);
+    await expect(page.getByText(`Switch · ${user}@${host} · SSH · SNMP v2c`)).toBeVisible();
+    await expect(page.getByRole("link", { name: "Console" })).toBeVisible();
+    const info = await (await page.request.get(`/api/console/${id}`)).json();
+    expect(info).toMatchObject({ switch: true, target: `${user}@${host}:${sshPort}` });
+  } finally {
+    if (id) await page.request.delete(`/api/servers/${id}`, { headers: H });
+  }
 });

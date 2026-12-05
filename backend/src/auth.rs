@@ -385,6 +385,7 @@ mod tests {
             ("POST /groups/{id}/run", "operator"), ("POST /servers/{id}/run", "operator"),
             ("PUT /servers/{id}/tasks/{task_id}", "admin"),
             ("GET /servers/{id}/status", "viewer"), ("GET /servers/{id}/results", "viewer"),
+            ("GET /servers/{id}/mac-history", "viewer"), ("GET /mac-trace", "viewer"),
             ("GET /servers/{id}/packages", "viewer"), ("GET /servers/{id}/logs", "viewer"), ("GET /logs/{id}", "viewer"),
             ("GET /task-kinds", "viewer"), ("GET /task-kinds/{kind}/playbook", "viewer"),
             ("GET /tasks", "viewer"), ("POST /tasks", "admin"),

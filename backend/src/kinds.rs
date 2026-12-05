@@ -30,6 +30,7 @@ pub enum TaskKind {
     Vulnerabilities,
     /// SNMP: system information and interfaces (switches and other devices)
     Snmp,
+    MacTable,
     Proxmox,
     Pfsense,
     Opnsense,
@@ -63,7 +64,7 @@ pub enum TaskGroup {
 }
 
 impl TaskKind {
-    pub const ALL: [TaskKind; 32] = [
+    pub const ALL: [TaskKind; 33] = [
         TaskKind::Cpu,
         TaskKind::Memory,
         TaskKind::IoPressure,
@@ -83,6 +84,7 @@ impl TaskKind {
         TaskKind::DiskHealth,
         TaskKind::Vulnerabilities,
         TaskKind::Snmp,
+        TaskKind::MacTable,
         TaskKind::Proxmox,
         TaskKind::Pfsense,
         TaskKind::Opnsense,
@@ -119,6 +121,7 @@ impl TaskKind {
             TaskKind::DiskHealth => "disk_health",
             TaskKind::Vulnerabilities => "vulnerabilities",
             TaskKind::Snmp => "snmp",
+            TaskKind::MacTable => "mac_table",
             TaskKind::Proxmox => "proxmox",
             TaskKind::Pfsense => "pfsense",
             TaskKind::Opnsense => "opnsense",
@@ -206,7 +209,7 @@ impl TaskKind {
             TaskKind::Pfsense => Requirement::Any(&["pfsense"]),
             TaskKind::Opnsense => Requirement::Any(&["opnsense"]),
             TaskKind::Webserver => Requirement::Any(&["apache", "nginx"]),
-            TaskKind::Snmp => Requirement::Any(&["snmp"]),
+            TaskKind::Snmp | TaskKind::MacTable => Requirement::Any(&["snmp"]),
             _ => Requirement::None,
         }
     }
@@ -277,6 +280,7 @@ impl TaskKind {
             TaskKind::DiskHealth => "Disk health (SMART, RAID, ZFS)",
             TaskKind::Vulnerabilities => "Vulnerabilities (CVEs)",
             TaskKind::Snmp => "SNMP (system and interfaces)",
+            TaskKind::MacTable => "MAC address table (SNMP)",
             TaskKind::Proxmox => "Proxmox VE",
             TaskKind::Pfsense => "pfSense",
             TaskKind::Opnsense => "OPNsense",
@@ -311,6 +315,7 @@ impl TaskKind {
             TaskKind::Lvm => "LVM volume groups, physical volumes and logical volumes: size and free space, missing PVs, LV state and health, thin pool and snapshot usage. Needs sudo/become or root. Only runs where LVM volumes are active.",
             TaskKind::Services => "Failed systemd units (services, timers, mounts, …) and services that must be running (required services). Failed units can be ignored by name pattern. No sudo needed.",
             TaskKind::DiskHealth => "Health of the physical disks: SMART / NVMe status, reallocated and pending sectors, wear, temperature (smartctl from smartmontools, needs sudo/become or root); Linux software RAID (/proc/mdstat) and ZFS pools. Virtual disks without SMART are listed as such.",
+            TaskKind::MacTable => "Which MAC address the device has learned on which port and VLAN (forwarding database: Q-BRIDGE-MIB, else BRIDGE-MIB) and its ARP table (IP ↔ MAC), over SNMP with the device's SNMP settings. Every sighting is kept with first / last seen for the MAC trace (Network → MAC trace). Runs from the Symoi host (net-snmp tools); needs SNMP configured on the device.",
             TaskKind::Snmp => "System information (description, uptime, contact, location; vendor, model and OS version where recognized) and all interfaces (name, alias, admin / operational state, speed, MAC, traffic and error counters) over SNMP v1, v2c or v3 with the device's SNMP settings (community: the device's own or the global default). Runs from the Symoi host (net-snmp tools); needs SNMP configured on the device.",
             TaskKind::Vulnerabilities => "Known vulnerabilities (CVEs) of the installed packages with severity and fixed version. Debian / Ubuntu / Proxmox: OSV.dev (opt-in – sends package names and versions to api.osv.dev); Fedora / RHEL family: dnf security advisories; FreeBSD / pfSense / OPNsense: pkg audit. Which ones raise an issue is set by the vulnerability filter (Settings).",
             TaskKind::Proxmox => "Proxmox VE cluster: quorum, nodes, VMs and containers, storages and the last backup jobs (pvesh). Needs sudo/become or root. Only runs on Proxmox VE hosts.",
@@ -350,6 +355,7 @@ impl TaskKind {
             }
             TaskKind::Vulnerabilities => Some(86_400),
             TaskKind::Snmp => Some(300),
+            TaskKind::MacTable => Some(900),
             _ => None,
         }
     }
@@ -458,6 +464,12 @@ impl TaskKind {
                 ParamSpec::new("snmp_retries", "Retries", ParamType::Number, json!(1),
                     "Retries after a timeout (0–5)."),
             ],
+            TaskKind::MacTable => vec![
+                ParamSpec::new("snmp_timeout", "Timeout (s)", ParamType::Number, json!(5),
+                    "Seconds to wait for an SNMP response (1–30)."),
+                ParamSpec::new("snmp_retries", "Retries", ParamType::Number, json!(1),
+                    "Retries after a timeout (0–5)."),
+            ],
             TaskKind::DiskHealth => vec![
                 ParamSpec::new("temp_warn_c", "Temperature warning (°C)", ParamType::Number, json!(55),
                     "Disk temperature from which a warning is raised (20–100)."),
@@ -542,6 +554,7 @@ impl TaskKind {
             TaskKind::DiskHealth => norm::<DiskHealthData>(v),
             TaskKind::Vulnerabilities => crate::vulns::normalize(v),
             TaskKind::Snmp => normalize_snmp(v),
+            TaskKind::MacTable => normalize_mac_table(v),
             TaskKind::Proxmox => norm::<ProxmoxData>(v),
             TaskKind::Pfsense | TaskKind::Opnsense => norm::<FirewallData>(v),
             TaskKind::Webserver => norm::<WebserverData>(v),
@@ -1579,6 +1592,79 @@ fn normalize_snmp(v: Value) -> Result<Value, String> {
     serde_json::to_value(d).map_err(|e| e.to_string())
 }
 
+// ---------------- MAC address table ----------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct MacEntry {
+    /// aa:bb:cc:dd:ee:ff (lower case)
+    pub mac: String,
+    /// VLAN (Q-BRIDGE-MIB); None with BRIDGE-MIB
+    pub vlan: Option<u32>,
+    pub bridge_port: u32,
+    pub if_index: u32,
+    /// ifName, else "port N"
+    pub port: String,
+    /// learned / mgmt / other / unknown
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ArpEntry {
+    pub ip: String,
+    pub mac: String,
+    pub if_index: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct MacTableData {
+    pub available: bool,
+    pub error: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub error_raw: Option<String>,
+    pub version: Option<String>,
+    /// q-bridge | bridge | None (the device has no forwarding table over SNMP)
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub entries: Vec<MacEntry>,
+    #[serde(default)]
+    pub arp: Vec<ArpEntry>,
+}
+
+/// aa:bb:cc:dd:ee:ff in lower case, or None.
+pub fn canonical_mac(s: &str) -> Option<String> {
+    let parts: Vec<&str> = s.trim().split([':', '-']).collect();
+    let ok = parts.len() == 6 && parts.iter().all(|p| p.len() == 2 && p.chars().all(|c| c.is_ascii_hexdigit()));
+    ok.then(|| parts.join(":").to_ascii_lowercase())
+}
+
+fn normalize_mac_table(v: Value) -> Result<Value, String> {
+    let mut d: MacTableData = serde_json::from_value(v).map_err(|e| format!("unexpected playbook output: {e}"))?;
+    if d.error.as_deref().is_none_or(str::is_empty) {
+        d.error = d.error_raw.take().filter(|e| !e.trim().is_empty()).map(|e| crate::snmp::explain_error(&e));
+    }
+    // only well-formed addresses; multicast / broadcast entries are no hosts
+    d.entries.retain_mut(|e| match canonical_mac(&e.mac) {
+        Some(m) if u8::from_str_radix(&m[..2], 16).is_ok_and(|b| b & 1 == 0) => {
+            e.mac = m;
+            true
+        }
+        _ => false,
+    });
+    d.entries.sort_by(|a, b| (a.if_index, &a.port, a.vlan, &a.mac).cmp(&(b.if_index, &b.port, b.vlan, &b.mac)));
+    d.entries.dedup_by(|a, b| a.mac == b.mac && a.vlan == b.vlan && a.port == b.port);
+    d.arp.retain_mut(|a| match (canonical_mac(&a.mac), a.ip.parse::<std::net::Ipv4Addr>()) {
+        (Some(m), Ok(_)) if m != "00:00:00:00:00:00" && m != "ff:ff:ff:ff:ff:ff" => {
+            a.mac = m;
+            true
+        }
+        _ => false,
+    });
+    d.arp.sort();
+    d.arp.dedup();
+    serde_json::to_value(d).map_err(|e| e.to_string())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct VulnerabilitiesData {
     pub available: bool,
@@ -2340,9 +2426,13 @@ mod tests {
         // switches only run kinds made for them (SNMP); servers with SNMP run it in addition
         let switch = caps(&["switch", "snmp"]);
         let switch_no_snmp = caps(&["switch"]);
+        let switch_ssh = caps(&["switch", "ssh"]);
+        let switch_both = caps(&["switch", "snmp", "ssh"]);
         for k in TaskKind::ALL {
-            assert_eq!(k.supported_by(Some(&switch)), k == TaskKind::Snmp, "{k} on a switch");
+            assert_eq!(k.supported_by(Some(&switch)), matches!(k, TaskKind::Snmp | TaskKind::MacTable), "{k} on a switch");
             assert!(!k.supported_by(Some(&switch_no_snmp)), "{k} on a switch without SNMP");
+            assert!(!k.supported_by(Some(&switch_ssh)), "{k} on a switch with SSH only (no CLI kinds yet)");
+            assert_eq!(k.supported_by(Some(&switch_both)), matches!(k, TaskKind::Snmp | TaskKind::MacTable), "{k} on a switch with SSH and SNMP");
         }
         let linux_snmp = caps(&["linux", "snmp"]);
         assert!(TaskKind::Snmp.supported_by(Some(&linux_snmp)) && TaskKind::Cpu.supported_by(Some(&linux_snmp)));
@@ -2519,5 +2609,30 @@ mod tests {
         assert!(TaskKind::Network.normalize_output(net).is_ok());
         let pkgs = json!({"count": 1, "packages": [{"name": "gpg-pubkey", "version": "1", "arch": null}]});
         assert_eq!(TaskKind::Packages.normalize_output(pkgs).unwrap()["packages"][0]["arch"], "");
+    }
+
+    #[test]
+    fn mac_table_normalization() {
+        assert_eq!(canonical_mac("AA-bb-CC-00-11-22").as_deref(), Some("aa:bb:cc:00:11:22"));
+        assert_eq!(canonical_mac("aabb.cc00.1122"), None);
+        assert_eq!(canonical_mac("aa:bb:cc:00:11"), None);
+        let e = |mac: &str, vlan: Option<u32>, port: &str, ifi: u32| json!({"mac": mac, "vlan": vlan, "bridge_port": ifi, "if_index": ifi, "port": port, "status": "learned"});
+        let raw = json!({"available": true, "error": null, "error_raw": null, "version": "2c", "source": "q-bridge",
+            "entries": [e("02:00:00:00:00:02", Some(10), "Eth1/2", 2), e("02:00:00:00:00:01", Some(10), "Eth1/1", 1),
+                        e("02:00:00:00:00:01", Some(10), "Eth1/1", 1), e("01:00:5e:00:00:01", Some(10), "Eth1/1", 1),
+                        e("garbage", None, "Eth1/1", 1), e("02:00:00:00:00:0A", Some(20), "Eth1/2", 2)],
+            "arp": [{"ip": "10.0.0.2", "mac": "02:00:00:00:00:0A", "if_index": 2}, {"ip": "10.0.0.3", "mac": "00:00:00:00:00:00", "if_index": 2},
+                    {"ip": "bad", "mac": "02:00:00:00:00:01", "if_index": 2}]});
+        let d: MacTableData = serde_json::from_value(TaskKind::MacTable.normalize_output(raw).unwrap()).unwrap();
+        let macs: Vec<_> = d.entries.iter().map(|e| (e.mac.as_str(), e.port.as_str(), e.vlan)).collect();
+        assert_eq!(macs, [("02:00:00:00:00:01", "Eth1/1", Some(10)), ("02:00:00:00:00:02", "Eth1/2", Some(10)), ("02:00:00:00:00:0a", "Eth1/2", Some(20))],
+            "sorted by port, deduplicated, multicast and malformed entries dropped, lower case");
+        assert_eq!(d.arp, [ArpEntry { ip: "10.0.0.2".into(), mac: "02:00:00:00:00:0a".into(), if_index: 2 }]);
+        // errors are explained like the SNMP task
+        let raw = json!({"available": false, "error": null, "error_raw": "Timeout: No Response from udp:192.0.2.1:161", "version": "2c", "source": null, "entries": [], "arp": []});
+        let d = TaskKind::MacTable.normalize_output(raw).unwrap();
+        assert!(d["error"].as_str().unwrap().len() > 10 && d.get("error_raw").is_none(), "{d}");
+        assert_eq!(TaskKind::MacTable.requires(), Requirement::Any(&["snmp"]));
+        assert_eq!(TaskKind::MacTable.seed_interval(), Some(900));
     }
 }

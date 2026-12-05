@@ -309,6 +309,7 @@ const SCHEDULE_FIELDS: { key: NumericKey; label: string; unit: string; help: str
   { key: "default_interval_seconds", label: "Default job run rate", unit: "s", help: "Used by periodic tasks without their own interval.", integer: true, min: 30, duration: true },
   { key: "stale_after_seconds", label: "Stale threshold", unit: "s", help: "No successful contact for this long marks a server red.", integer: true, min: 60, duration: true },
   { key: "retention_days", label: "Retention", unit: "days", help: "Results and logs older than this are deleted.", integer: true, min: 1 },
+  { key: "mac_retention_days", label: "MAC history retention", unit: "days", help: "MAC addresses not seen for this long leave the MAC trace (1–3650).", integer: true, min: 1 },
 ];
 
 const THRESHOLD_ROWS: { label: string; warn: NumericKey; crit: NumericKey; unit: string; help: string }[] = [

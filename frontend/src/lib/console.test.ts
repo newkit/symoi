@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { consoleWsUrl, endMessage, moshUnavailable, parseServerMessage, resizeMessage } from "./console";
+import { consoleAvailable, consoleWsUrl, endMessage, moshUnavailable, parseServerMessage, resizeMessage } from "./console";
 
 describe("console helpers", () => {
   it("builds the WebSocket URL like the page", () => {
@@ -21,6 +21,13 @@ describe("console helpers", () => {
     expect(moshUnavailable({ mosh_local: true, mosh_remote: false })).toMatch(/server/);
     expect(moshUnavailable({ mosh_local: true, mosh_remote: null })).toBeNull();
     expect(moshUnavailable({ mosh_local: true, mosh_remote: true })).toBeNull();
+    expect(moshUnavailable({ mosh_local: true, mosh_remote: true, switch: true })).toMatch(/switches only offer plain ssh/);
+  });
+
+  it("offers a console on servers and on switches with SSH", () => {
+    expect(consoleAvailable({ device_type: "server", capabilities: null })).toBe(true);
+    expect(consoleAvailable({ device_type: "switch", capabilities: ["switch", "snmp"] })).toBe(false);
+    expect(consoleAvailable({ device_type: "switch", capabilities: ["switch", "ssh"] })).toBe(true);
   });
 
   it("formats resize and end messages", () => {

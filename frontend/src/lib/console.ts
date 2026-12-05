@@ -25,8 +25,14 @@ export function parseServerMessage(text: string): ServerMessage | null {
   return null;
 }
 
+/** Servers always have a console; switches only with SSH access. */
+export function consoleAvailable(s: { device_type: string; capabilities: string[] | null }): boolean {
+  return s.device_type !== "switch" || (s.capabilities ?? []).includes("ssh");
+}
+
 /** Why mosh cannot be chosen (null = it can). */
-export function moshUnavailable(info: Pick<ConsoleInfo, "mosh_local" | "mosh_remote">): string | null {
+export function moshUnavailable(info: Pick<ConsoleInfo, "mosh_local" | "mosh_remote"> & { switch?: boolean }): string | null {
+  if (info.switch) return "switches only offer plain ssh";
   if (!info.mosh_local) return "mosh is not installed on the Symoi host";
   if (info.mosh_remote === false) return "mosh is not installed on the server (package inventory)";
   return null;

@@ -9,6 +9,8 @@ pub struct Settings {
     pub default_interval_seconds: i32,
     pub stale_after_seconds: i64,
     pub retention_days: i32,
+    /// MAC history (mac_sightings / mac_ips): entries not seen for this long are deleted
+    pub mac_retention_days: i32,
     pub cpu_load_warn: f64,
     pub cpu_load_crit: f64,
     pub memory_warn: f64,
@@ -43,6 +45,7 @@ impl Default for Settings {
             default_interval_seconds: 600,
             stale_after_seconds: 1800,
             retention_days: 30,
+            mac_retention_days: 90,
             cpu_load_warn: 1.0,
             cpu_load_crit: 2.0,
             memory_warn: 85.0,
@@ -73,6 +76,9 @@ impl Settings {
         }
         if self.retention_days < 1 {
             return Err("retention_days must be at least 1".into());
+        }
+        if !(1..=3650).contains(&self.mac_retention_days) {
+            return Err("mac_retention_days must be between 1 and 3650".into());
         }
         let pairs = [
             ("cpu_load", self.cpu_load_warn, self.cpu_load_crit),
@@ -162,12 +168,16 @@ mod tests {
         }
         let s = Settings { mute_durations_seconds: vec![0, 3600], ..Default::default() };
         assert!(s.validate().is_ok());
+        for bad in [0, 3651] {
+            assert!(Settings { mac_retention_days: bad, ..Default::default() }.validate().is_err(), "{bad}");
+        }
     }
 
     #[test]
     fn old_settings_without_mute_durations_get_defaults() {
         let s: Settings = serde_json::from_value(serde_json::json!({"disk_warn": 70.0})).unwrap();
         assert_eq!(s.mute_durations_seconds, vec![300, 86_400, 604_800, 0]);
+        assert_eq!(s.mac_retention_days, 90, "independent of the result retention");
     }
 
     #[test]

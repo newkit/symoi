@@ -37,18 +37,23 @@ fn caps(input: &ServerInput) -> Option<Vec<String>> {
     })
 }
 
-/// SNMP settings after applying the input (omitted = unchanged); switches
-/// need SNMP (the only way Symoi talks to them so far).
+/// SNMP settings after applying the input (omitted = unchanged). A switch
+/// needs SSH (a user name), SNMP or both.
 fn device_snmp(input: &ServerInput, device_type: &str, existing: Option<&ServerRow>) -> AppResult<Option<crate::snmp::SnmpConfig>> {
     let stored = existing.and_then(|e| e.snmp.as_ref()).map(|s| &s.0);
     let snmp = match &input.snmp {
         Some(i) => crate::snmp::merge(stored, i).map_err(AppError::BadRequest)?,
         None => stored.cloned(),
     };
-    if device_type == "switch" && snmp.is_none() {
-        return Err(AppError::BadRequest("a switch needs SNMP access (enable SNMP for the device)".into()));
+    if device_type == "switch" && snmp.is_none() && input.username.trim().is_empty() {
+        return Err(AppError::BadRequest("a switch needs SSH access (a user), SNMP access or both".into()));
     }
     Ok(snmp)
+}
+
+/// Servers always connect over SSH; switches only when a user is set.
+fn uses_ssh(device_type: &str, input: &ServerInput) -> bool {
+    device_type == "server" || !input.username.trim().is_empty()
 }
 
 async fn check_key(st: &AppState, input: &ServerInput) -> AppResult<()> {
@@ -103,7 +108,7 @@ pub async fn create(
     let password = non_empty(&input.password);
     let device_type = input.device_type_or(None);
     let snmp = device_snmp(&input, &device_type, None)?;
-    if device_type == "server" && input.auth_method == "password" && password.is_none() {
+    if uses_ssh(&device_type, &input) && input.auth_method == "password" && password.is_none() {
         return Err(AppError::BadRequest("password is required for password authentication".into()));
     }
     let groups = check_groups(&st, input.group_ids.as_deref()).await?;
@@ -147,7 +152,7 @@ pub async fn update(
     let password = non_empty(&input.password).or(existing.password.clone());
     let device_type = input.device_type_or(Some(&existing.device_type));
     let snmp = device_snmp(&input, &device_type, Some(&existing))?;
-    if device_type == "server" && input.auth_method == "password" && password.is_none() {
+    if uses_ssh(&device_type, &input) && input.auth_method == "password" && password.is_none() {
         return Err(AppError::BadRequest("password is required for password authentication".into()));
     }
     let groups = check_groups(&st, input.group_ids.as_deref()).await?;
@@ -262,20 +267,27 @@ pub async fn probe(State(st): State<AppState>, ApiJson(input): ApiJson<ProbeInpu
 pub async fn test(State(st): State<AppState>, Path(id): Path<i64>) -> AppResult<Json<Value>> {
     let server = load(&st, id).await?;
     let target = db::target_for(&st.pool, &server).await?;
-    // switches: SNMP only; servers: SSH, plus SNMP when configured
-    let (success, message) = if server.device_type == "switch" {
-        st.executor.test_snmp(&target).await
-    } else {
-        let (ok, msg) = st.executor.test_connection(&target).await;
-        match server.snmp.is_some() {
-            true => {
-                let (sok, smsg) = st.executor.test_snmp(&target).await;
-                (ok && sok, format!("SSH: {msg} · {smsg}"))
-            }
-            false => (ok, msg),
-        }
+    // every configured access: SSH (servers always, switches with a user) and SNMP
+    let ssh = match (server.device_type.as_str(), server.username.is_empty()) {
+        ("switch", true) => None,
+        ("switch", false) => Some(st.executor.test_ssh_login(&target).await),
+        _ => Some(st.executor.test_connection(&target).await),
     };
+    let snmp = match server.snmp.is_some() {
+        true => Some(st.executor.test_snmp(&target).await),
+        false => None,
+    };
+    let (success, message) = combine_tests(ssh, snmp);
     Ok(Json(json!({ "success": success, "message": message })))
+}
+
+/// One line for the SSH and SNMP connection tests (`None` = not configured).
+fn combine_tests(ssh: Option<(bool, String)>, snmp: Option<(bool, String)>) -> (bool, String) {
+    match (ssh, snmp) {
+        (Some((ok, msg)), Some((sok, smsg))) => (ok && sok, format!("SSH: {msg} · {smsg}")),
+        (Some(r), None) | (None, Some(r)) => r,
+        (None, None) => (false, "neither SSH nor SNMP is configured".into()),
+    }
 }
 
 /// Run tasks on this server: the selection in `task_ids`, or all enabled
@@ -289,4 +301,42 @@ pub async fn run_all(State(st): State<AppState>, axum::Extension(user): axum::Ex
     let selected = super::groups::apply_overrides(selected, body.overrides.as_ref())?;
     let queued = super::groups::queue(&st, &selected, &servers, &user);
     Ok(Json(json!({ "queued": queued })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn input(user: &str) -> ServerInput {
+        serde_json::from_value(json!({"name": "sw", "hostname": "192.0.2.1", "username": user})).unwrap()
+    }
+
+    #[test]
+    fn switches_use_ssh_only_with_a_user() {
+        assert!(uses_ssh("server", &input("")));
+        assert!(uses_ssh("server", &input("root")));
+        assert!(!uses_ssh("switch", &input("")));
+        assert!(!uses_ssh("switch", &input("  ")));
+        assert!(uses_ssh("switch", &input("admin")));
+    }
+
+    #[test]
+    fn switch_access_needs_ssh_or_snmp() {
+        let none = device_snmp(&input(""), "switch", None);
+        assert!(matches!(none, Err(AppError::BadRequest(ref m)) if m.contains("SSH") && m.contains("SNMP")));
+        assert!(device_snmp(&input("admin"), "switch", None).unwrap().is_none(), "SSH only");
+        let mut snmp_only = input("");
+        snmp_only.snmp = Some(serde_json::from_value(json!({"enabled": true, "version": "2c", "community": "pub"})).unwrap());
+        assert!(device_snmp(&snmp_only, "switch", None).unwrap().is_some(), "SNMP only");
+        assert!(device_snmp(&input("root"), "server", None).unwrap().is_none());
+    }
+
+    #[test]
+    fn connection_tests_are_combined() {
+        let ok = |m: &str| Some((true, m.to_string()));
+        assert_eq!(combine_tests(ok("Login successful"), None), (true, "Login successful".into()));
+        assert_eq!(combine_tests(None, ok("SNMP v2c OK")), (true, "SNMP v2c OK".into()));
+        assert_eq!(combine_tests(ok("a"), Some((false, "SNMP: timeout".into()))), (false, "SSH: a · SNMP: timeout".into()));
+        assert!(!combine_tests(None, None).0);
+    }
 }

@@ -38,7 +38,7 @@ Both API test binaries share `tests/common/mod.rs`. It wipes the schema, builds 
 
 Frontend (from `frontend/`): `npx vitest run` (unit tests in `src/lib/*.test.ts`), `npx tsc --noEmit -p .`, `npm run build`. Delete a stray `tsconfig.tsbuildinfo` after a build.
 
-`SYMO_TEST_TARGET=127.0.0.1:2222:symo:symo` enables the tests that change a server; they run against the disposable SSH container started with `make target`. The same container runs snmpd on udp 127.0.0.1:1161 (community `symoi-test`, v3 user `symoiv3`); `SYMO_TEST_SNMP=127.0.0.1:1161` enables the SNMP tests against it (playbook test, Playwright `switches.spec.ts`). Stub tools for Proxmox / PBS / pfSense / OPNsense are in `testenv/stubs/`. The playbook tests put them on `PATH` through the `symo_env` variable.
+`SYMO_TEST_TARGET=127.0.0.1:2222:symo:symo` enables the tests that change a server; they run against the disposable SSH container started with `make target`. The same container runs snmpd on udp 127.0.0.1:1161 (community `symoi-test`, v3 user `symoiv3`) and serves a fake switch forwarding table (`testenv/fake-bridge.py`) for the MAC table task; `SYMO_TEST_SNMP=127.0.0.1:1161` enables the SNMP tests against it (playbook test, Playwright `switches.spec.ts`). Stub tools for Proxmox / PBS / pfSense / OPNsense are in `testenv/stubs/`. The playbook tests put them on `PATH` through the `symo_env` variable.
 
 ## Architecture
 

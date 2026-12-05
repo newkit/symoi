@@ -24,7 +24,12 @@ export function SnmpFields({
       <legend className="label px-1">SNMP</legend>
       <div className="sm:col-span-6">
         {isSwitch ? (
-          <p className="help">Symoi reads switches over SNMP (system information and all ports). Enable read-only SNMP on the switch for this host.</p>
+          <Toggle
+            checked={f.enabled}
+            onChange={(v) => set("enabled", v)}
+            label="Poll over SNMP"
+            help="System information and all ports, read with SNMP. Enable read-only SNMP on the switch for this host."
+          />
         ) : (
           <Toggle checked={f.enabled} onChange={(v) => set("enabled", v)} label="Also poll over SNMP" help="Interfaces and system information from the server's SNMP agent, in addition to SSH." />
         )}

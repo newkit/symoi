@@ -28,6 +28,7 @@ export type TaskKind =
   | "services" | "disk_health"
   | "vulnerabilities"
   | "snmp"                                                   // SNMP from the Symoi host (capability snmp: switches, servers with SNMP)
+  | "mac_table"                                              // SNMP: forwarding table + ARP table → MAC history (capability snmp)
   | "proxmox" | "pfsense" | "opnsense" | "webserver"         // only on servers with that capability
   | "upgrade" | "autoremove" | "cleanup" | "reboot"          // maintenance: changes the server
   | "release_upgrade"
@@ -60,7 +61,7 @@ export interface SshKeyGenerate { name: string; key_type: "ed25519" | "rsa"; com
 
 // ---------- Devices (servers and switches; the API keeps the name "servers") ----------
 export type AuthMethod = "password" | "key";
-export type DeviceType = "server" | "switch";     // switch: polled over SNMP only, no SSH
+export type DeviceType = "server" | "switch";     // switch: SSH (username set), SNMP or both
 export type Platform = "" | "fs_fsos" | "lenovo_cnos" | "lenovo_enos" | "generic";   // switch driver hint, "" = detect
 export type SnmpVersion = "1" | "2c" | "3";
 export type SnmpLevel = "noAuthNoPriv" | "authNoPriv" | "authPriv";
@@ -75,7 +76,7 @@ export interface SnmpView {        // stored SNMP access without secrets
 // Communities, v3 user names and passphrases: printable ASCII without spaces, quotes and
 // backslashes; community 1–64, user 1–32, passphrases 8–64 characters.
 export interface SnmpInput {
-  enabled: boolean;                // false = SNMP off (a switch needs SNMP: 400)
+  enabled: boolean;                // false = SNMP off (a switch without SSH needs SNMP: 400)
   version?: SnmpVersion; port?: number; community?: string;
   user?: string; level?: SnmpLevel; auth_protocol?: string; auth_password?: string; priv_protocol?: string; priv_password?: string;
 }
@@ -94,7 +95,8 @@ export interface Server {
   group_ids: number[];     // server groups this server belongs to
   // detected by the OS information task: linux, bsd, freebsd, openbsd, netbsd, proxmox, pfsense,
   // opnsense, apache, nginx, docker, podman, libvirt, lvm, lxc; null = not detected yet.
-  // Derived (never stored from input): switches ["switch", "snmp"?], "snmp" added when SNMP is configured.
+  // Derived (never stored from input): switches ["switch", "snmp"?, "ssh"?] ("ssh" when a username is set),
+  // "snmp" added when SNMP is configured.
   // Switches only run kinds that require one of their capabilities (snmp).
   capabilities: string[] | null;
   device_type: DeviceType;
@@ -116,7 +118,8 @@ export interface ServerInput {
   description?: string;
   group_ids?: number[];        // on PUT: omitted keeps the membership
   capabilities?: string[];     // selected or probed; omitted keeps them (OS information replaces them with the detected ones)
-  device_type?: DeviceType;    // default "server"; for switches username / password may be empty
+  device_type?: DeviceType;    // default "server"; switches: empty username = no SSH (then snmp is required),
+                               // a username = SSH access (password auth needs a password)
   platform?: Platform;
   snmp?: SnmpInput;            // on PUT: omitted keeps the SNMP settings
 }
@@ -126,7 +129,8 @@ export interface ServerInput {
 // PUT    /api/servers/:id       body ServerInput -> Server
 // DELETE /api/servers/:id       -> 204 (cascades results/runs/logs)
 // POST   /api/servers/:id/test  -> { success: boolean; message: string }  (ansible ping, synchronous;
-//        switches: one SNMP query; servers with SNMP: both)
+//        switches: SSH login check (raw, no Python) when a username is set and one SNMP query when
+//        SNMP is configured; servers with SNMP: both; message "SSH: … · SNMP …" when both run)
 // GET    /api/settings/snmp     -> { community_set: boolean }        (admins; global default community)
 // PUT    /api/settings/snmp     body { community?: string } -> { community_set: boolean }  ("" removes, omitted keeps)
 // POST   /api/servers/probe     body ServerInput & { server_id?: number } -> ProbeResult
@@ -318,6 +322,15 @@ export interface SnmpData {
   platform: "fs_fsos" | "lenovo_cnos" | "lenovo_enos" | null;
   interfaces: SnmpInterface[]; watch_ports: string[];
 }
+// mac_table (mac_table.yml + backend normalization; every successful run also updates the MAC history)
+export interface MacEntry { mac: string; vlan: number | null; bridge_port: number; if_index: number; port: string; status: string }
+export interface ArpEntry { ip: string; mac: string; if_index: number }
+export interface MacTableData {
+  available: boolean; error: string | null; version: "1" | "2c" | "3" | null;
+  source: "q-bridge" | "bridge" | null;   // null: no forwarding table over SNMP
+  entries: MacEntry[];                    // own MACs (self), invalid, bridge port 0 and multicast left out; lower-case MACs
+  arp: ArpEntry[];
+}
 // vulnerabilities (vulnerabilities.yml + backend normalization, src/vulns.rs)
 export type VulnSeverity = "critical" | "high" | "medium" | "low" | "unknown";
 export type VulnMinSeverity = "critical" | "high" | "medium" | "low" | "all";
@@ -491,6 +504,24 @@ export interface ResultPoint<T = unknown> { id: number; collected_at: string; da
 // GET /api/servers/:id/results?kind=cpu&limit=200&since=<rfc3339> -> ResultPoint[]  (oldest first, for charts; limit <= 20000)
 // GET /api/servers/:id/packages -> ResultPoint<PackagesData> | null   (latest)
 
+// ---------- MAC history / MAC trace (viewers) ----------
+export interface MacSighting {
+  server_id: number; server_name: string; port: string; if_index: number | null; vlan: number | null;
+  first_seen: string; last_seen: string;
+  current: boolean;      // seen by the device's latest successful mac_table run
+  port_macs: number;     // MACs currently on that port (many = uplink)
+  access: boolean;       // current sighting on the port with the fewest MACs = likely access port
+}
+export interface MacIpSighting { ip: string; server_id: number; server_name: string; first_seen: string; last_seen: string }
+export interface MacOwner { server_id: number; server_name: string; interface: string }   // from the latest snmp results
+export interface TracedMac { mac: string; last_seen: string | null; owners: MacOwner[]; ips: MacIpSighting[]; sightings: MacSighting[] }
+export interface MacTrace { query: string; kind: "mac" | "mac_part" | "ip"; truncated: boolean; macs: TracedMac[] }
+// GET /api/mac-trace?q=<aa:bb:cc:dd:ee:ff | aa-bb-… | aabb.ccdd.eeff | 4–11 hex digits | IPv4> -> MacTrace
+//   400 for anything else; at most 50 MACs (truncated); sightings: access port first, then current, then newest
+export interface MacHistoryRow { mac: string; port: string; if_index: number | null; vlan: number | null; first_seen: string; last_seen: string; current: boolean; ips: string[] }
+// GET /api/servers/:id/mac-history -> { collected_at: string | null; truncated: boolean; rows: MacHistoryRow[] }
+//   current rows first (by port), then newest; at most 5000 rows; 404 unknown device
+
 // ---------- Logs ----------
 export interface LogFinding { line_no: number; severity: "error" | "warning"; line: string }
 export interface LogFile {
@@ -646,6 +677,7 @@ export interface Settings {
   default_interval_seconds: number;   // default 600
   stale_after_seconds: number;        // no successful contact for this long => red (default 1800)
   retention_days: number;             // results/logs older than this are deleted (default 30)
+  mac_retention_days: number;         // MAC history (MAC trace) not seen for this long is deleted (1–3650, default 90)
   cpu_load_warn: number;              // load5 per core (default 1.0)
   cpu_load_crit: number;              // (default 2.0)
   memory_warn: number;                // percent (85)
@@ -681,10 +713,12 @@ export interface ConsoleInfo {
   mosh_local: boolean;                               // mosh installed on the Symoi host
   mosh_remote: boolean | null;                       // mosh in the server's package inventory (null = unknown)
   use_become: boolean; idle_timeout_secs: number;
+  switch: boolean;                                   // a switch: plain ssh only (no mosh, no root shell)
 }
-// GET /api/console/:id -> ConsoleInfo
+// GET /api/console/:id -> ConsoleInfo   (400 for a switch without SSH access)
 // GET /api/console/:id/ws?mode=ssh|mosh&root=true|false&cols=80&rows=24   (WebSocket upgrade)
 //   400 bad mode / mosh missing on the host / unsafe host or user name, 404 unknown server
+//   400 also for a switch without SSH access, and for mosh / root on a switch (plain ssh only)
 //   client -> server: binary frames = terminal input
 //                     text {"type":"resize","cols":120,"rows":40} | {"type":"input","data":"ls\r"}
 //   server -> client: binary frames = terminal output

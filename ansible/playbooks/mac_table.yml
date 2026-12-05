@@ -1,0 +1,146 @@
+---
+# Status: MAC address table – which MAC address a switch has learned on which
+# port and VLAN (the forwarding database), plus the device's ARP table (IP ↔
+# MAC). The backend keeps every sighting with first / last seen (MAC trace).
+# Runs completely on the Symoi host (delegate_to: localhost) with the net-snmp
+# tools and the device's SNMP settings (symo_snmp_confdir, see snmp.yml);
+# nothing connects to the device over SSH.
+#   forwarding table: Q-BRIDGE-MIB dot1qTpFdbPort / dot1qTpFdbStatus (per VLAN;
+#                     FDB id → VLAN via dot1qVlanFdbId), else BRIDGE-MIB
+#                     dot1dTpFdbPort / dot1dTpFdbStatus (no VLAN)
+#   bridge port → ifIndex: dot1dBasePortIfIndex; port name: IF-MIB ifName
+#   ARP: IP-MIB ipNetToMediaPhysAddress (routers / L3 switches / servers)
+# Entries with status "self" (the device's own MACs) or "invalid" and bridge
+# port 0 are left out.
+# Parameters: snmp_timeout, snmp_retries
+# Output: {available, error, error_raw, version, source: q-bridge | bridge | null,
+#          entries: [{mac, vlan, bridge_port, if_index, port, status}],
+#          arp: [{ip, mac, if_index}]}
+- name: MAC address table
+  hosts: all
+  gather_facts: false
+  become: false
+  environment: >-
+    {{ (symo_env | default({})) | combine({'SNMPCONFPATH': symo_snmp_confdir | default('/nonexistent'),
+                                           'SNMP_PERSISTENT_DIR': symo_snmp_confdir | default('/nonexistent'),
+                                           'MIBS': ''}) }}
+  vars:
+    configured: "{{ symo_snmp_confdir is defined and symo_snmp_peer is defined }}"
+    snmp_opts: "{{ ['-m', '', '-On', '-Oq', '-Ot', '-Oe', '-t', snmp_timeout | default(5) | int | string, '-r', snmp_retries | default(1) | int | string] }}"
+    walk_cmd: "{{ ['snmpwalk'] if symo_snmp_version | default('2c') == '1' else ['snmpbulkwalk', '-Cr50'] }}"
+    oid_re: '(?ms)^\.(1\.3\.6\.1\.[0-9.]+) (.*?)(?=\n\.1\.3\.6\.1\.|\n*\Z)'
+    walk_oids:
+      - {name: q_port, oid: '.1.3.6.1.2.1.17.7.1.2.2.1.2'}
+      - {name: q_status, oid: '.1.3.6.1.2.1.17.7.1.2.2.1.3'}
+      - {name: d_port, oid: '.1.3.6.1.2.1.17.4.3.1.2'}
+      - {name: d_status, oid: '.1.3.6.1.2.1.17.4.3.1.3'}
+      - {name: bp_if, oid: '.1.3.6.1.2.1.17.1.4.1.2'}
+      - {name: vlan_fdb, oid: '.1.3.6.1.2.1.17.7.1.4.2.1.3'}
+      - {name: if_name, oid: '.1.3.6.1.2.1.31.1.1.1.1'}
+      # -Ox: MAC addresses always as hex
+      - {name: arp, oid: '.1.3.6.1.2.1.4.22.1.2', extra: ['-Ox']}
+    mac6: '([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)'
+  tasks:
+    - name: Reachability (sysUpTime)
+      ansible.builtin.command:
+        argv: "{{ ['snmpget'] + snmp_opts + [symo_snmp_peer, '.1.3.6.1.2.1.1.3.0'] }}"
+      register: sysget
+      changed_when: false
+      failed_when: false
+      delegate_to: localhost
+      when: configured
+
+    - name: Forwarding, bridge port, VLAN, interface name and ARP tables
+      ansible.builtin.command:
+        argv: "{{ walk_cmd + snmp_opts + (item.extra | default([])) + [symo_snmp_peer, item.oid] }}"
+      loop: "{{ walk_oids }}"
+      loop_control:
+        label: "{{ item.name }}"
+      register: walks
+      changed_when: false
+      failed_when: false
+      delegate_to: localhost
+      when: configured and sysget.rc | default(1) == 0
+
+    - name: Parse
+      ansible.builtin.set_fact:
+        tables: >-
+          {%- set ns = namespace(t={}) -%}
+          {%- for r in walks.results | default([]) -%}
+            {%- set ns.t = ns.t | combine({r.item.name: dict(r.stdout | default('') | regex_findall(oid_re))}) -%}
+          {%- endfor -%}
+          {{ ns.t }}
+
+    - name: Build entries
+      ansible.builtin.set_fact:
+        built: >-
+          {%- macro str(v) -%}{{ v[1:-1] if (v | length >= 2 and v[0] == '"' and v[-1] == '"') else v }}{%- endmacro -%}
+          {%- macro mac(idx) -%}{%- for o in idx.split('.') -%}{{ '%02x' | format(o | int) }}{{ ':' if not loop.last else '' }}{%- endfor -%}{%- endmacro -%}
+          {%- set status_s = {'1': 'other', '2': 'invalid', '3': 'learned', '4': 'self', '5': 'mgmt'} -%}
+          {%- set t = tables -%}
+          {%- set qp = t.q_port | default({}) -%}
+          {%- set qs = t.q_status | default({}) -%}
+          {%- set dp = t.d_port | default({}) -%}
+          {%- set ds = t.d_status | default({}) -%}
+          {%- set bpif = t.bp_if | default({}) -%}
+          {%- set names = t.if_name | default({}) -%}
+          {%- set v = namespace(map={}) -%}
+          {%- for k, fdb in (t.vlan_fdb | default({})).items() -%}
+            {%- set m = k | regex_search('^1\\.3\\.6\\.1\\.2\\.1\\.17\\.7\\.1\\.4\\.2\\.1\\.3\\.[0-9]+\\.([0-9]+)$', '\\1') -%}
+            {%- if m and fdb | regex_search('^[0-9]+$') and fdb not in v.map -%}
+              {%- set v.map = v.map | combine({fdb: m[0] | int}) -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {%- set rows = [] -%}
+          {%- for k, port in qp.items() -%}
+            {%- set m = k | regex_search('^1\\.3\\.6\\.1\\.2\\.1\\.17\\.7\\.1\\.2\\.2\\.1\\.2\\.([0-9]+)\\.' ~ mac6 ~ '$', '\\1', '\\2') -%}
+            {%- if m and port | regex_search('^[0-9]+$') -%}
+              {%- set _ = rows.append({'fdb': m[0], 'idx': m[1], 'port': port | int,
+                                      'status': status_s.get(qs.get('1.3.6.1.2.1.17.7.1.2.2.1.3.' ~ m[0] ~ '.' ~ m[1], ''), 'unknown')}) -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {%- set source = 'q-bridge' if rows else none -%}
+          {%- if not rows -%}
+            {%- for k, port in dp.items() -%}
+              {%- set m = k | regex_search('^1\\.3\\.6\\.1\\.2\\.1\\.17\\.4\\.3\\.1\\.2\\.' ~ mac6 ~ '$', '\\1') -%}
+              {%- if m and port | regex_search('^[0-9]+$') -%}
+                {%- set _ = rows.append({'fdb': none, 'idx': m[0], 'port': port | int,
+                                        'status': status_s.get(ds.get('1.3.6.1.2.1.17.4.3.1.3.' ~ m[0], ''), 'unknown')}) -%}
+              {%- endif -%}
+            {%- endfor -%}
+            {%- set source = 'bridge' if rows else none -%}
+          {%- endif -%}
+          {%- set entries = [] -%}
+          {%- for r in rows if r.port > 0 and r.status not in ['self', 'invalid'] -%}
+            {%- set ifx = bpif.get('1.3.6.1.2.1.17.1.4.1.2.' ~ r.port, '') -%}
+            {%- set ifindex = (ifx | int) if ifx | regex_search('^[0-9]+$') else r.port -%}
+            {%- set name = str(names.get('1.3.6.1.2.1.31.1.1.1.1.' ~ ifindex, '')) -%}
+            {%- set _ = entries.append({'mac': mac(r.idx),
+                                       'vlan': (v.map.get(r.fdb, r.fdb | int)) if r.fdb is not none else none,
+                                       'bridge_port': r.port, 'if_index': ifindex,
+                                       'port': name or ('port ' ~ r.port), 'status': r.status}) -%}
+          {%- endfor -%}
+          {%- set arp = [] -%}
+          {%- for k, hexv in (t.arp | default({})).items() -%}
+            {%- set m = k | regex_search('^1\\.3\\.6\\.1\\.2\\.1\\.4\\.22\\.1\\.2\\.([0-9]+)\\.([0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+)$', '\\1', '\\2') -%}
+            {%- set h = str(hexv) | trim | lower -%}
+            {%- if m and h | regex_search('^([0-9a-f]{2} ){5}[0-9a-f]{2}$') -%}
+              {%- set _ = arp.append({'ip': m[1], 'mac': h.split() | join(':'), 'if_index': m[0] | int}) -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {{ {'source': source, 'entries': entries, 'arp': arp} }}
+
+    - name: Write result
+      ansible.builtin.copy:
+        content: >-
+          {{ {'available': configured and sysget.rc | default(1) == 0,
+              'version': symo_snmp_version | default(none),
+              'error': none if configured else (symo_snmp_problem | default('') or 'SNMP is not configured for this device'),
+              'error_raw': none if (not configured or sysget.rc | default(1) == 0)
+                           else ((sysget.stderr | default('') | trim) or (sysget.msg | default('')) or 'SNMP query failed'),
+              'source': built.source,
+              'entries': built.entries,
+              'arp': built.arp} | to_json }}
+        dest: "{{ output_file }}"
+        mode: "0600"
+      delegate_to: localhost

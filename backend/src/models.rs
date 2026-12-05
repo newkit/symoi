@@ -54,7 +54,7 @@ pub struct ServerRow {
     /// server groups this server belongs to
     pub group_ids: Vec<i64>,
     /// capabilities from the latest os_info result (None = not detected yet);
-    /// for switches `switch`, plus `snmp` when SNMP is configured (SERVER_SELECT)
+    /// for switches `switch`, plus `snmp` when SNMP is configured and `ssh` when a user is set (SERVER_SELECT)
     pub capabilities: Option<Vec<String>>,
     /// `server` or `switch`
     pub device_type: String,
@@ -150,7 +150,8 @@ fn default_auth_method() -> String {
 pub const DEVICE_TYPES: [&str; 2] = ["server", "switch"];
 pub const PLATFORMS: [&str; 5] = ["", "fs_fsos", "lenovo_cnos", "lenovo_enos", "generic"];
 /// Capabilities Symoi derives itself; never stored from input.
-pub const DERIVED_CAPABILITIES: [&str; 2] = ["switch", "snmp"];
+/// `ssh` marks a switch with SSH access (a user name is set).
+pub const DERIVED_CAPABILITIES: [&str; 3] = ["switch", "snmp", "ssh"];
 
 impl ServerInput {
     /// Device type after applying the input to `existing` (None = new device).

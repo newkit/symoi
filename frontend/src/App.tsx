@@ -8,6 +8,7 @@ import { TasksPage } from "./pages/TasksPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { NetAnalysisPage } from "./pages/NetAnalysisPage";
 import { ConsolePage } from "./pages/ConsolePage";
+import { MacTracePage } from "./pages/MacTracePage";
 import { EmptyState } from "./components/ui";
 import { AuthProvider, useCan } from "./components/Auth";
 
@@ -35,6 +36,7 @@ export default function App() {
               <Route path="settings" element={<SettingsPage />} />
               <Route path="console/:id" element={<ConsoleRoute />} />
               <Route path="network-analysis" element={<NetAnalysisRoute />} />
+              <Route path="mac-trace" element={<MacTracePage />} />
               <Route path="*" element={<EmptyState title="Page not found" />} />
             </Route>
           </Routes>

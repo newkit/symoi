@@ -201,14 +201,20 @@ impl Executor {
     }
 
     async fn store_result(&self, server_id: i64, task_id: i64, run_id: i64, kind: TaskKind, data: &Value) -> sqlx::Result<()> {
-        sqlx::query("INSERT INTO results (server_id, task_id, run_id, kind, data) VALUES ($1, $2, $3, $4, $5)")
-            .bind(server_id)
-            .bind(task_id)
-            .bind(run_id)
-            .bind(kind.as_str())
-            .bind(data)
-            .execute(&self.inner.pool)
-            .await?;
+        let collected_at: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+            "INSERT INTO results (server_id, task_id, run_id, kind, data) VALUES ($1, $2, $3, $4, $5) RETURNING collected_at",
+        )
+        .bind(server_id)
+        .bind(task_id)
+        .bind(run_id)
+        .bind(kind.as_str())
+        .bind(data)
+        .fetch_one(&self.inner.pool)
+        .await?;
+        // MAC history: sightings with the run's timestamp
+        if kind == TaskKind::MacTable {
+            crate::macs::record(&self.inner.pool, server_id, collected_at, data).await?;
+        }
         // detected capabilities replace the configured ones
         if kind == TaskKind::OsInfo {
             if let Some(mut caps) = data.get("capabilities").and_then(|c| serde_json::from_value::<Vec<String>>(c.clone()).ok()) {
@@ -397,6 +403,15 @@ impl Executor {
         match self.inner.runner.run_fresh("ping.yml", target, &json!({})).await {
             Ok(o) if o.success => (true, "Connection successful".into()),
             Ok(o) => (false, o.error.unwrap_or_else(|| "connection failed".into())),
+            Err(e) => (false, format!("{e:#}")),
+        }
+    }
+
+    /// SSH login check without Python (switches): raw command, exit code ignored.
+    pub async fn test_ssh_login(&self, target: &Target) -> (bool, String) {
+        match self.inner.runner.run_fresh("ssh_login.yml", target, &json!({})).await {
+            Ok(o) if o.success => (true, "SSH login successful".into()),
+            Ok(o) => (false, o.error.unwrap_or_else(|| "SSH login failed".into())),
             Err(e) => (false, format!("{e:#}")),
         }
     }

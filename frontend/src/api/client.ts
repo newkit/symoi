@@ -2,6 +2,8 @@ import { unknownEndpointMessage } from "../lib/versionCheck";
 import type {
   AuditEntry,
   LogFile,
+  MacHistory,
+  MacTrace,
   Me,
   Role,
   User,
@@ -205,6 +207,8 @@ export const api = {
   putSettings: (b: Settings) => put<Settings>("/settings", b),
 
   // Network analysis (live capture)
+  macTrace: (q: string) => get<MacTrace>(`/mac-trace${buildQuery({ q })}`),
+  macHistory: (serverId: number) => get<MacHistory>(`/servers/${serverId}/mac-history`),
   getSnmpDefaults: () => get<SnmpDefaults>("/settings/snmp"),
   putSnmpDefaults: (community: string) => put<SnmpDefaults>("/settings/snmp", { community }),
   consoleInfo: (serverId: number) => get<ConsoleInfo>(`/console/${serverId}`),

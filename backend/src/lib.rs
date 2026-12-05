@@ -16,6 +16,7 @@ pub mod executor;
 pub mod kinds;
 pub mod llm;
 pub mod logs;
+pub mod macs;
 pub mod models;
 pub mod notify;
 pub mod scheduler;

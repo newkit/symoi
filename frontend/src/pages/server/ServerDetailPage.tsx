@@ -29,8 +29,10 @@ import { tabVisible } from "../../lib/tabs";
 import { DiskHealthTab, ServicesTab } from "./SystemTabs";
 import { VulnerabilitiesTab } from "./VulnerabilitiesTab";
 import { SnmpTab } from "./SnmpTab";
+import { MacTableTab } from "./MacTableTab";
+import { consoleAvailable } from "../../lib/console";
 
-export type TabId = "overview" | "cpu" | "memory" | "io" | "disk" | "disk_io" | "disk_health" | "network" | "net_io" | "os" | "packages" | "updates" | "vulnerabilities" | "snmp" | "services" | "containers" | "vms" | "lxc" | "lvm" | "proxmox" | "pbs" | "firewall" | "web" | "custom" | "logs" | "analysis" | "tasks" | "runs";
+export type TabId = "overview" | "cpu" | "memory" | "io" | "disk" | "disk_io" | "disk_health" | "network" | "net_io" | "os" | "packages" | "updates" | "vulnerabilities" | "snmp" | "macs" | "services" | "containers" | "vms" | "lxc" | "lvm" | "proxmox" | "pbs" | "firewall" | "web" | "custom" | "logs" | "analysis" | "tasks" | "runs";
 
 const TABS: { id: TabId; label: string }[] = [
   { id: "overview", label: "Overview" },
@@ -48,6 +50,7 @@ const TABS: { id: TabId; label: string }[] = [
   { id: "vulnerabilities", label: "Vulnerabilities" },
   { id: "services", label: "Services" },
   { id: "snmp", label: "SNMP" },
+  { id: "macs", label: "MAC table" },
   { id: "containers", label: "Containers" },
   { id: "vms", label: "VMs" },
   { id: "lxc", label: "LXC" },
@@ -279,7 +282,8 @@ export function ServerDetailPage() {
             <div className="text-sm text-zinc-500 dark:text-zinc-400">
               {d.server.device_type === "switch" ? (
                 <>
-                  Switch · {d.server.hostname}
+                  Switch · {d.server.username ? `${d.server.username}@` : ""}{d.server.hostname}
+                  {d.server.username ? ` · SSH` : ""}
                   {d.server.snmp ? ` · SNMP v${d.server.snmp.version}` : ""}
                 </>
               ) : (
@@ -306,7 +310,7 @@ export function ServerDetailPage() {
             {canOperate && !d.mutes.some((m) => m.category === MUTE_ALL) && (
               <MuteMenu label="Mute all alarms" durations={t.mute_durations_seconds} onMute={(s) => void mute(MUTE_ALL, s)} disabled={muting} />
             )}
-            {canOperate && d.server.device_type !== "switch" && (
+            {canOperate && consoleAvailable(d.server) && (
               <Link className="btn-secondary" to={`/console/${serverId}`} target="_blank" rel="noopener" title="Open an ssh / mosh console in a new tab">
                 <SquareTerminal className="size-4" /> Console
               </Link>
@@ -369,6 +373,7 @@ export function ServerDetailPage() {
       {tab === "updates" && <UpdatesTab {...props} />}
       {tab === "vulnerabilities" && <VulnerabilitiesTab {...props} />}
       {tab === "snmp" && <SnmpTab {...props} />}
+      {tab === "macs" && <MacTableTab {...props} />}
       {tab === "services" && <ServicesTab {...props} />}
       {tab === "containers" && <ContainersTab {...props} />}
       {tab === "vms" && <VmsTab {...props} />}

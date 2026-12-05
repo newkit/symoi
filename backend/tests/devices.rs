@@ -13,11 +13,11 @@ use serde_json::{json, Value};
 async fn devices_and_snmp() {
     let Some((app, pool, _)) = setup().await else { return };
 
-    // ---- a switch needs SNMP; SSH login optional ----
+    // ---- a switch needs SSH, SNMP or both ----
     let sw = json!({"name": "sw-core-01", "hostname": "192.0.2.10", "device_type": "switch", "platform": "fs_fsos"});
     let (s, v) = call(&app, "POST", "/api/servers", Some(sw.clone())).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
-    assert!(v["error"].as_str().unwrap().contains("SNMP"), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("SNMP access or both"), "{v}");
     let mut with_snmp = sw.clone();
     with_snmp["snmp"] = json!({"enabled": true, "version": "2c", "community": "fs-ro-secret"});
     let (s, v) = call(&app, "POST", "/api/servers", Some(with_snmp)).await;
@@ -44,6 +44,34 @@ async fn devices_and_snmp() {
         let (s, v) = call(&app, "PUT", &format!("/api/servers/{id}"), Some(b.clone())).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{b} → {v}");
     }
+    // ---- SSH only, SSH + SNMP, neither ----
+    let ssh_sw = json!({"name": "sw-ssh", "hostname": "192.0.2.11", "device_type": "switch", "username": "admin", "password": "sw-pw"});
+    let (s, v) = call(&app, "POST", "/api/servers", Some(ssh_sw.clone())).await;
+    assert_eq!(s, StatusCode::CREATED, "a switch with SSH only: {v}");
+    let ssh_id = v["id"].as_i64().unwrap();
+    assert_eq!((v["capabilities"].clone(), v["snmp"].clone()), (json!(["switch", "ssh"]), Value::Null), "{v}");
+    let (s, v) = call(&app, "POST", "/api/servers", Some(json!({"name": "sw-nopw", "hostname": "192.0.2.12", "device_type": "switch", "username": "admin"}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "SSH with password auth needs a password: {v}");
+    let mut both = ssh_sw.clone();
+    both["snmp"] = json!({"enabled": true, "community": "both-ro"});
+    let (s, v) = call(&app, "PUT", &format!("/api/servers/{ssh_id}"), Some(both)).await;
+    assert_eq!((s, v["capabilities"].clone()), (StatusCode::OK, json!(["switch", "snmp", "ssh"])), "{v}");
+    assert_eq!(v["has_password"], true, "the stored password is kept");
+    let (s, v) = call(&app, "GET", &format!("/api/console/{ssh_id}"), None).await;
+    assert_eq!((s, v["switch"].as_bool(), v["target"].as_str()), (StatusCode::OK, Some(true), Some("admin@192.0.2.11:22")), "{v}");
+    // SSH off again (empty user): SNMP only
+    let mut snmp_only = ssh_sw.clone();
+    snmp_only["username"] = json!("");
+    let (s, v) = call(&app, "PUT", &format!("/api/servers/{ssh_id}"), Some(snmp_only.clone())).await;
+    assert_eq!((s, v["capabilities"].clone()), (StatusCode::OK, json!(["switch", "snmp"])), "{v}");
+    let (s, v) = call(&app, "GET", &format!("/api/console/{ssh_id}"), None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "no console without SSH: {v}");
+    snmp_only["snmp"] = json!({"enabled": false});
+    let (s, v) = call(&app, "PUT", &format!("/api/servers/{ssh_id}"), Some(snmp_only)).await;
+    assert!(s == StatusCode::BAD_REQUEST && v["error"].as_str().unwrap().contains("SSH access"), "neither: {v}");
+    let (s, _) = call(&app, "DELETE", &format!("/api/servers/{ssh_id}"), None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+
     let (s, v) = call(&app, "POST", "/api/servers", Some(json!({"name": "srv", "hostname": "h1", "password": "pw"}))).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "servers still need a user: {v}");
 
@@ -64,7 +92,7 @@ async fn devices_and_snmp() {
 
     // ---- only SNMP tasks run on a switch ----
     let (s, v) = call(&app, "POST", &format!("/api/servers/{id}/run"), None).await;
-    assert_eq!((s, v["queued"].as_i64()), (StatusCode::OK, Some(1)), "only the SNMP task: {v}");
+    assert_eq!((s, v["queued"].as_i64()), (StatusCode::OK, Some(2)), "only the SNMP tasks (snmp, mac_table): {v}");
     let (_, tasks) = call(&app, "GET", "/api/tasks", None).await;
     let task = |k: &str| tasks.as_array().unwrap().iter().find(|t| t["kind"] == k).unwrap().clone();
     assert_eq!((task("snmp")["periodic"].as_bool(), task("snmp")["interval_seconds"].as_i64()), (Some(true), Some(300)));
@@ -113,6 +141,7 @@ async fn devices_and_snmp() {
     let (s, r) = call(&app, "POST", "/api/config/import", Some(json!({"config": imp, "mode": "merge", "dry_run": false}))).await;
     assert_eq!(s, StatusCode::OK, "{r}");
     assert!(r["warnings"].to_string().contains("device 'sw-copy': the SNMP settings lack their secrets"), "{r}");
+    assert!(!r["warnings"].to_string().contains("'sw-copy' uses password authentication"), "no SSH, no password warning: {r}");
     let (_, list) = call(&app, "GET", "/api/servers", None).await;
     let get = |n: &str| list.as_array().unwrap().iter().find(|s| s["name"] == n).unwrap().clone();
     assert_eq!(get("sw-core-01")["snmp"]["auth_password_set"], true, "stored secrets kept");

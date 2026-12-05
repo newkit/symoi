@@ -39,6 +39,7 @@ Host names and addresses in the screenshots are replaced by examples.
 | Status | Vulnerabilities (CVEs) of the installed packages: OSV.dev (Debian/Ubuntu/Proxmox, opt-in), dnf security advisories (Fedora/RHEL), pkg audit (FreeBSD/pfSense/OPNsense) | `vulnerabilities.yml` |
 | Status | Disk health: SMART / NVMe (smartctl), Linux software RAID (`/proc/mdstat`), ZFS pools | `disk_health.yml` |
 | Status | **SNMP** (switches, servers with an SNMP agent): system information, vendor / model, all interfaces with state, speed, MAC, traffic and errors | `snmp.yml` (net-snmp on the Symoi host) |
+| Status | **MAC address table** (SNMP): learned MAC → port / VLAN (Q-BRIDGE-MIB, else BRIDGE-MIB) and the ARP table; kept as MAC history for the MAC trace | `mac_table.yml` (net-snmp on the Symoi host) |
 | Status | LVM: volume groups, physical volumes (missing), logical volumes (state, health), thin pool / snapshot usage | `lvm.yml` |
 | Status | Proxmox VE: quorum, nodes, VMs/containers, storages, last backup jobs (`pvesh`) | `proxmox.yml` |
 | Status | Proxmox Backup Server: datastores (usage, estimated full date), garbage collection, verify/sync/prune jobs, backup groups (age, verification), failed backup tasks | `pbs.yml` |
@@ -495,10 +496,12 @@ are listed with the reason and are not an issue.
 
 ### Devices: switches and SNMP
 
-The *Devices* page lists servers and **switches** (type column and filter). A switch has no
-SSH login: Symoi polls it over **SNMP** from the Symoi host with the net-snmp tools
-(`net-snmp-utils` / `snmp`). In the device dialog choose *Switch (SNMP)*, the platform
-(FS FSOS for the S3900 / S5850, Lenovo CNOS / ENOS, other) and the SNMP access:
+The *Devices* page lists servers and **switches** (type column and filter). A switch is
+reached over **SSH, SNMP or both**: in the device dialog choose *Switch (SSH / SNMP)*, the
+platform (FS FSOS for the S3900 / S5850, Lenovo CNOS / ENOS, other) and switch on
+*Log in over SSH* (port, user, SSH key or password – for the console and the planned
+CLI-based features) and / or *Poll over SNMP*. Symoi polls over **SNMP** from the Symoi host
+with the net-snmp tools (`net-snmp-utils` / `snmp`). The SNMP access:
 
 * **v1 / v2c** with the device's own read-only community, or the **global default community**
   (Settings → SNMP, admins) for all devices without their own;
@@ -515,7 +518,24 @@ every interface (name, alias, admin / operational state, speed, MTU, MAC, traffi
 counters, 64-bit where available). Switches only run SNMP tasks; their page shows the tabs
 *SNMP*, *Tasks* and *Task runs*. No SNMP response makes a switch red; ports listed in the
 task's *Ports that must be up* (`watch_ports`, e.g. uplinks) raise a warning when they are
-down. *Test connection* of a switch sends one SNMP query.
+down. *Test connection* of a switch checks every configured access: an SSH login (a raw
+`show version`, no Python needed; the exit code is ignored) and one SNMP query. Switches
+with SSH get a plain ssh *Console* (no mosh, no root shell).
+
+### MAC history and MAC trace
+
+The *MAC address table (SNMP)* task (every 15 minutes, on devices with SNMP) reads which MAC
+address a switch has learned on which port and VLAN, plus its ARP table (IP ↔ MAC). Symoi keeps
+every sighting with first and last seen (*MAC history retention* in the settings, default 90
+days). The switch page gets a *MAC table* tab (current entries, optionally the ones no longer
+seen, MACs per port, the ARP table).
+
+**Network → MAC trace** (also for viewers) answers "where is this device plugged in?": enter a
+MAC address in any notation (`aa:bb:cc:dd:ee:ff`, `aa-bb-…`, `aabb.ccdd.eeff`), at least 4 hex
+digits of one, or an IPv4 address (looked up in the ARP tables). The result shows where the MAC
+is now – the **access port** is the current port with the fewest MAC addresses, since uplinks
+carry many – where it was before, its IP addresses and, if it belongs to a Symoi device, which
+interface.
 
 ### Vulnerabilities (CVEs)
 

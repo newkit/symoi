@@ -102,7 +102,7 @@ export function ConsolePage() {
             </option>
           </select>
         </label>
-        <Toggle checked={root} onChange={setRoot} disabled={busy} label="Root shell (sudo -i)" />
+        {!i.switch && <Toggle checked={root} onChange={setRoot} disabled={busy} label="Root shell (sudo -i)" />}
         {busy ? (
           <button className="btn-secondary" onClick={disconnect}>
             <Unplug className="size-4" /> Disconnect

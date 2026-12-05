@@ -20,10 +20,11 @@ export const TAB_REQUIRES: Record<string, string[]> = {
   firewall: ["pfsense", "opnsense"],
   web: ["apache", "nginx"],
   snmp: ["snmp"],
+  macs: ["snmp"],
 };
 
 /** The only tabs of a switch (no shell, data over SNMP). */
-export const SWITCH_TABS = ["snmp", "tasks", "runs"];
+export const SWITCH_TABS = ["snmp", "macs", "tasks", "runs"];
 
 /** Task kinds whose data a tab shows (to keep tabs with data before detection). */
 export const TAB_KINDS: Record<string, TaskKind[]> = {
@@ -43,6 +44,7 @@ export const TAB_KINDS: Record<string, TaskKind[]> = {
   firewall: ["pfsense", "opnsense"],
   web: ["webserver"],
   snmp: ["snmp"],
+  macs: ["mac_table"],
 };
 
 /**

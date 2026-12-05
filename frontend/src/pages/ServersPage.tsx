@@ -5,7 +5,7 @@ import { useAuth } from "../components/Auth";
 import { api, errorMessage } from "../api/client";
 import type { AuthMethod, DeviceType, Group, Platform, ProbeResult, Server, ServerInput, SshKey, Task, TaskKindInfo } from "../api/types";
 import { SnmpFields } from "../components/SnmpFields";
-import { PLATFORM_LABELS, type SnmpForm, snmpForm, snmpInput, validateSnmp } from "../lib/snmp";
+import { PLATFORM_LABELS, type SnmpForm, deviceAccessError, snmpAuthLabel, snmpForm, snmpInput, validateSnmp } from "../lib/snmp";
 import { ServerSetupSection } from "../components/ServerSetupSection";
 import { defaultTaskSelection, selectionChanges } from "../lib/serverSetup";
 import { taskAppliesTo } from "../lib/runSelection";
@@ -54,6 +54,8 @@ interface FormState {
   device_type: DeviceType;
   platform: Platform;
   snmp: SnmpForm;
+  /** log in over SSH (always for servers; optional for switches) */
+  ssh: boolean;
 }
 
 function toForm(s: Server | null): FormState {
@@ -61,6 +63,7 @@ function toForm(s: Server | null): FormState {
     device_type: s?.device_type ?? "server",
     platform: s?.platform ?? "",
     snmp: snmpForm(s?.snmp ?? null),
+    ssh: s ? s.device_type !== "switch" || s.username !== "" : true,
     name: s?.name ?? "",
     hostname: s?.hostname ?? "",
     port: String(s?.port ?? 22),
@@ -132,9 +135,10 @@ function ServerFormModal({
 
   const isSwitch = f.device_type === "switch";
   // capabilities the task selection is based on: switches and SNMP are derived
-  const derived = (c: string[] | null) => (c ?? []).filter((x) => x !== "switch" && x !== "snmp");
+  const derived = (c: string[] | null) => (c ?? []).filter((x) => x !== "switch" && x !== "snmp" && x !== "ssh");
+  const sshOn = !isSwitch || f.ssh;
   const selCaps: string[] | null = isSwitch
-    ? ["switch", ...(f.snmp.enabled ? ["snmp"] : [])]
+    ? ["switch", ...(f.snmp.enabled ? ["snmp"] : []), ...(f.ssh ? ["ssh"] : [])]
     : caps === null
       ? null
       : [...derived(caps), ...(f.snmp.enabled ? ["snmp"] : [])];
@@ -152,7 +156,15 @@ function ServerFormModal({
 
   const set = <K extends keyof FormState>(k: K, v: FormState[K]) => setF((x) => ({ ...x, [k]: v }));
   const setType = (t: DeviceType) => {
-    setF((x) => ({ ...x, device_type: t, snmp: t === "switch" ? { ...x.snmp, enabled: true } : x.snmp }));
+    // a new switch starts with SNMP only; SSH can be added
+    setF((x) => ({
+      ...x,
+      device_type: t,
+      snmp: t === "switch" && !server ? { ...x.snmp, enabled: true } : x.snmp,
+      ssh: t === "server" ? true : server ? x.ssh && server.username !== "" : false,
+      // the new-server default "root" is no switch login
+      username: !server && t === "switch" && x.username === "root" ? "admin" : !server && t === "server" && x.username === "admin" ? "root" : x.username,
+    }));
     setSuggest(true);
   };
 
@@ -160,10 +172,10 @@ function ServerFormModal({
     if (!connectionOnly && !f.name.trim()) return "Name is required";
     if (!f.hostname.trim()) return "Hostname is required";
     if (!connectionOnly) {
-      const e = validateSnmp(f.snmp, server?.snmp ?? null, isSwitch);
+      const e = validateSnmp(f.snmp, server?.snmp ?? null) ?? deviceAccessError(isSwitch, f.ssh, f.snmp.enabled);
       if (e) return e;
     }
-    if (isSwitch) return null;
+    if (!sshOn) return null;
     if (!f.username.trim()) return "User is required";
     const port = Number(f.port);
     if (!Number.isInteger(port) || port < 1 || port > 65535) return "Port must be between 1 and 65535";
@@ -198,12 +210,13 @@ function ServerFormModal({
       platform: isSwitch ? f.platform : "",
       snmp: snmpInput(f.snmp),
     };
-    if (isSwitch) {
+    if (isSwitch) body.use_become = false;
+    if (!sshOn) {
+      // no SSH: an empty user switches it off (the stored password is kept)
       body.username = "";
       body.auth_method = "password";
       body.password = null;
       body.ssh_key_id = null;
-      body.use_become = false;
     }
     setSaving(true);
     setError(null);
@@ -306,7 +319,7 @@ function ServerFormModal({
             {(
               [
                 ["server", "Server (SSH / Ansible)", ServerIcon],
-                ["switch", "Switch (SNMP)", Network],
+                ["switch", "Switch (SSH / SNMP)", Network],
               ] as const
             ).map(([t, label, Icon]) => (
               <label
@@ -348,8 +361,17 @@ function ServerFormModal({
             <p className="help">Used by the switch features that need the CLI later; SNMP works on any platform. The SNMP task shows what it recognized.</p>
           </div>
         )}
-        {isSwitch && <SnmpFields f={f.snmp} stored={server?.snmp ?? null} isSwitch defaultSet={snmpDefaultSet} onChange={(v) => set("snmp", v)} />}
-        {!isSwitch && <>
+        {isSwitch && (
+          <div className="sm:col-span-6">
+            <Toggle
+              checked={f.ssh}
+              onChange={(v) => setF((x) => ({ ...x, ssh: v, username: v && !x.username ? "admin" : x.username }))}
+              label="Log in over SSH"
+              help="For the console and the CLI-based switch features. Off: Symoi never logs in to the switch."
+            />
+          </div>
+        )}
+        {sshOn && <>
         <div className="sm:col-span-2">
           <label className="label" htmlFor="s-port">
             SSH port
@@ -422,11 +444,11 @@ function ServerFormModal({
           />
           {server?.has_password && <p className="help">A password is stored. Leave empty to keep the existing password.</p>}
         </div>
-        <div className="space-y-3 sm:col-span-6">
+        {!isSwitch && <div className="space-y-3 sm:col-span-6">
           <Toggle checked={f.use_become} onChange={(v) => set("use_become", v)} label="Use sudo (become) for privileged steps" help="The become password is the login password, if one is set." />
-        </div>
-        <SnmpFields f={f.snmp} stored={server?.snmp ?? null} isSwitch={false} defaultSet={snmpDefaultSet} onChange={(v) => set("snmp", v)} />
+        </div>}
         </>}
+        <SnmpFields f={f.snmp} stored={server?.snmp ?? null} isSwitch={isSwitch} defaultSet={snmpDefaultSet} onChange={(v) => set("snmp", v)} />
         <div className="sm:col-span-6">
           <Toggle checked={f.enabled} onChange={(v) => set("enabled", v)} label="Enabled" help="Disabled devices are not polled." />
         </div>
@@ -630,7 +652,7 @@ export function ServersPage() {
                       </span>
                     </td>
                     <td className="font-mono text-xs">
-                      {s.device_type === "switch" ? (
+                      {s.device_type === "switch" && !s.username ? (
                         <>
                           {s.hostname}
                           {s.snmp && s.snmp.port !== 161 ? `:${s.snmp.port}/udp` : ""}
@@ -656,8 +678,8 @@ export function ServersPage() {
                       )}
                     </td>
                     <td className="text-xs">
-                      {s.device_type === "switch" ? (
-                        <span>{s.snmp?.version === "3" ? `v3 user ${s.snmp.user}` : s.snmp?.community_set ? "own community" : "default community"}</span>
+                      {s.device_type === "switch" && !s.username ? (
+                        <span>{snmpAuthLabel(s)}</span>
                       ) : s.auth_method === "key" ? (
                         <span className="inline-flex items-center gap-1">
                           <KeyRound className="size-3.5" /> {s.ssh_key_id != null ? keyName.get(s.ssh_key_id) ?? `key #${s.ssh_key_id}` : "–"}

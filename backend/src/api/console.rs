@@ -41,10 +41,29 @@ pub struct ConsoleInfo {
     /// the server is configured with sudo (become)
     pub use_become: bool,
     pub idle_timeout_secs: u64,
+    /// a switch: plain ssh only (no mosh, no root shell)
+    pub switch: bool,
+}
+
+/// Why this device cannot get a console session in this mode (None = it can).
+pub fn console_refusal(s: &ServerRow, mode: Mode, root: bool) -> Option<&'static str> {
+    if s.device_type != "switch" {
+        return None;
+    }
+    if s.username.is_empty() {
+        return Some("this switch has no SSH access (set a user in the device dialog)");
+    }
+    if mode == Mode::Mosh || root {
+        return Some("switches only offer a plain ssh console");
+    }
+    None
 }
 
 pub async fn info(State(st): State<AppState>, Path(id): Path<i64>) -> AppResult<Json<ConsoleInfo>> {
     let s = load_server(&st, id).await?;
+    if s.device_type == "switch" && s.username.is_empty() {
+        return Err(AppError::BadRequest("this switch has no SSH access (set a user in the device dialog)".into()));
+    }
     let mosh_remote: Option<bool> = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM jsonb_array_elements(COALESCE(data->'packages', '[]'::jsonb)) p WHERE p->>'name' = 'mosh')
          FROM results WHERE server_id = $1 AND kind = 'packages' ORDER BY collected_at DESC LIMIT 1",
@@ -60,6 +79,7 @@ pub async fn info(State(st): State<AppState>, Path(id): Path<i64>) -> AppResult<
         mosh_remote,
         use_become: s.use_become,
         idle_timeout_secs: console::IDLE_TIMEOUT.as_secs(),
+        switch: s.device_type == "switch",
     }))
 }
 
@@ -94,6 +114,9 @@ pub async fn ws(
     let root = q.root.unwrap_or(false);
     let (cols, rows) = (q.cols.unwrap_or(80).clamp(10, 1000), q.rows.unwrap_or(24).clamp(5, 1000));
     let s = load_server(&st, id).await?;
+    if let Some(why) = console_refusal(&s, mode, root) {
+        return Err(AppError::BadRequest(why.into()));
+    }
     let target = db::target_for(&st.pool, &s).await?;
     let key = match target.private_key.as_deref().filter(|k| !k.is_empty()) {
         Some(k) => Some(console::write_key(k).map_err(anyhow::Error::from)?),
@@ -184,5 +207,42 @@ async fn bridge(mut socket: WebSocket, cmd: &console::ConsoleCommand, cols: u16,
     match code {
         Some(c) if reason == "session ended" => format!("{reason} (exit code {c})"),
         _ => reason,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(device_type: &str, username: &str) -> ServerRow {
+        ServerRow {
+            id: 1,
+            name: "sw".into(),
+            hostname: "192.0.2.1".into(),
+            port: 22,
+            username: username.into(),
+            auth_method: "password".into(),
+            password: Some("pw".into()),
+            ssh_key_id: None,
+            use_become: false,
+            enabled: true,
+            description: String::new(),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+            group_ids: vec![],
+            capabilities: None,
+            device_type: device_type.into(),
+            platform: String::new(),
+            snmp: None,
+        }
+    }
+
+    #[test]
+    fn switches_get_plain_ssh_only() {
+        assert_eq!(console_refusal(&row("server", "root"), Mode::Mosh, true), None);
+        assert_eq!(console_refusal(&row("switch", "admin"), Mode::Ssh, false), None);
+        assert!(console_refusal(&row("switch", ""), Mode::Ssh, false).unwrap().contains("no SSH access"));
+        assert!(console_refusal(&row("switch", "admin"), Mode::Mosh, false).unwrap().contains("plain ssh"));
+        assert!(console_refusal(&row("switch", "admin"), Mode::Ssh, true).unwrap().contains("plain ssh"));
     }
 }

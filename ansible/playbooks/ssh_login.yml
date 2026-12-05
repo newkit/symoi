@@ -1,0 +1,22 @@
+---
+# Login check for devices without Python (switches): "Test connection" of a
+# switch with SSH access. The raw module only needs a working SSH login; the
+# command's exit code is ignored (every switch CLI knows "show version", a
+# Linux shell does not), an authentication or network error still fails.
+- name: Test SSH login
+  hosts: all
+  gather_facts: false
+  become: false
+  tasks:
+    - name: Log in and run one command
+      ansible.builtin.raw: show version
+      register: login
+      changed_when: false
+      failed_when: false
+
+    - name: Write result
+      ansible.builtin.copy:
+        content: "{{ {'login': true, 'rc': login.rc | default(none)} | to_json }}"
+        dest: "{{ output_file }}"
+        mode: "0600"
+      delegate_to: localhost

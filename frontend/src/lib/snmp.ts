@@ -56,8 +56,8 @@ export function snmpForm(v: SnmpView | null, enabledByDefault = false): SnmpForm
 }
 
 /** Same rules as the backend; stored secrets count as set. Null = valid. */
-export function validateSnmp(f: SnmpForm, stored: SnmpView | null, isSwitch: boolean): string | null {
-  if (!f.enabled) return isSwitch ? "A switch needs SNMP access" : null;
+export function validateSnmp(f: SnmpForm, stored: SnmpView | null): string | null {
+  if (!f.enabled) return null;
   const port = Number(f.port);
   if (!Number.isInteger(port) || port < 1 || port > 65535) return "SNMP port must be between 1 and 65535";
   const tok = (s: string, min: number, max: number) => s.length >= min && s.length <= max && TOKEN.test(s);
@@ -80,6 +80,11 @@ export function validateSnmp(f: SnmpForm, stored: SnmpView | null, isSwitch: boo
     if (e) return e;
   }
   return null;
+}
+
+/** A switch is reached over SSH, SNMP or both; servers always use SSH. Null = valid. */
+export function deviceAccessError(isSwitch: boolean, ssh: boolean, snmp: boolean): string | null {
+  return isSwitch && !ssh && !snmp ? "A switch needs SSH access, SNMP access or both" : null;
 }
 
 /** The `snmp` part of the device body: empty secret fields keep the stored ones. */
@@ -147,4 +152,11 @@ export function portCounts(list: SnmpInterface[]): { up: number; down: number; d
     down: list.filter((i) => i.oper !== "up" && i.admin !== "down").length,
     disabled: list.filter((i) => i.admin === "down").length,
   };
+}
+
+/** "v3 user monitor", "own community", "default community" (devices list). */
+export function snmpAuthLabel(s: { snmp: SnmpView | null }): string {
+  if (!s.snmp) return "–";
+  if (s.snmp.version === "3") return `v3 user ${s.snmp.user}`;
+  return s.snmp.community_set ? "own community" : "default community";
 }

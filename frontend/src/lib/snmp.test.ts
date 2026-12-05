@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { SnmpInterface, SnmpView } from "../api/types";
-import { formatOctets, formatSpeed, formatUptime, portCounts, snmpForm, snmpInput, validateSnmp, visibleInterfaces } from "./snmp";
+import { deviceAccessError, formatOctets, formatSpeed, formatUptime, portCounts, snmpAuthLabel, snmpForm, snmpInput, validateSnmp, visibleInterfaces } from "./snmp";
 import { kindSupported } from "./runSelection";
 import { tabVisible } from "./tabs";
 
@@ -19,23 +19,26 @@ describe("SNMP form", () => {
 
   it("validates like the backend", () => {
     const f = { ...snmpForm(null, true), useDefault: false };
-    expect(validateSnmp({ ...f, enabled: false }, null, true)).toMatch(/switch needs SNMP/);
-    expect(validateSnmp({ ...f, enabled: false }, null, false)).toBeNull();
-    expect(validateSnmp({ ...f, port: "0" }, null, true)).toMatch(/port/);
-    expect(validateSnmp(f, null, true)).toMatch(/community string or use the global default/);
-    expect(validateSnmp(f, view(), true)).toBeNull(); // stored community is kept
-    expect(validateSnmp({ ...f, community: "with space" }, null, true)).toMatch(/Community/);
-    expect(validateSnmp({ ...f, community: 'q"uote' }, null, true)).toMatch(/Community/);
-    expect(validateSnmp({ ...f, community: "ro-Str!ng#1" }, null, true)).toBeNull();
-    expect(validateSnmp({ ...f, useDefault: true }, null, true)).toBeNull();
+    expect(validateSnmp({ ...f, enabled: false }, null)).toBeNull();
+    expect(deviceAccessError(true, false, false)).toMatch(/SSH access, SNMP access or both/);
+    expect(deviceAccessError(true, true, false)).toBeNull();
+    expect(deviceAccessError(true, false, true)).toBeNull();
+    expect(deviceAccessError(false, false, false)).toBeNull();
+    expect(validateSnmp({ ...f, port: "0" }, null)).toMatch(/port/);
+    expect(validateSnmp(f, null)).toMatch(/community string or use the global default/);
+    expect(validateSnmp(f, view())).toBeNull(); // stored community is kept
+    expect(validateSnmp({ ...f, community: "with space" }, null)).toMatch(/Community/);
+    expect(validateSnmp({ ...f, community: 'q"uote' }, null)).toMatch(/Community/);
+    expect(validateSnmp({ ...f, community: "ro-Str!ng#1" }, null)).toBeNull();
+    expect(validateSnmp({ ...f, useDefault: true }, null)).toBeNull();
     const v3 = { ...f, version: "3" as const, user: "monitor" };
-    expect(validateSnmp({ ...v3, user: "" }, null, true)).toMatch(/user/);
-    expect(validateSnmp(v3, null, true)).toMatch(/Authentication passphrase is required/);
-    expect(validateSnmp({ ...v3, auth_password: "short" }, null, true)).toMatch(/8–64/);
-    expect(validateSnmp({ ...v3, auth_password: "12345678" }, null, true)).toMatch(/Privacy passphrase is required/);
-    expect(validateSnmp({ ...v3, auth_password: "12345678", priv_password: "87654321" }, null, true)).toBeNull();
-    expect(validateSnmp({ ...v3, level: "authNoPriv", auth_password: "12345678" }, null, true)).toBeNull();
-    expect(validateSnmp(v3, view({ version: "3", auth_password_set: true, priv_password_set: true }), true)).toBeNull();
+    expect(validateSnmp({ ...v3, user: "" }, null)).toMatch(/user/);
+    expect(validateSnmp(v3, null)).toMatch(/Authentication passphrase is required/);
+    expect(validateSnmp({ ...v3, auth_password: "short" }, null)).toMatch(/8–64/);
+    expect(validateSnmp({ ...v3, auth_password: "12345678" }, null)).toMatch(/Privacy passphrase is required/);
+    expect(validateSnmp({ ...v3, auth_password: "12345678", priv_password: "87654321" }, null)).toBeNull();
+    expect(validateSnmp({ ...v3, level: "authNoPriv", auth_password: "12345678" }, null)).toBeNull();
+    expect(validateSnmp(v3, view({ version: "3", auth_password_set: true, priv_password_set: true }))).toBeNull();
   });
 
   it("builds the body: empty secrets keep the stored ones", () => {
@@ -81,5 +84,14 @@ describe("switches", () => {
     expect(["overview", "cpu", "logs", "snmp", "tasks", "runs"].filter((t) => tabVisible(t, sw, none))).toEqual(["snmp", "tasks", "runs"]);
     expect(tabVisible("snmp", ["linux"], none)).toBe(false);
     expect(tabVisible("snmp", ["linux", "snmp"], none)).toBe(true);
+  });
+});
+
+describe("snmpAuthLabel", () => {
+  it("names the SNMP credential of a device", () => {
+    expect(snmpAuthLabel({ snmp: null })).toBe("–");
+    expect(snmpAuthLabel({ snmp: view() })).toBe("own community");
+    expect(snmpAuthLabel({ snmp: view({ version: "1", community_set: false }) })).toBe("default community");
+    expect(snmpAuthLabel({ snmp: view({ version: "3", user: "monitor" }) })).toBe("v3 user monitor");
   });
 });

@@ -7,6 +7,7 @@ export const DEFAULT_SETTINGS: Settings = {
   default_interval_seconds: 600,
   stale_after_seconds: 1800,
   retention_days: 30,
+  mac_retention_days: 90,
   cpu_load_warn: 1.0,
   cpu_load_crit: 2.0,
   memory_warn: 85,

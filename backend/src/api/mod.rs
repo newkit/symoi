@@ -6,6 +6,7 @@ mod console;
 mod data;
 mod groups;
 mod keys;
+mod macs;
 mod mutes;
 mod net_analysis;
 mod notifications;
@@ -97,6 +98,8 @@ pub fn api_router(state: AppState) -> Router<AppState> {
         .route("/servers/{id}/packages", get(data::packages))
         .route("/servers/{id}/logs", get(data::server_logs))
         .route("/logs/{id}", get(data::log_file))
+        .route("/servers/{id}/mac-history", get(macs::history))
+        .route("/mac-trace", get(macs::trace))
         // tasks
         .route("/task-kinds", get(tasks::kinds))
         .route("/task-kinds/{kind}/playbook", get(tasks::playbook))

@@ -72,6 +72,13 @@ test.describe("viewer", () => {
     await expect(page.getByRole("heading", { name: "Devices", exact: true })).toBeVisible();
     await expect(page.getByRole("button", { name: "Add device" })).toHaveCount(0);
     await expect(page.getByRole("link", { name: "Network Analysis" })).toHaveCount(0);
+    // the MAC trace is for viewers too
+    await page.getByRole("link", { name: "MAC trace" }).click();
+    await expect(page.getByRole("heading", { name: "MAC trace" })).toBeVisible();
+    await page.getByLabel("MAC or IP address").fill("02:ff:ff:ff:ff:01");
+    await page.getByRole("button", { name: "Trace" }).click();
+    await expect(page.getByTestId("mac-location")).toContainText("Never seen by any device.");
+    await page.goto("/servers");
     if (servers.length) {
       await page.goto(`/servers/${servers[0].id}`);
       await expect(page.getByRole("heading", { name: servers[0].name })).toBeVisible();

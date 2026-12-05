@@ -1837,3 +1837,120 @@ async fn run_kind_on(kind: TaskKind, target: &Target, params: Value) -> (Outcome
     let v = kind.normalize_output(o.result.clone().unwrap()).unwrap();
     (o, v)
 }
+
+/// "Test connection" of a switch with SSH: the raw login check works without
+/// Python and ignores the exit code ("show version" is no Linux command);
+/// a wrong password fails. Local runs use the local connection; the real SSH
+/// login runs against SYMO_TEST_TARGET.
+#[tokio::test]
+async fn ssh_login_playbook() {
+    if !ansible_available() {
+        return;
+    }
+    let o = runner().run("ssh_login.yml", &Target::local(), &json!({})).await.unwrap();
+    assert!(o.success, "{:?}\n{}", o.error, o.output);
+    let r = o.result.unwrap();
+    assert_eq!(r["login"], true);
+    assert_ne!(r["rc"], 0, "unknown command, still a successful login: {r}");
+    let Ok(spec) = std::env::var("SYMO_TEST_TARGET") else {
+        eprintln!("SYMO_TEST_TARGET not set – skipping the SSH part");
+        return;
+    };
+    let parts: Vec<&str> = spec.splitn(4, ':').collect();
+    let target = |password: &str| Target {
+        host: parts[0].into(),
+        port: parts[1].parse().unwrap(),
+        user: parts[2].into(),
+        password: Some(password.into()),
+        private_key: None,
+        use_become: false,
+        become_password: None,
+        connection: None,
+        snmp: None,
+    };
+    let o = runner().run_fresh("ssh_login.yml", &target(parts[3]), &json!({})).await.unwrap();
+    assert!(o.success, "{:?}\n{}", o.error, o.output);
+    let o = runner().run_fresh("ssh_login.yml", &target("wrong-password"), &json!({})).await.unwrap();
+    assert!(!o.success, "a wrong password fails the login check");
+}
+
+// ---------------- MAC address table ----------------
+
+/// Runs mac_table.yml with the stub net-snmp tools; `fdb` selects the
+/// forwarding tables the stub serves (q / bridge / none).
+async fn mac_stub_run(target: &Target, fdb: &str) -> (MacTableData, String) {
+    let stubs = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../testenv/stubs/snmp");
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let mut p = TaskKind::MacTable.sanitize_params(&json!({})).unwrap();
+    p.as_object_mut().unwrap().insert(
+        "symo_env".into(),
+        json!({"PATH": format!("{}:{}", stubs.display(), std::env::var("PATH").unwrap()), "SNMP_STUB_LOG": log.path(), "SNMP_STUB_FDB": fdb}),
+    );
+    let o = runner().run("mac_table.yml", target, &p).await.unwrap();
+    assert!(o.success, "{:?}\n{}", o.error, o.output);
+    let d = serde_json::from_value(TaskKind::MacTable.normalize_output(o.result.unwrap()).unwrap()).unwrap();
+    (d, std::fs::read_to_string(log.path()).unwrap())
+}
+
+#[tokio::test]
+async fn mac_table_playbook_q_bridge() {
+    if !ansible_available() {
+        return;
+    }
+    let t = snmp_target(snmp_v2(Some("fs-ro"), 161), "192.0.2.10", None);
+    let (d, log) = mac_stub_run(&t, "q").await;
+    assert!(d.available, "{:?}", d.error);
+    assert_eq!(d.source.as_deref(), Some("q-bridge"));
+    let rows: Vec<_> = d.entries.iter().map(|e| (e.mac.as_str(), e.vlan, e.port.as_str(), e.if_index, e.status.as_str())).collect();
+    assert_eq!(rows, [
+        ("00:1b:21:aa:bb:01", Some(1), "eth-0-1", 1, "learned"),
+        ("00:1b:21:aa:bb:02", Some(100), "eth-0-2", 2, "learned"),   // FDB 2 → VLAN 100 (dot1qVlanFdbId)
+        ("00:1b:21:aa:bb:03", Some(1), "port 7", 7, "learned"),      // no ifIndex / ifName for bridge port 7
+        ("52:54:00:00:00:01", Some(1), "eth-0-49", 49, "learned"),
+        ("52:54:00:00:00:02", Some(1), "eth-0-49", 49, "learned"),
+        ("52:54:00:00:00:03", Some(1), "eth-0-49", 49, "learned"),
+    ], "own MAC (self, port 0) and multicast left out");
+    let arp: Vec<_> = d.arp.iter().map(|a| (a.ip.as_str(), a.mac.as_str(), a.if_index)).collect();
+    assert_eq!(arp, [("10.0.1.21", "00:1b:21:aa:bb:01", 100), ("10.0.1.22", "00:1b:21:aa:bb:02", 100)], "broadcast left out");
+    assert!(log.contains("-Ox udp:192.0.2.10:161 .1.3.6.1.2.1.4.22.1.2"), "ARP as hex: {log}");
+    assert!(!log.contains("fs-ro"), "community on a command line: {log}");
+}
+
+#[tokio::test]
+async fn mac_table_playbook_bridge_fallback_and_errors() {
+    if !ansible_available() {
+        return;
+    }
+    let t = snmp_target(snmp_v2(Some("fs-ro"), 161), "192.0.2.10", None);
+    let (d, _) = mac_stub_run(&t, "bridge").await;
+    assert_eq!(d.source.as_deref(), Some("bridge"));
+    let rows: Vec<_> = d.entries.iter().map(|e| (e.mac.as_str(), e.vlan, e.port.as_str())).collect();
+    assert_eq!(rows, [("00:1b:21:aa:bb:01", None, "eth-0-1"), ("00:1b:21:aa:bb:09", None, "eth-0-2")]);
+    // no forwarding table over SNMP (e.g. a server): available, but empty
+    let (d, _) = mac_stub_run(&t, "none").await;
+    assert!(d.available && d.source.is_none() && d.entries.is_empty() && d.arp.len() == 2, "{d:?}");
+    // no answer
+    let (d, _) = mac_stub_run(&snmp_target(snmp_v2(Some("wrong"), 161), "192.0.2.10", None), "q").await;
+    assert!(!d.available && d.error.as_deref().unwrap().starts_with("no SNMP response"), "{:?}", d.error);
+    // not configured
+    let o = runner().run("mac_table.yml", &Target::local(), &json!({})).await.unwrap();
+    let d: MacTableData = serde_json::from_value(TaskKind::MacTable.normalize_output(o.result.unwrap()).unwrap()).unwrap();
+    assert_eq!(d.error.as_deref(), Some("SNMP is not configured for this device"));
+}
+
+/// The real agent of the test target serves a fake forwarding table
+/// (testenv/fake-bridge.py) and its own ARP table.
+#[tokio::test]
+async fn mac_table_playbook_real_agent() {
+    let Ok(spec) = std::env::var("SYMO_TEST_SNMP") else { return };
+    if !ansible_available() {
+        return;
+    }
+    let (host, port) = spec.rsplit_once(':').unwrap();
+    let t = snmp_target(snmp_v2(Some("symoi-test"), port.parse().unwrap()), host, None);
+    let (_, v) = run_kind_on(TaskKind::MacTable, &t, json!({})).await;
+    let d: MacTableData = serde_json::from_value(v).unwrap();
+    assert!(d.available && d.source.as_deref() == Some("q-bridge"), "{d:?}");
+    let rows: Vec<_> = d.entries.iter().map(|e| (e.mac.as_str(), e.vlan, e.port.as_str())).collect();
+    assert_eq!(rows, [("02:00:00:00:00:01", Some(10), "lo"), ("02:00:00:00:00:02", Some(10), "port 2"), ("02:00:00:00:00:03", Some(20), "port 2")]);
+}

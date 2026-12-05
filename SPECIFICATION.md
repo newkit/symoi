@@ -409,7 +409,7 @@ Status per plan:
 | [12.8 Plugins: switch features on and off](#128-plugins-switch-features-on-and-off) | planned |
 | [12.2 CVE check with a saved severity filter](#122-cve-check-with-a-saved-severity-filter) | done (0.0.41) |
 | [12.3 Console button (ssh / mosh)](#123-console-button-ssh--mosh) | done (0.0.42) |
-| [12.4 Network devices, LLDP topology, SNMP, MAC trace](#124-network-devices-and-lldp-topology) | planned – open questions 1, 3, 4 |
+| [12.4 Network devices, LLDP topology, SNMP, MAC trace](#124-network-devices-and-lldp-topology) | planned – open questions 1, 4 |
 
 ### 12.1 User accounts, login and roles
 
@@ -605,13 +605,26 @@ vendors and models.
   - PoE budget almost used
   - CPU or memory above the thresholds
 
-**Topology discovery**
-- Task `net_topology` (manual or periodic), started on one or more **seed
-  switches**.
+**Topology discovery mode**
+- Discovery is its own **mode**, not only a periodic task: *Network →
+  Topology → Discover* opens the discovery dialog. A run in this mode crawls
+  the network from seed switches, shows the progress live (devices queried,
+  found, skipped, failed) and ends with a discovery report. The same run can
+  be saved as a periodic `net_topology` task with the same settings.
+- **Settings of the dialog** (stored per run and in the report; they are the
+  `net_topology` parameters, described as OptionSpecs per § 12.7):
+  | Option | Type | Default | Meaning |
+  |---|---|---|---|
+  | `seeds` | device list | – (required) | managed switches the crawl starts from |
+  | `lldp_mode` | choice `report` / `temporary` / `permanent` | – (asked every run) | see *LLDP is required* below |
+  | `auto_add` | flag | off | **add discovered LLDP hosts automatically** as devices |
+  | `max_depth` | integer 1–10 | 5 | hops away from the seeds |
+  | `allowed_networks` | CIDR list | the seeds' management networks | only addresses inside are contacted |
+  | `timeout` | seconds 5–120 | 30 | per device |
 - **LLDP is required (decided):** the topology needs LLDP on the switches.
-  The UI says so before a discovery starts (run dialog of `net_topology`
-  and the empty Topology page: "Topology discovery needs LLDP on the
-  switches. Symoi can enable it for you."). The user decides:
+  The dialog says so before a discovery starts (also the empty Topology page:
+  "Topology discovery needs LLDP on the switches. Symoi can enable it for
+  you."). The user decides:
   - **report only** – nothing is changed; switches without LLDP are listed
     as "LLDP off" (warning) and have no links
   - **enable temporarily** – LLDP is turned on in the running config only;
@@ -620,29 +633,34 @@ vendors and models.
     saved to the startup config (`write memory` / `copy running-config
     startup-config` per platform)
 
-  Parameter `lldp_mode` = `report` | `temporary` | `permanent` (no default:
-  the run dialog asks every time). It is done through the platform's
-  `lldp_enable.yml`; every change (device, command, mode) is listed in the
-  result and the audit log. Enabling happens globally and on the ports that
-  are up.
+  It is done through the platform's `lldp_enable.yml`; every change (device,
+  command, mode) is listed in the report and the audit log. Enabling happens
+  globally and on the ports that are up.
 - **Crawl:** for each LLDP neighbor that has a management address and a
   supported platform (recognized from its system description), Symoi tries
   to log in **with the credentials of the device it was found on**. If that
   works, the neighbor's LLDP neighbors are queried in turn.
   - This stays native Ansible: one play per hop, with neighbors added via
     `add_host`.
-  - Limits:
-    - `max_depth` (default 5)
-    - `allowed_networks` (CIDR list; only addresses inside are contacted)
-    - a timeout per device
-  - Nothing outside the allowed networks is contacted.
-- **New devices found:** listed as *discovered* in the result, with platform
-  and the credential that worked.
-  - Option `auto_add` (default off): add them as devices directly. Otherwise
-    Devices → *Discovered* offers one click to add each one.
-  - Neighbors that are not supported or could not be logged in to (servers,
-    phones, access points, unknown vendors) stay in the graph as **unmanaged
-    nodes** with their LLDP information.
+  - `max_depth`, `allowed_networks` and `timeout` (table above) limit it;
+    nothing outside the allowed networks is contacted.
+- **Discovered LLDP hosts (decided: selectable flag `auto_add`):**
+  - **`auto_add` on:** every discovered host Symoi could log in to is added
+    as a device right away: name = LLDP system name (made unique), address =
+    LLDP management address, `device_type` / `platform` from the system
+    description, the credential that worked, and the default tasks of its
+    type. They are put into the server group *Discovered* so they are easy
+    to review, and each addition is listed in the report and the audit log
+    (`device_discovered_added`). Hosts already known (same management
+    address or chassis id) are never added twice.
+  - **`auto_add` off (default):** they are only listed in the report and
+    under Devices → *Discovered*, with one click to add each one (or all).
+  - Hosts that could not be logged in to (servers without lldpd, phones,
+    access points, unknown vendors) are never added automatically; they
+    stay in the graph as **unmanaged nodes** with their LLDP information and
+    can be added by hand with credentials.
+  - Periodic runs with `auto_add` add new hosts as they appear; removed
+    hosts are not deleted automatically (they show as *not seen since …*).
 - **Servers in the graph:** servers with `lldpd` (`lldpctl -f json`, a small
   server task) report their own side. This links servers to switch ports.
   Otherwise they are matched by the system name or address the switch sees.
@@ -654,7 +672,9 @@ vendors and models.
   labelled with the ports on both sides plus speed. Links seen from only
   one side are dashed.
 - **Nodes:** devices colored by status, with a type icon (switch, server,
-  AP, unmanaged). Clicking a node opens the device page.
+  AP, unmanaged). Clicking a node opens the device page. Devices added by
+  `auto_add` carry a *discovered* badge until an admin reviews them;
+  unmanaged nodes offer *Add as device*.
 - **Interaction:** zoom and pan, automatic layered layout (elkjs, or
   cytoscape.js with a hierarchical layout). Positions can be dragged and
   are saved. Filter by group, highlight a device's neighbors, search, and
@@ -664,7 +684,9 @@ vendors and models.
 - **Access:**
   - viewers see the graph
   - operators run the discovery (it may change the LLDP configuration)
-  - admins add discovered devices
+  - admins add discovered devices; the `auto_add` flag creates devices, so
+    only admins can turn it on (for operators it is shown but disabled, and
+    the API refuses it)
 
 **Wi-Fi access points (prepared, later)**
 - device type `access_point`
@@ -763,7 +785,8 @@ to the CLI).
      parsers.
 2. ~~LLDP enabling~~ – decided: the user chooses report / temporary /
    permanent per run (see above).
-3. Add discovered devices automatically, or only propose them?
+3. ~~Add discovered devices automatically~~ – decided: a selectable flag
+   `auto_add` in the topology discovery mode (default off; see above).
 4. ~~SNMP~~ – decided: SNMP is an option per device. Which version and
    credentials (v2c community / v3 user) are used in the network?
 

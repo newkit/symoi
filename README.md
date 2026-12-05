@@ -3,6 +3,23 @@
 Monitors a fleet of Linux servers (and FreeBSD-based firewalls like pfSense / OPNsense) over SSH using **Ansible** and shows the result
 in a web UI with a green / yellow / red status per server.
 
+![Status page: every server with its color and open issues](docs/screenshots/01-status.png)
+
+<details>
+<summary>More screenshots</summary>
+
+| | |
+|---|---|
+| ![Server page with issues, mute and console buttons](docs/screenshots/02-server-overview.png) | ![Vulnerabilities (CVEs) with severity filter](docs/screenshots/03-vulnerabilities.png) |
+| Server page: issues, mute, console, run tasks | Vulnerabilities (CVEs) with a saved severity filter |
+| ![Failed systemd units](docs/screenshots/04-services.png) | ![Tasks with targets, schedule and last run](docs/screenshots/05-tasks.png) |
+| Systemd services | Tasks: targets, schedule, last run |
+| ![Notification channels and delivery log](docs/screenshots/06-settings-notifications.png) | ![ssh console in the browser](docs/screenshots/07-console.png) |
+| Notifications and delivery log | Console (ssh / mosh in the browser) |
+
+Host names and addresses in the screenshots are replaced by examples.
+</details>
+
 | Area   | Collected data | Playbook |
 |--------|----------------|----------|
 | Health | CPU load (load avg / CPU count) | `cpu.yml` |

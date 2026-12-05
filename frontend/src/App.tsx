@@ -7,12 +7,18 @@ import { ServersPage } from "./pages/ServersPage";
 import { TasksPage } from "./pages/TasksPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { NetAnalysisPage } from "./pages/NetAnalysisPage";
+import { ConsolePage } from "./pages/ConsolePage";
 import { EmptyState } from "./components/ui";
 import { AuthProvider, useCan } from "./components/Auth";
 
 /** Packet capture needs at least the operator role. */
 function NetAnalysisRoute() {
   return useCan("operator") ? <NetAnalysisPage /> : <EmptyState title="Network analysis needs the operator role" />;
+}
+
+/** The console needs at least the operator role. */
+function ConsoleRoute() {
+  return useCan("operator") ? <ConsolePage /> : <EmptyState title="The console needs the operator role" />;
 }
 
 export default function App() {
@@ -27,6 +33,7 @@ export default function App() {
               <Route path="servers/:id" element={<ServerDetailPage />} />
               <Route path="tasks" element={<TasksPage />} />
               <Route path="settings" element={<SettingsPage />} />
+              <Route path="console/:id" element={<ConsoleRoute />} />
               <Route path="network-analysis" element={<NetAnalysisRoute />} />
               <Route path="*" element={<EmptyState title="Page not found" />} />
             </Route>

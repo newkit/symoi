@@ -49,6 +49,16 @@ selectable interfaces (shown with their configured subnets) and colored output. 
 are detected with `ip -o addr show` (Linux) or `ifconfig -a` (BSD: pfSense, OPNsense, …).
 Changing the filter, interface or tool of a running capture restarts it automatically.
 
+**Console** (button on a server's page, operators and admins) opens an interactive shell on
+the server in a new browser tab: xterm.js talks over a WebSocket to an `ssh` (or `mosh`)
+process the backend starts in a pseudo terminal. It uses the server's stored credentials –
+the SSH key in a private temporary file, or the password through `sshpass -e` (environment,
+never the command line) – and the configured host key checking. *Root shell* runs `sudo -i`
+after the login. mosh can be chosen when it is installed on the Symoi host and the package
+inventory of the server does not lack it (it needs UDP 60000–61000). Every session is
+written to the audit log (opened / closed, with the reason and duration); sessions close
+after 30 minutes without input, and at most 32 run at the same time.
+
 ### Network Analysis – time synchronization
 
 Every output line carries exactly **one absolute timestamp**: the packet's capture time on
@@ -152,7 +162,7 @@ task per kind is created (all servers, periodic; packages / updates / OS info / 
 
 * Rust ≥ 1.80, Node ≥ 20, PostgreSQL ≥ 13
 * `ansible-core` (`ansible-playbook` in `PATH`), `ssh`, `ssh-keygen`, and `sshpass` for
-  password authentication
+  password authentication; optional `mosh` for the console
 * Monitored servers: SSH + Python 3 (standard for Ansible). Optional `sudo` (enable
   "use sudo" on the server to read root-only logs such as `/var/log/messages`).
 
@@ -694,6 +704,9 @@ same stubs (put on `PATH` through the test-only `symo_env` variable).
   permissions per role are one table in `backend/src/auth.rs` (a test makes sure every route is
   listed). Changing requests need a JSON body or the `X-Symoi` header (CSRF protection).
   Passwords are stored as argon2id hashes, sessions as SHA-256 hashes of the cookie token.
+* The **console** gives operators an interactive shell with the server's stored login (and
+  `sudo -i` if allowed there). The WebSocket only accepts requests whose `Origin` matches the
+  host (no cross-site use of the session cookie); sessions are audited and time out when idle.
 * The **configuration export** includes all secrets by default – admins only.
 * **Own playbooks** (`backend.custom_playbooks`, default `true`): admins can store any
   playbook and so run any command on the monitored servers (with sudo if enabled)

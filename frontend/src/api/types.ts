@@ -696,3 +696,13 @@ export interface NotificationLogEntry {
   event: "problem" | "recovery" | "reminder" | "test"; title: string; ok: boolean; error: string | null;
 }
 export interface AuditEntry { id: number; at: string; username: string | null; ip: string | null; action: string; detail: string }
+
+/** GET /api/console/{id} */
+export interface ConsoleInfo {
+  server_id: number; name: string; target: string;
+  /** mosh installed on the Symoi host */
+  mosh_local: boolean;
+  /** mosh installed on the server (latest package inventory; null = unknown) */
+  mosh_remote: boolean | null;
+  use_become: boolean; idle_timeout_secs: number;
+}

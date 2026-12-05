@@ -620,6 +620,30 @@ export interface Settings {
 // PUT /api/settings body Settings -> Settings
 ```
 
+## Console (ssh / mosh in the browser)
+
+Operators and admins. The WebSocket bridges a pseudo terminal running `ssh` or
+`mosh` with the server's stored credentials. Requests with an `Origin` header whose
+host differs from `Host` / `X-Forwarded-Host` are refused (403). Opening and closing
+are audited (`console_opened`, `console_closed`). Idle timeout 30 minutes, at most
+32 sessions (409 when exceeded).
+
+```ts
+export interface ConsoleInfo {
+  server_id: number; name: string; target: string;   // "user@host:port"
+  mosh_local: boolean;                               // mosh installed on the Symoi host
+  mosh_remote: boolean | null;                       // mosh in the server's package inventory (null = unknown)
+  use_become: boolean; idle_timeout_secs: number;
+}
+// GET /api/console/:id -> ConsoleInfo
+// GET /api/console/:id/ws?mode=ssh|mosh&root=true|false&cols=80&rows=24   (WebSocket upgrade)
+//   400 bad mode / mosh missing on the host / unsafe host or user name, 404 unknown server
+//   client -> server: binary frames = terminal input
+//                     text {"type":"resize","cols":120,"rows":40} | {"type":"input","data":"ls\r"}
+//   server -> client: binary frames = terminal output
+//                     text {"type":"exit","code":0|null} (then close) | {"type":"error","message":"..."}
+```
+
 ## Network analysis (live capture)
 
 Runs tshark (Wireshark's CLI) or tcpdump on one or more of the defined

@@ -9,6 +9,7 @@ pub mod api;
 pub mod auth;
 pub mod capture;
 pub mod config;
+pub mod console;
 pub mod db;
 pub mod error;
 pub mod executor;

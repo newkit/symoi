@@ -408,7 +408,7 @@ Status per plan:
 | [12.7 Generic task options and run targets](#127-generic-task-options-and-run-targets) | planned |
 | [12.8 Plugins: switch features on and off](#128-plugins-switch-features-on-and-off) | planned |
 | [12.2 CVE check with a saved severity filter](#122-cve-check-with-a-saved-severity-filter) | done (0.0.41) |
-| [12.3 Console button (ssh / mosh)](#123-console-button-ssh--mosh) | planned – needs 12.1 |
+| [12.3 Console button (ssh / mosh)](#123-console-button-ssh--mosh) | done (0.0.42) |
 | [12.4 Network devices, LLDP topology, SNMP, MAC trace](#124-network-devices-and-lldp-topology) | planned – open questions 1, 3, 4 |
 
 ### 12.1 User accounts, login and roles
@@ -497,7 +497,11 @@ New task kind `vulnerabilities`, one native playbook.
 
 ### 12.3 Console button (ssh / mosh)
 
-Needs 12.1.
+Done in 0.0.42 (`console.rs`, `api/console.rs`, `ConsolePage.tsx`). Details
+beyond the plan: the WebSocket checks the `Origin` against the host; at most
+32 sessions at once; idle timeout 30 minutes; the session's SSH key lives in
+a 0700 temporary directory; host and user names are checked so they cannot
+become ssh options. The console opens in a new browser tab.
 
 - **What:** a *Console* button on every server opens a terminal in the
   browser (xterm.js ↔ WebSocket ↔ backend pty running `ssh` or `mosh`).

@@ -77,6 +77,9 @@ test.describe("viewer", () => {
       await expect(page.getByRole("heading", { name: servers[0].name })).toBeVisible();
       await expect(page.getByRole("button", { name: /Run tasks/ })).toHaveCount(0);
       await expect(page.getByRole("link", { name: "Edit" })).toHaveCount(0);
+      await expect(page.getByRole("link", { name: "Console" })).toHaveCount(0);
+      await page.goto(`/console/${servers[0].id}`);
+      await expect(page.getByText("The console needs the operator role")).toBeVisible();
     }
     await page.goto("/settings");
     await expect(page.getByRole("heading", { name: "Settings", exact: true })).toBeVisible();

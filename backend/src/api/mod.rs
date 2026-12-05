@@ -2,6 +2,7 @@
 
 mod auth;
 mod config;
+mod console;
 mod data;
 mod groups;
 mod keys;
@@ -126,6 +127,9 @@ pub fn api_router(state: AppState) -> Router<AppState> {
         .route("/net-analysis/stop", post(net_analysis::stop))
         .route("/net-analysis/state", get(net_analysis::state))
         .route("/net-analysis/stream", get(net_analysis::stream))
+        // browser console (ssh / mosh over a WebSocket)
+        .route("/console/{id}", get(console::info))
+        .route("/console/{id}/ws", get(console::ws))
         .route_layer(middleware::from_fn_with_state(state, auth::require_auth))
         .fallback(api_not_found)
 }

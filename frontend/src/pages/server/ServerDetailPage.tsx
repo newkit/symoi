@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
-import { ArrowLeft, Pencil, RefreshCw } from "lucide-react";
+import { ArrowLeft, Pencil, RefreshCw, SquareTerminal } from "lucide-react";
 import { api, errorMessage } from "../../api/client";
 import type { BackupCoverageData, CpuData, DiskData, PbsData, LvmData, IoPressureData, MemoryData, Mute, MuteCategory, NetworkData, OsInfoData, ServerStatusDetail, Settings, StatusColor, UpdatesData } from "../../api/types";
 import { ActiveMutes, MuteMenu, UnmuteButton } from "../../components/Mute";
@@ -293,6 +293,11 @@ export function ServerDetailPage() {
             )}
             {canOperate && !d.mutes.some((m) => m.category === MUTE_ALL) && (
               <MuteMenu label="Mute all alarms" durations={t.mute_durations_seconds} onMute={(s) => void mute(MUTE_ALL, s)} disabled={muting} />
+            )}
+            {canOperate && (
+              <Link className="btn-secondary" to={`/console/${serverId}`} target="_blank" rel="noopener" title="Open an ssh / mosh console in a new tab">
+                <SquareTerminal className="size-4" /> Console
+              </Link>
             )}
             {canOperate && (
               <RunTasksMenu target={{ type: "server", server: d.server }} onQueued={() => window.setTimeout(() => void res.reload(), 3000)} />

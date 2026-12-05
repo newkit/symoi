@@ -122,6 +122,8 @@ async fn auth_end_to_end() {
         ("POST", format!("/api/tasks/{ping}/run"), Some(json!({"server_id": sid})), StatusCode::FORBIDDEN, StatusCode::OK),
         ("POST", "/api/mutes".into(), Some(json!({"server_id": sid, "category": "updates", "duration_seconds": 300})), StatusCode::FORBIDDEN, StatusCode::CREATED),
         ("GET", "/api/net-analysis/state".into(), None, StatusCode::FORBIDDEN, StatusCode::OK),
+        ("GET", format!("/api/console/{sid}"), None, StatusCode::FORBIDDEN, StatusCode::OK),
+        ("GET", format!("/api/console/{sid}/ws"), None, StatusCode::FORBIDDEN, StatusCode::BAD_REQUEST),
         ("POST", "/api/servers".into(), Some(json!({"name": "r2", "hostname": "h"})), StatusCode::FORBIDDEN, StatusCode::FORBIDDEN),
         ("PUT", "/api/settings".into(), Some(json!({})), StatusCode::FORBIDDEN, StatusCode::FORBIDDEN),
         ("GET", "/api/ssh-keys".into(), None, StatusCode::FORBIDDEN, StatusCode::FORBIDDEN),

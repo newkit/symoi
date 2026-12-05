@@ -392,6 +392,7 @@ mod tests {
             ("GET /runs", "viewer"), ("GET /runs/{id}", "viewer"), ("GET /status", "viewer"),
             ("GET /settings", "viewer"), ("PUT /settings", "admin"),
             ("GET /config/export", "admin"), ("POST /config/import", "admin"),
+            ("GET /console/{id}", "operator"), ("GET /console/{id}/ws", "operator"),
             ("GET /settings/llm", "admin"), ("PUT /settings/llm", "admin"),
             ("POST /settings/llm/test", "admin"), ("POST /settings/llm/models", "admin"),
             ("GET /net-analysis/prefs", "operator"), ("PUT /net-analysis/prefs/{id}", "operator"),

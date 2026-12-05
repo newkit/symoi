@@ -115,3 +115,8 @@ pub async fn call_full(
     (status, headers, v)
 }
 
+
+/// Session cookie of the admin of `setup`.
+pub fn admin_cookie() -> String {
+    ADMIN_COOKIE.lock().unwrap().clone().expect("setup() ran")
+}

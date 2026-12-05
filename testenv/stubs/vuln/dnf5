@@ -1,0 +1,11 @@
+#!/bin/bash
+# stub dnf5 -q --assumeno advisory list --updates --security --with-cve
+[ "$*" = "-q --assumeno advisory list --updates --security --with-cve" ] || { echo "stub dnf5: unsupported $*" >&2; exit 2; }
+cat <<'OUT'
+Name            Type     Severity  Package                                Issued
+CVE-2024-1111   security Important openssl-libs-1:3.2.2-1.fc41.x86_64     2024-06-01 10:00:00
+CVE-2024-1111   security Important openssl-1:3.2.2-1.fc41.x86_64          2024-06-01 10:00:00
+CVE-2024-1111   security Important openssl-libs-1:3.2.2-1.fc41.i686       2024-06-01 10:00:00
+CVE-2024-2222   security Moderate  curl-8.9.1-2.fc41.x86_64               2024-07-01 10:00:00
+FEDORA-2024-ab1 security None      vim-enhanced-2:9.1.1-1.fc41.x86_64     2024-07-02 10:00:00
+OUT

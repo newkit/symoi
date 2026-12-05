@@ -26,6 +26,7 @@ export type TaskKind =
   | "os_info" | "packages" | "updates" | "logs"              // status
   | "containers" | "libvirt" | "lxc" | "lvm"
   | "services" | "disk_health"
+  | "vulnerabilities"
   | "proxmox" | "pfsense" | "opnsense" | "webserver"         // only on servers with that capability
   | "upgrade" | "autoremove" | "cleanup" | "reboot"          // maintenance: changes the server
   | "release_upgrade"
@@ -270,6 +271,23 @@ export interface MdArray {
 }
 export interface ZPool { name: string; health: string; size_bytes: number; alloc_bytes: number; free_bytes: number; capacity_percent: number; fragmentation_percent: number | null }
 export interface DiskHealthData { smartctl: boolean; error: string | null; temp_warn_c: number; temp_crit_c: number; disks: SmartDisk[]; md: MdArray[]; zpools: ZPool[] }
+// vulnerabilities (vulnerabilities.yml + backend normalization, src/vulns.rs)
+export type VulnSeverity = "critical" | "high" | "medium" | "low" | "unknown";
+export type VulnMinSeverity = "critical" | "high" | "medium" | "low" | "all";
+export interface Vulnerability {
+  id: string; aliases: string[];   // id: CVE, DSA-…, UBUNTU-CVE-…, VuXML-…; aliases: CVE ids
+  package: string; binaries: string[];
+  installed: string | null; fixed: string | null;   // fixed null = no fix yet
+  summary: string | null; url: string | null;
+  rating: string | null;           // distribution rating (Debian urgency, Ubuntu priority, Red Hat severity)
+  cvss: string[]; cvss_score: number | null;        // CVSS v3 base score computed from the vector
+  severity: VulnSeverity;          // rating wins, else CVSS (>= 9 critical, >= 7 high, >= 4 medium, > 0 low)
+}
+export interface VulnerabilitiesData {
+  available: boolean; source: "osv" | "dnf" | "pkg" | null; ecosystem: string | null; error: string | null;
+  checked_packages: number; not_covered: string[]; vulns: Vulnerability[];
+  filter: { min_severity: VulnMinSeverity | null; only_fixable: boolean | null };   // task override, null = global
+}
 // LVM (lvm2 report commands); sizes in bytes
 export interface LvmVg { name: string; size_bytes: number | null; free_bytes: number | null; pv_count: number; lv_count: number; snap_count: number; partial: boolean; exported: boolean; attr: string }
 export interface LvmPv { name: string; vg: string; size_bytes: number | null; free_bytes: number | null; missing: boolean; attr: string }
@@ -594,7 +612,9 @@ export interface Settings {
   net_util_warn: number;              // network link utilization % (80)
   net_util_crit: number;              // (95)
   timezone: string;                   // "" = browser local time; else IANA name e.g. "UTC", "Europe/Berlin"
-  mute_durations_seconds: number[];   // durations offered when muting; 0 = indefinitely ([300, 86400, 604800, 0])
+  mute_durations_seconds: number[];
+  vuln_min_severity: "critical" | "high" | "medium" | "low" | "all";   // vulnerability filter ("high")
+  vuln_only_fixable: boolean;                                          // only with an available fix (true)   // durations offered when muting; 0 = indefinitely ([300, 86400, 604800, 0])
 }
 // GET /api/settings -> Settings
 // PUT /api/settings body Settings -> Settings
@@ -693,6 +713,11 @@ export type NetEvent =
   reallocated sectors, media errors, grown defects, CRC errors, ≥ 90 % endurance used,
   temperature ≥ `temp_warn_c`, md resync / recovery / reshape, pool capacity above `disk_warn`
   (warning).
+* Vulnerabilities (`vulnerabilities`, subject = package): entries the filter admits (global
+  `vuln_min_severity` / `vuln_only_fixable`, overridable by the task's `min_severity` /
+  `only_fixable`), one issue per package – critical when one of them is critical / high and has a
+  fix, otherwise warning; a failed check (OSV.dev unreachable, dnf error) is a warning; a check
+  that cannot run here (OSV off, no ecosystem) is no issue.
 * LXC (`lxc`): container in an error state (critical); autostart container not running,
   frozen container, manager error (warning).
 * Proxmox VE (`proxmox`): cluster without quorum or offline node (critical), storage not

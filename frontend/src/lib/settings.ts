@@ -21,6 +21,8 @@ export const DEFAULT_SETTINGS: Settings = {
   net_util_crit: 95,
   timezone: "",
   mute_durations_seconds: [300, 86400, 604800, 0],
+  vuln_min_severity: "high",
+  vuln_only_fixable: true,
 };
 
 /** Settings for threshold display; falls back to defaults on error. */

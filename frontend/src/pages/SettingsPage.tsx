@@ -1,12 +1,13 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { Check, Copy, KeyRound, Plus, Save, Trash2 } from "lucide-react";
 import { api, errorMessage } from "../api/client";
-import type { Settings, SshKey } from "../api/types";
+import type { Settings, SshKey, VulnMinSeverity } from "../api/types";
 import { useAsync } from "../lib/useAsync";
 import { formatDateTime, formatDuration } from "../lib/format";
 import { ConfirmDialog, Modal } from "../components/Modal";
 import { useToast } from "../components/Toast";
-import { EmptyState, ErrorBox, PageHeader, Section, Spinner } from "../components/ui";
+import { EmptyState, ErrorBox, PageHeader, Section, Spinner, Toggle } from "../components/ui";
+import { VULN_MIN_OPTIONS } from "../lib/vulns";
 import { copyText } from "../lib/clipboard";
 import { LlmSettingsSection } from "../components/LlmSettingsSection";
 import { ConfigTransferSection } from "../components/ConfigTransferSection";
@@ -293,7 +294,8 @@ function SshKeysSection() {
 
 // ---------------- General settings ----------------
 
-type NumericKey = Exclude<keyof Settings, "mute_durations_seconds" | "timezone">;
+type NumericKey = Exclude<keyof Settings, "mute_durations_seconds" | "timezone" | "vuln_min_severity" | "vuln_only_fixable">;
+const NON_NUMERIC = ["mute_durations_seconds", "timezone", "vuln_min_severity", "vuln_only_fixable"];
 type SettingsForm = Record<NumericKey, string>;
 
 /** IANA time zones offered for the timestamp display. */
@@ -320,7 +322,7 @@ const THRESHOLD_ROWS: { label: string; warn: NumericKey; crit: NumericKey; unit:
 function toForm(s: Settings): SettingsForm {
   return Object.fromEntries(
     Object.entries(s)
-      .filter(([k]) => k !== "mute_durations_seconds" && k !== "timezone")
+      .filter(([k]) => !NON_NUMERIC.includes(k))
       .map(([k, v]) => [k, String(v)]),
   ) as SettingsForm;
 }
@@ -425,12 +427,38 @@ function MuteDurationsEditor({ rows, onChange }: { rows: DurationRow[]; onChange
   );
 }
 
+function VulnFilterEditor({ min, fixable, onChange }: { min: VulnMinSeverity; fixable: boolean; onChange: (m: VulnMinSeverity, f: boolean) => void }) {
+  return (
+    <div>
+      <h3 className="mb-1 text-sm font-semibold">Vulnerability filter</h3>
+      <p className="help mb-2">
+        Which known vulnerabilities (task "Vulnerabilities") raise an issue and are listed by default. Critical / high ones with an available fix make
+        a server red, the others yellow. A task can override this.
+      </p>
+      <div className="flex flex-wrap items-center gap-4">
+        <label className="flex items-center gap-2 text-sm">
+          Minimum severity
+          <select className="input w-auto" value={min} onChange={(e) => onChange(e.target.value as VulnMinSeverity, fixable)} aria-label="Minimum severity">
+            {VULN_MIN_OPTIONS.map((o) => (
+              <option key={o.value} value={o.value}>
+                {o.label}
+              </option>
+            ))}
+          </select>
+        </label>
+        <Toggle checked={fixable} onChange={(v) => onChange(min, v)} label="Only with an available fix" />
+      </div>
+    </div>
+  );
+}
+
 function GeneralSettingsSection() {
   const isAdmin = useCan("admin"); // others see the settings read-only
   const res = useAsync(() => api.getSettings(), []);
   const toast = useToast();
   const [form, setForm] = useState<SettingsForm | null>(null);
   const [tz, setTz] = useState("");
+  const [vuln, setVuln] = useState<{ min: VulnMinSeverity; fixable: boolean }>({ min: "high", fixable: true });
   const [muteRows, setMuteRows] = useState<DurationRow[]>([]);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -439,6 +467,7 @@ function GeneralSettingsSection() {
     if (res.data) {
       setForm(toForm(res.data));
       setTz(res.data.timezone);
+      setVuln({ min: res.data.vuln_min_severity, fixable: res.data.vuln_only_fixable });
       setMuteRows(toRows(res.data.mute_durations_seconds));
     }
   }, [res.data]);
@@ -450,7 +479,7 @@ function GeneralSettingsSection() {
     if (!form || !res.data) return;
     const durations = rowsToSeconds(muteRows);
     if (typeof durations === "string") return setError(durations);
-    const out = { mute_durations_seconds: durations, timezone: tz } as Settings;
+    const out = { mute_durations_seconds: durations, timezone: tz, vuln_min_severity: vuln.min, vuln_only_fixable: vuln.fixable } as Settings;
     for (const k of Object.keys(form) as NumericKey[]) {
       const n = Number(form[k]);
       if (form[k].trim() === "" || !Number.isFinite(n) || n < 0) return setError(`Invalid value for ${k}`);
@@ -481,6 +510,8 @@ function GeneralSettingsSection() {
     !!res.data &&
     (JSON.stringify(form) !== JSON.stringify(toForm(res.data)) ||
       tz !== res.data.timezone ||
+      vuln.min !== res.data.vuln_min_severity ||
+      vuln.fixable !== res.data.vuln_only_fixable ||
       JSON.stringify(currentDurations) !== JSON.stringify(res.data.mute_durations_seconds));
 
   return (
@@ -565,6 +596,7 @@ function GeneralSettingsSection() {
             </div>
           </div>
           <MuteDurationsEditor rows={muteRows} onChange={setMuteRows} />
+          <VulnFilterEditor min={vuln.min} fixable={vuln.fixable} onChange={(min, fixable) => setVuln({ min, fixable })} />
           <div className="flex items-center gap-2">
             {isAdmin ? (
               <button type="submit" className="btn-primary" disabled={saving || !dirty}>
@@ -581,6 +613,7 @@ function GeneralSettingsSection() {
                   if (!res.data) return;
                   setForm(toForm(res.data));
                   setMuteRows(toRows(res.data.mute_durations_seconds));
+                  setVuln({ min: res.data.vuln_min_severity, fixable: res.data.vuln_only_fixable });
                 }}
               >
                 Reset

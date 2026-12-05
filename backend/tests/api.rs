@@ -30,7 +30,7 @@ async fn api_end_to_end() {
     assert_eq!(s, StatusCode::NOT_FOUND);
     assert!(v["error"].is_string());
     let (_, kinds) = call(&app, "GET", "/api/task-kinds", None).await;
-    assert_eq!(kinds.as_array().unwrap().len(), 30);
+    assert_eq!(kinds.as_array().unwrap().len(), 31);
     let kind = |k: &str| kinds.as_array().unwrap().iter().find(|x| x["kind"] == k).unwrap().clone();
     assert_eq!((kind("pbs")["requires"].clone(), kind("pbs")["playbook"].as_str()), (json!(["pbs"]), Some("pbs.yml")));
     assert_eq!((kind("backup_coverage")["requires"].clone(), kind("backup_coverage")["playbook"].as_str()),
@@ -67,8 +67,8 @@ async fn api_end_to_end() {
     // ---- seeded tasks ----
     let (_, tasks) = call(&app, "GET", "/api/tasks", None).await;
     let tasks = tasks.as_array().unwrap().clone();
-    assert_eq!(tasks.len(), 29);
-    for k in ["disk_io", "net_io", "containers", "libvirt", "lvm", "services", "disk_health", "lxc", "proxmox", "pfsense", "opnsense", "webserver"] {
+    assert_eq!(tasks.len(), 30);
+    for k in ["disk_io", "net_io", "containers", "libvirt", "lvm", "services", "disk_health", "vulnerabilities", "lxc", "proxmox", "pfsense", "opnsense", "webserver"] {
         assert_eq!(tasks.iter().find(|t| t["kind"] == k).unwrap()["periodic"], true, "{k} is a periodic monitoring task");
     }
     for k in ["reboot", "log_analysis", "autoremove", "cleanup", "release_upgrade"] {
@@ -95,6 +95,11 @@ async fn api_end_to_end() {
     let mut bad = st.clone();
     bad["disk_warn"] = json!(99);
     bad["disk_crit"] = json!(90);
+    assert_eq!(call(&app, "PUT", "/api/settings", Some(bad)).await.0, StatusCode::BAD_REQUEST);
+    // vulnerability filter: defaults and validation
+    assert_eq!((st["vuln_min_severity"].as_str(), st["vuln_only_fixable"].as_bool()), (Some("high"), Some(true)));
+    let mut bad = st.clone();
+    bad["vuln_min_severity"] = json!("severe");
     assert_eq!(call(&app, "PUT", "/api/settings", Some(bad)).await.0, StatusCode::BAD_REQUEST);
     let mut good = st.clone();
     good["default_interval_seconds"] = json!(300);
@@ -327,6 +332,33 @@ async fn api_end_to_end() {
     assert_eq!(st["issues"][0]["severity"], "critical");
     assert_eq!(st["latest"]["cpu"]["data"]["load5"], 9.0);
 
+    // vulnerabilities: the saved filter decides which entries become issues
+    insert_result("vulnerabilities", json!({
+        "available": true, "source": "osv", "ecosystem": "Debian:12", "error": null, "checked_packages": 2, "not_covered": [],
+        "vulns": [
+            {"id": "CVE-2024-1", "aliases": ["CVE-2024-1"], "package": "openssl", "installed": "1", "fixed": "2", "severity": "high"},
+            {"id": "CVE-2024-2", "aliases": ["CVE-2024-2"], "package": "bash", "installed": "1", "fixed": "2", "severity": "medium"}
+        ],
+        "filter": {"min_severity": null, "only_fixable": null}
+    })).await;
+    let vuln_issues = |st: &Value| -> Vec<(String, String)> {
+        st["issues"].as_array().unwrap().iter().filter(|i| i["category"] == "vulnerabilities")
+            .map(|i| (i["subject"].as_str().unwrap().to_string(), i["severity"].as_str().unwrap().to_string())).collect()
+    };
+    let (_, st) = call(&app, "GET", &format!("/api/servers/{web1_id}/status"), None).await;
+    assert_eq!(vuln_issues(&st), [("openssl".to_string(), "critical".to_string())], "default: high and above with a fix");
+    let (_, mut gs) = call(&app, "GET", "/api/settings", None).await;
+    gs["vuln_min_severity"] = json!("medium");
+    assert_eq!(call(&app, "PUT", "/api/settings", Some(gs.clone())).await.0, StatusCode::OK);
+    let (_, st) = call(&app, "GET", &format!("/api/servers/{web1_id}/status"), None).await;
+    assert_eq!(vuln_issues(&st).len(), 2, "medium admitted: {:?}", vuln_issues(&st));
+    assert!(vuln_issues(&st).contains(&("bash".to_string(), "warning".to_string())));
+    gs["vuln_min_severity"] = json!("critical");
+    call(&app, "PUT", "/api/settings", Some(gs)).await;
+    let (_, st) = call(&app, "GET", &format!("/api/servers/{web1_id}/status"), None).await;
+    assert!(vuln_issues(&st).is_empty());
+    assert_eq!(st["latest"]["vulnerabilities"]["data"]["vulns"].as_array().unwrap().len(), 2, "the list keeps everything");
+
     insert_result("packages", json!({"count": 2, "packages": [{"name": "a", "version": "1", "arch": "x"}, {"name": "b", "version": "2", "arch": "x"}]})).await;
     let (_, st) = call(&app, "GET", &format!("/api/servers/{web1_id}/status"), None).await;
     assert_eq!(st["latest"]["packages"]["data"], json!({"count": 2}), "package list not inlined in status");
@@ -552,7 +584,7 @@ async fn api_end_to_end() {
     let (s, v) = run_fw(None).await;
     let generic: (i64,) = sqlx::query_as(
         "SELECT count(*) FROM tasks WHERE enabled AND all_servers AND excluded_server_ids = '{}' \
-         AND kind IN ('cpu', 'memory', 'disk', 'network', 'os_info', 'packages', 'logs', 'pfsense')")
+         AND kind IN ('cpu', 'memory', 'disk', 'network', 'os_info', 'packages', 'logs', 'vulnerabilities', 'pfsense')")
         .fetch_one(&pool).await.unwrap();
     assert_eq!((s, v["queued"].as_i64()), (StatusCode::OK, Some(generic.0)), "generic tasks + pfSense on a pfSense box: {v}");
 

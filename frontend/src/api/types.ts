@@ -6,6 +6,7 @@ export type TaskKind =
   | "os_info" | "packages" | "updates" | "logs"              // status
   | "containers" | "libvirt" | "lxc" | "lvm"
   | "services" | "disk_health"                              // systemd units; SMART, RAID, ZFS (linux)
+  | "vulnerabilities"                                        // CVEs: OSV.dev (opt-in), dnf advisories, pkg audit
   | "proxmox" | "pfsense" | "opnsense" | "webserver"         // only on servers with that capability
   | "pbs" | "backup_coverage"
   | "upgrade" | "autoremove" | "cleanup" | "reboot" | "release_upgrade"   // maintenance: changes the server
@@ -260,6 +261,30 @@ export interface MdArray {
 }
 export interface ZPool { name: string; health: string; size_bytes: number; alloc_bytes: number; free_bytes: number; capacity_percent: number; fragmentation_percent: number | null }
 export interface DiskHealthData { smartctl: boolean; error: string | null; temp_warn_c: number; temp_crit_c: number; disks: SmartDisk[]; md: MdArray[]; zpools: ZPool[] }
+// vulnerabilities (vulnerabilities.yml + backend normalization)
+export type VulnSeverity = "critical" | "high" | "medium" | "low" | "unknown";
+export type VulnMinSeverity = "critical" | "high" | "medium" | "low" | "all";
+export interface Vulnerability {
+  id: string;                      // CVE, DSA-…, UBUNTU-CVE-…, VuXML-…
+  aliases: string[];               // CVE ids
+  package: string;                 // (source) package
+  binaries: string[];              // Debian: binary packages built from it
+  installed: string | null; fixed: string | null;   // fixed null = no fix yet
+  summary: string | null; url: string | null;
+  rating: string | null;           // the distribution's rating (Debian urgency, Ubuntu priority, Red Hat severity)
+  cvss: string[]; cvss_score: number | null;
+  severity: VulnSeverity;          // rating wins, else CVSS v3 base score
+}
+export interface VulnerabilitiesData {
+  available: boolean;              // the check can run on this server (OSV on, supported package manager)
+  source: "osv" | "dnf" | "pkg" | null;
+  ecosystem: string | null;        // Debian:12, Ubuntu:24.04:LTS, dnf5, VuXML
+  error: string | null;
+  checked_packages: number;
+  not_covered: string[];           // packages no CVE database knows (Proxmox)
+  vulns: Vulnerability[];          // all found, most severe first; the filter decides the issues
+  filter: { min_severity: VulnMinSeverity | null; only_fixable: boolean | null };   // task override, null = global
+}
 // LXC system containers: classic LXC, LXD, Incus
 export interface LxcContainer {
   name: string; type: "container" | "vm"; state: string;   // running | stopped | frozen | …
@@ -585,6 +610,8 @@ export interface Settings {
   net_util_crit: number;              // (95)
   timezone: string;                   // "" = browser local time; else IANA name e.g. "UTC", "Europe/Berlin"
   mute_durations_seconds: number[];   // durations offered when muting; 0 = indefinitely ([300, 86400, 604800, 0])
+  vuln_min_severity: VulnMinSeverity; // vulnerability filter: list and issues ("high")
+  vuln_only_fixable: boolean;         // only vulnerabilities with an available fix (true)
 }
 // GET /api/settings -> Settings
 // PUT /api/settings body Settings -> Settings

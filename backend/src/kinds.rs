@@ -26,6 +26,8 @@ pub enum TaskKind {
     Services,
     /// SMART / NVMe health, software RAID (mdadm), ZFS pools
     DiskHealth,
+    /// known vulnerabilities (CVEs): OSV.dev, dnf advisories, pkg audit
+    Vulnerabilities,
     Proxmox,
     Pfsense,
     Opnsense,
@@ -59,7 +61,7 @@ pub enum TaskGroup {
 }
 
 impl TaskKind {
-    pub const ALL: [TaskKind; 30] = [
+    pub const ALL: [TaskKind; 31] = [
         TaskKind::Cpu,
         TaskKind::Memory,
         TaskKind::IoPressure,
@@ -77,6 +79,7 @@ impl TaskKind {
         TaskKind::Lvm,
         TaskKind::Services,
         TaskKind::DiskHealth,
+        TaskKind::Vulnerabilities,
         TaskKind::Proxmox,
         TaskKind::Pfsense,
         TaskKind::Opnsense,
@@ -111,6 +114,7 @@ impl TaskKind {
             TaskKind::Lvm => "lvm",
             TaskKind::Services => "services",
             TaskKind::DiskHealth => "disk_health",
+            TaskKind::Vulnerabilities => "vulnerabilities",
             TaskKind::Proxmox => "proxmox",
             TaskKind::Pfsense => "pfsense",
             TaskKind::Opnsense => "opnsense",
@@ -261,6 +265,7 @@ impl TaskKind {
             TaskKind::Lvm => "LVM volumes",
             TaskKind::Services => "Systemd services",
             TaskKind::DiskHealth => "Disk health (SMART, RAID, ZFS)",
+            TaskKind::Vulnerabilities => "Vulnerabilities (CVEs)",
             TaskKind::Proxmox => "Proxmox VE",
             TaskKind::Pfsense => "pfSense",
             TaskKind::Opnsense => "OPNsense",
@@ -295,6 +300,7 @@ impl TaskKind {
             TaskKind::Lvm => "LVM volume groups, physical volumes and logical volumes: size and free space, missing PVs, LV state and health, thin pool and snapshot usage. Needs sudo/become or root. Only runs where LVM volumes are active.",
             TaskKind::Services => "Failed systemd units (services, timers, mounts, …) and services that must be running (required services). Failed units can be ignored by name pattern. No sudo needed.",
             TaskKind::DiskHealth => "Health of the physical disks: SMART / NVMe status, reallocated and pending sectors, wear, temperature (smartctl from smartmontools, needs sudo/become or root); Linux software RAID (/proc/mdstat) and ZFS pools. Virtual disks without SMART are listed as such.",
+            TaskKind::Vulnerabilities => "Known vulnerabilities (CVEs) of the installed packages with severity and fixed version. Debian / Ubuntu / Proxmox: OSV.dev (opt-in – sends package names and versions to api.osv.dev); Fedora / RHEL family: dnf security advisories; FreeBSD / pfSense / OPNsense: pkg audit. Which ones raise an issue is set by the vulnerability filter (Settings).",
             TaskKind::Proxmox => "Proxmox VE cluster: quorum, nodes, VMs and containers, storages and the last backup jobs (pvesh). Needs sudo/become or root. Only runs on Proxmox VE hosts.",
             TaskKind::Pbs => "Proxmox Backup Server: datastores (usage, estimated full date, maintenance), garbage collection, verify / sync / prune jobs, backup groups (age of the newest snapshot, verification) and failed backup tasks of the last 24 hours (proxmox-backup-debug api). Needs sudo/become or root. Only runs on Proxmox Backup Servers.",
             TaskKind::BackupCoverage => "Checks that every guest of the Proxmox VE cluster that is in a backup job has a recent backup on the Proxmox Backup Server, and reports guests that are in no backup job. Compares the latest Proxmox VE and Proxmox Backup Server data (both servers must be monitored) – no connection to the servers. The PBS is matched by its certificate fingerprint, address or host name.",
@@ -330,6 +336,7 @@ impl TaskKind {
             | TaskKind::DiskHealth => {
                 Some(3600)
             }
+            TaskKind::Vulnerabilities => Some(86_400),
             _ => None,
         }
     }
@@ -422,6 +429,14 @@ impl TaskKind {
                 ParamSpec::new("ignore_units", "Ignore failed units", ParamType::StringList, json!([]),
                     "Failed units that are not reported, shell patterns allowed (e.g. dnf-makecache.*)."),
             ],
+            TaskKind::Vulnerabilities => vec![
+                ParamSpec::new("osv", "Query OSV.dev", ParamType::Boolean, json!(false),
+                    "Debian / Ubuntu / Proxmox: look the installed source packages up at api.osv.dev. This sends the package names and versions (no host names) from the Symoi host to the public OSV service. Not needed for Fedora / RHEL (dnf) and FreeBSD (pkg audit)."),
+                ParamSpec::new("min_severity", "Minimum severity", ParamType::String, json!(""),
+                    "Overrides the global vulnerability filter for this task: critical, high, medium, low or all. Empty = the global setting."),
+                ParamSpec::new("only_fixable", "Only with a fix", ParamType::String, json!(""),
+                    "Overrides the global filter: yes = only vulnerabilities with an available fixed version, no = all. Empty = the global setting."),
+            ],
             TaskKind::DiskHealth => vec![
                 ParamSpec::new("temp_warn_c", "Temperature warning (°C)", ParamType::Number, json!(55),
                     "Disk temperature from which a warning is raised (20–100)."),
@@ -504,6 +519,7 @@ impl TaskKind {
             TaskKind::Lvm => norm::<LvmData>(v),
             TaskKind::Services => norm::<ServicesData>(v),
             TaskKind::DiskHealth => norm::<DiskHealthData>(v),
+            TaskKind::Vulnerabilities => crate::vulns::normalize(v),
             TaskKind::Proxmox => norm::<ProxmoxData>(v),
             TaskKind::Pfsense | TaskKind::Opnsense => norm::<FirewallData>(v),
             TaskKind::Webserver => norm::<WebserverData>(v),
@@ -590,6 +606,17 @@ fn validate_value(key: &str, v: &Value) -> Result<(), String> {
                 if !ok {
                     return Err(format!("{key}: '{u}' is not a systemd unit name"));
                 }
+            }
+        }
+        "min_severity" => {
+            let s = v.as_str().unwrap_or_default();
+            if !s.is_empty() && crate::vulns::MinSeverity::parse(s).is_none() {
+                return Err("min_severity must be critical, high, medium, low, all or empty".into());
+            }
+        }
+        "only_fixable" => {
+            if !matches!(v.as_str().unwrap_or_default(), "" | "yes" | "no") {
+                return Err("only_fixable must be yes, no or empty".into());
             }
         }
         "temp_warn_c" | "temp_crit_c" => {
@@ -1381,6 +1408,70 @@ pub struct DiskHealthData {
     pub zpools: Vec<ZPool>,
 }
 
+// ---------------- vulnerabilities ----------------
+
+/// One known vulnerability of an installed package (see `vulns.rs`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Vulnerability {
+    /// CVE id, distribution advisory (DSA-…, UBUNTU-CVE-…) or VuXML id
+    pub id: String,
+    /// CVE ids
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    /// (source) package
+    pub package: String,
+    /// binary packages built from it (Debian)
+    #[serde(default)]
+    pub binaries: Vec<String>,
+    #[serde(default)]
+    pub installed: Option<String>,
+    /// version that fixes it; None = no fix available (yet)
+    #[serde(default)]
+    pub fixed: Option<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    /// the distribution's own rating (Debian urgency, Ubuntu priority, Red Hat severity)
+    #[serde(default)]
+    pub rating: Option<String>,
+    /// CVSS vectors from the advisory
+    #[serde(default)]
+    pub cvss: Vec<String>,
+    /// CVSS v3 base score computed from the vector
+    #[serde(default)]
+    pub cvss_score: Option<f64>,
+    /// normalized: critical | high | medium | low | unknown (set by the backend)
+    #[serde(default)]
+    pub severity: String,
+}
+
+/// Filter override of the task (None = the global setting).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct VulnFilterOverride {
+    #[serde(default)]
+    pub min_severity: Option<String>,
+    #[serde(default)]
+    pub only_fixable: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct VulnerabilitiesData {
+    pub available: bool,
+    /// osv | dnf | pkg
+    pub source: Option<String>,
+    /// OSV ecosystem (Debian:12, Ubuntu:24.04:LTS), dnf / dnf5, VuXML
+    pub ecosystem: Option<String>,
+    pub error: Option<String>,
+    pub checked_packages: u64,
+    /// packages no CVE database covers (Proxmox)
+    #[serde(default)]
+    pub not_covered: Vec<String>,
+    pub vulns: Vec<Vulnerability>,
+    #[serde(default)]
+    pub filter: VulnFilterOverride,
+}
+
 // ---------------- LXC ----------------
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -2047,6 +2138,19 @@ mod tests {
         assert_eq!(d.sanitize_params(&json!({})).unwrap(), json!({"temp_warn_c": 55, "temp_crit_c": 65}));
         assert!(d.sanitize_params(&json!({"temp_warn_c": 5})).is_err());
         assert_eq!((k.playbook(), d.playbook()), ("services.yml".to_string(), "disk_health.yml".to_string()));
+    }
+
+    #[test]
+    fn vulnerabilities_params() {
+        let k = TaskKind::Vulnerabilities;
+        assert_eq!(k.requires(), Requirement::None, "Linux and BSD");
+        assert_eq!(k.seed_interval(), Some(86_400));
+        assert_eq!(k.playbook(), "vulnerabilities.yml");
+        assert_eq!(k.sanitize_params(&json!({})).unwrap(), json!({"osv": false, "min_severity": "", "only_fixable": ""}), "OSV is opt-in");
+        assert!(k.sanitize_params(&json!({"osv": true, "min_severity": "all", "only_fixable": "yes"})).is_ok());
+        for bad in [json!({"min_severity": "severe"}), json!({"only_fixable": "maybe"}), json!({"osv_url": "http://evil"}), json!({"symo_osv_url": "x"})] {
+            assert!(k.sanitize_params(&bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

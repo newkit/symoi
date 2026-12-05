@@ -135,3 +135,34 @@ test("Services and Disk health tabs on a Linux server", async ({ page }) => {
   await page.screenshot({ path: "test-results/disk-health-tab.png", fullPage: true });
   expect(errors).toEqual([]);
 });
+
+test("Vulnerabilities tab and the filter in the settings", async ({ page }) => {
+  const errors = watchErrors(page);
+  const list = (await servers(page)).filter((s) => s.enabled);
+  test.skip(list.length === 0, "no servers");
+  const s = list[0];
+  const st = await status(page, s.id);
+  await page.goto(`/servers/${s.id}`);
+  await page.getByRole("tab", { name: "Vulnerabilities" }).click();
+  await expect(page).toHaveURL(/tab=vulnerabilities/);
+  const d = st.latest.vulnerabilities?.data;
+  if (!d) await expect(page.getByText("No vulnerability data collected yet")).toBeVisible();
+  else if (!d.available) await expect(page.getByText("The vulnerability check cannot run on this server")).toBeVisible();
+  else {
+    await expect(page.getByText(`${d.checked_packages} packages checked`)).toBeVisible();
+    // widening the view filter shows every entry
+    await page.getByLabel("Minimum severity").selectOption("all");
+    const fix = page.getByLabel("Only with a fix");
+    if (await fix.isChecked()) await fix.uncheck();
+    if (d.vulns.length > 0) await expect(page.locator("tbody tr")).toHaveCount(d.vulns.length);
+    else await expect(page.getByText("No known vulnerabilities")).toBeVisible();
+  }
+  await page.screenshot({ path: "test-results/vulnerabilities-tab.png", fullPage: true });
+  // global filter in the settings (read only here: nothing is saved)
+  await page.goto("/settings");
+  await expect(page.getByRole("heading", { name: "Vulnerability filter" })).toBeVisible();
+  const settings = await (await page.request.get("/api/settings")).json();
+  const general = page.locator("section", { has: page.getByRole("heading", { name: "General settings" }) });
+  await expect(general.getByLabel("Minimum severity")).toHaveValue(settings.vuln_min_severity);
+  expect(errors).toEqual([]);
+});

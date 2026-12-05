@@ -33,6 +33,7 @@ export const TAB_KINDS: Record<string, TaskKind[]> = {
   lvm: ["lvm"],
   services: ["services"],
   disk_health: ["disk_health"],
+  vulnerabilities: ["vulnerabilities"],
   proxmox: ["proxmox", "backup_coverage"],
   pbs: ["pbs"],
   firewall: ["pfsense", "opnsense"],

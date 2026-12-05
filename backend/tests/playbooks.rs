@@ -1502,3 +1502,201 @@ async fn disk_health_playbook_on_localhost() {
         assert!(d.disks.is_empty());
     }
 }
+
+// ---------------- vulnerabilities ----------------
+
+fn vuln_env(extra: Value) -> Value {
+    let stubs = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../testenv/stubs");
+    let mut env = json!({"PATH": format!("{}:{}:{}", stubs.join("vuln").display(), stubs.display(), std::env::var("PATH").unwrap())});
+    env.as_object_mut().unwrap().extend(extra.as_object().cloned().unwrap_or_default());
+    json!({"symo_env": env})
+}
+
+fn fixture(name: &str) -> String {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../testenv/stubs/fixtures").join(name).display().to_string()
+}
+
+type OsvRequests = std::sync::Arc<std::sync::Mutex<Vec<(String, Value)>>>;
+
+/// Stub of api.osv.dev: openssl and bash are affected; records the requests.
+async fn osv_stub(marker: &std::path::Path) -> (String, OsvRequests) {
+    let seen: OsvRequests = Default::default();
+    let s2 = seen.clone();
+    let evil = format!("{{{{ lookup('pipe', 'touch {}') }}}}", marker.display());
+    let app = axum::Router::new().fallback(move |uri: axum::http::Uri, body: String| {
+        let s2 = s2.clone();
+        let evil = evil.clone();
+        async move {
+            let req: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            s2.lock().unwrap().push((uri.path().to_string(), req.clone()));
+            let affected = |name: &str| matches!(name, "openssl" | "bash");
+            let out = match uri.path() {
+                "/v1/querybatch" => json!({"results": req["queries"].as_array().unwrap().iter().map(|q| {
+                    if affected(q["package"]["name"].as_str().unwrap()) { json!({"vulns": [{"id": "X", "modified": "2024-01-01T00:00:00Z"}]}) } else { json!({}) }
+                }).collect::<Vec<_>>()}),
+                "/v1/query" => match req["package"]["name"].as_str().unwrap() {
+                    "openssl" => json!({"vulns": [
+                        {"id": "DEBIAN-CVE-2024-5535", "upstream": ["CVE-2024-5535"], "details": "SSL_select_next_proto buffer overread\nmore text",
+                         "affected": [{"package": {"name": "openssl", "ecosystem": "Debian:12"}, "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}]}]}]},
+                        {"id": "DSA-5764-1", "aliases": ["CVE-2024-5535"], "summary": "openssl - security update",
+                         "severity": [{"type": "CVSS_V3", "score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"}],
+                         "affected": [{"package": {"name": "openssl", "ecosystem": "Debian:12"},
+                                       "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "3.0.14-1~deb12u2"}]}]}]}
+                    ]}),
+                    _ => json!({"vulns": [
+                        {"id": "DEBIAN-CVE-2022-3715", "upstream": ["CVE-2022-3715"], "summary": evil,
+                         "affected": [{"package": {"name": "bash", "ecosystem": "Debian:12"}, "ecosystem_specific": {"urgency": "unimportant"},
+                                       "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}]}]}]}
+                    ]}),
+                },
+                _ => json!({}),
+            };
+            axum::Json(out)
+        }
+    });
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    (format!("http://{addr}"), seen)
+}
+
+async fn run_vulns(vars: Value) -> VulnerabilitiesData {
+    let o = runner().run("vulnerabilities.yml", &Target::local(), &vars).await.unwrap();
+    assert!(o.success, "{:?}\n{}", o.error, o.output);
+    serde_json::from_value(TaskKind::Vulnerabilities.normalize_output(o.result.unwrap()).unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn vulnerabilities_debian_via_osv_stub() {
+    if !ansible_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("PWNED");
+    let (url, seen) = osv_stub(&marker).await;
+    let mut vars = vuln_env(json!({"SYMO_STUB_MARKER": marker.display().to_string()}));
+    vars["symo_vuln_backend"] = json!("dpkg");
+    vars["symo_os_release"] = json!(fixture("os-release-debian12"));
+    vars["symo_osv_url"] = json!(url);
+    vars["osv"] = json!(true);
+    vars["min_severity"] = json!("all");
+    let d = run_vulns(vars.clone()).await;
+    assert!(d.available && d.error.is_none(), "{:?}", d.error);
+    assert_eq!((d.source.as_deref(), d.ecosystem.as_deref()), (Some("osv"), Some("Debian:12")));
+    assert_eq!(d.checked_packages, 3, "openssl, bash, zlib (installed, covered)");
+    assert_eq!(d.not_covered, ["pve-manager", "proxmox-backup-client"]);
+    assert_eq!(d.filter.min_severity.as_deref(), Some("all"));
+    assert_eq!(d.filter.only_fixable, None);
+    // requests: one batch with the covered source packages, details only for the affected ones
+    let reqs = seen.lock().unwrap().clone();
+    assert_eq!(reqs[0].0, "/v1/querybatch");
+    let names: Vec<&str> = reqs[0].1["queries"].as_array().unwrap().iter().map(|q| q["package"]["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["openssl", "bash", "zlib"], "Proxmox packages and removed packages are not sent");
+    assert_eq!(reqs[0].1["queries"][0], json!({"package": {"name": "openssl", "ecosystem": "Debian:12"}, "version": "3.0.11-1~deb12u1"}));
+    let detail: Vec<&str> = reqs[1..].iter().map(|(p, b)| { assert_eq!(p, "/v1/query"); b["package"]["name"].as_str().unwrap() }).collect();
+    assert_eq!(detail, ["openssl", "bash"]);
+    // DSA + DEBIAN-CVE of the same CVE are one entry with the fix and the CVSS severity
+    assert_eq!(d.vulns.len(), 2);
+    let o = &d.vulns[0];
+    assert_eq!((o.id.as_str(), o.package.as_str(), o.installed.as_deref(), o.fixed.as_deref()),
+        ("DSA-5764-1", "openssl", Some("3.0.11-1~deb12u1"), Some("3.0.14-1~deb12u2")));
+    assert_eq!((o.severity.as_str(), o.cvss_score, o.aliases.clone()), ("critical", Some(9.8), vec!["CVE-2024-5535".to_string()]));
+    assert_eq!(o.binaries, ["libssl3", "openssl"]);
+    assert_eq!(o.url.as_deref(), Some("https://osv.dev/vulnerability/DSA-5764-1"));
+    let b = &d.vulns[1];
+    assert_eq!((b.package.as_str(), b.severity.as_str(), b.fixed.as_deref(), b.rating.as_deref()), ("bash", "low", None, Some("unimportant")));
+    // data from the server and from OSV is never templated
+    assert!(b.summary.as_deref().unwrap().starts_with("{{ lookup("), "{:?}", b.summary);
+    assert!(!marker.exists(), "a lookup in the data was executed");
+
+    // Ubuntu: LTS ecosystem
+    vars["symo_os_release"] = json!(fixture("os-release-ubuntu2404"));
+    let d = run_vulns(vars.clone()).await;
+    assert_eq!(d.ecosystem.as_deref(), Some("Ubuntu:24.04:LTS"));
+    // Debian sid: no OSV ecosystem → cannot run here, no request
+    let before = seen.lock().unwrap().len();
+    vars["symo_os_release"] = json!(fixture("os-release-sid"));
+    let d = run_vulns(vars.clone()).await;
+    assert!(!d.available && d.error.as_deref().unwrap().contains("No OSV.dev ecosystem"), "{:?}", d.error);
+    assert_eq!(seen.lock().unwrap().len(), before);
+    // OSV off (the default): nothing leaves the host
+    vars["symo_os_release"] = json!(fixture("os-release-debian12"));
+    vars["osv"] = json!(false);
+    let d = run_vulns(vars.clone()).await;
+    assert!(!d.available && d.error.as_deref().unwrap().contains("OSV.dev lookup is off"), "{:?}", d.error);
+    assert_eq!(seen.lock().unwrap().len(), before, "no request with osv off");
+    // OSV unreachable: the check ran and failed
+    vars["osv"] = json!(true);
+    vars["symo_osv_url"] = json!("http://127.0.0.1:1");
+    let d = run_vulns(vars).await;
+    assert!(d.available && d.error.as_deref().unwrap().starts_with("OSV.dev:"), "{:?}", d.error);
+}
+
+#[tokio::test]
+async fn vulnerabilities_dnf_advisories() {
+    if !ansible_available() {
+        return;
+    }
+    let mut vars = vuln_env(json!({}));
+    vars["symo_vuln_backend"] = json!("dnf");
+    vars["symo_dnf_cmd"] = json!("dnf5");
+    vars["only_fixable"] = json!("no");
+    let d = run_vulns(vars.clone()).await;
+    assert!(d.available && d.error.is_none(), "{:?}", d.error);
+    assert_eq!((d.source.as_deref(), d.ecosystem.as_deref(), d.checked_packages), (Some("dnf"), Some("dnf5"), 7), "installed package versions");
+    assert_eq!(d.filter.only_fixable, Some(false));
+    let got: Vec<(&str, &str, Option<&str>, Option<&str>, &str)> = d.vulns.iter()
+        .map(|v| (v.id.as_str(), v.package.as_str(), v.installed.as_deref(), v.fixed.as_deref(), v.severity.as_str())).collect();
+    assert_eq!(got, [
+        ("CVE-2024-1111", "openssl", Some("1:3.2.1-1.fc41"), Some("1:3.2.2-1.fc41"), "high"),
+        ("CVE-2024-2222", "curl", Some("8.9.0-1.fc41"), Some("8.9.1-2.fc41"), "medium"),
+        ("FEDORA-2024-ab1", "vim", Some("2:9.1.0-1.fc41"), Some("2:9.1.1-1.fc41"), "unknown"),
+    ], "header skipped, one entry per CVE and source package (binaries and arches merged), sorted by severity, epochs kept, 0: dropped");
+    assert_eq!(d.vulns[0].binaries, ["openssl-libs", "openssl"]);
+    assert_eq!(d.vulns[2].binaries, ["vim-enhanced"]);
+    assert_eq!(d.vulns[0].url.as_deref(), Some("https://access.redhat.com/security/cve/CVE-2024-1111"));
+    assert!(d.vulns[2].aliases.is_empty() && d.vulns[2].url.is_none());
+    // dnf4 output format
+    vars["symo_dnf_cmd"] = json!("dnf");
+    let d = run_vulns(vars).await;
+    let got: Vec<(&str, &str, &str)> = d.vulns.iter().map(|v| (v.id.as_str(), v.package.as_str(), v.severity.as_str())).collect();
+    assert_eq!(got, [("CVE-2024-5555", "kernel", "critical"), ("CVE-2024-1111", "openssl", "high"), ("CVE-2024-3333", "curl", "low")],
+        "CVE-2024-4444 is fixed by the newer of the two installed kernels (regression: RHEL 10 server red forever)");
+    let k = &d.vulns[0];
+    assert_eq!(k.installed.as_deref(), Some("6.12.0-211.22.1.el10_2, 6.12.0-264.22.1.el10_3"), "every installed kernel");
+    assert_eq!(d.ecosystem.as_deref(), Some("dnf"));
+}
+
+#[tokio::test]
+async fn vulnerabilities_pkg_audit() {
+    if !ansible_available() {
+        return;
+    }
+    for fetch_fails in [false, true] {
+        let mut vars = vuln_env(if fetch_fails { json!({"STUB_PKG_FETCH_FAIL": "1"}) } else { json!({}) });
+        vars["symo_vuln_backend"] = json!("pkg");
+        let d = run_vulns(vars).await;
+        assert!(d.available && d.error.is_none(), "{:?}", d.error);
+        assert_eq!((d.source.as_deref(), d.ecosystem.as_deref(), d.checked_packages), (Some("pkg"), Some("VuXML"), 120));
+        assert_eq!(d.vulns.len(), 2, "fetch fails: {fetch_fails}");
+        let curl = d.vulns.iter().find(|v| v.package == "curl").unwrap();
+        assert_eq!((curl.id.as_str(), curl.installed.as_deref(), curl.fixed.as_deref(), curl.severity.as_str()),
+            ("CVE-2023-38545", Some("8.1.0"), Some("8.4.0"), "unknown"));
+        assert_eq!(curl.aliases, ["CVE-2023-38545", "CVE-2023-38546"]);
+        assert_eq!(curl.summary.as_deref(), Some("curl -- SOCKS5 heap buffer overflow"));
+        let sudo = d.vulns.iter().find(|v| v.package == "sudo").unwrap();
+        assert_eq!((sudo.id.as_str(), sudo.fixed.as_deref()), ("VuXML-abcdef12", Some("1.9.15p5")));
+    }
+}
+
+#[tokio::test]
+async fn vulnerabilities_without_package_manager() {
+    if !ansible_available() {
+        return;
+    }
+    let mut vars = vuln_env(json!({}));
+    vars["symo_vuln_backend"] = json!("none");
+    let d = run_vulns(vars).await;
+    assert!(!d.available && d.error.as_deref().unwrap().contains("No supported package manager"));
+    assert!(d.vulns.is_empty());
+}

@@ -27,8 +27,9 @@ import { LvmTab, LxcTab } from "./LvmLxcTabs";
 import { CustomTab } from "./CustomTab";
 import { tabVisible } from "../../lib/tabs";
 import { DiskHealthTab, ServicesTab } from "./SystemTabs";
+import { VulnerabilitiesTab } from "./VulnerabilitiesTab";
 
-export type TabId = "overview" | "cpu" | "memory" | "io" | "disk" | "disk_io" | "disk_health" | "network" | "net_io" | "os" | "packages" | "updates" | "services" | "containers" | "vms" | "lxc" | "lvm" | "proxmox" | "pbs" | "firewall" | "web" | "custom" | "logs" | "analysis" | "tasks" | "runs";
+export type TabId = "overview" | "cpu" | "memory" | "io" | "disk" | "disk_io" | "disk_health" | "network" | "net_io" | "os" | "packages" | "updates" | "vulnerabilities" | "services" | "containers" | "vms" | "lxc" | "lvm" | "proxmox" | "pbs" | "firewall" | "web" | "custom" | "logs" | "analysis" | "tasks" | "runs";
 
 const TABS: { id: TabId; label: string }[] = [
   { id: "overview", label: "Overview" },
@@ -43,6 +44,7 @@ const TABS: { id: TabId; label: string }[] = [
   { id: "os", label: "OS" },
   { id: "packages", label: "Packages" },
   { id: "updates", label: "Updates" },
+  { id: "vulnerabilities", label: "Vulnerabilities" },
   { id: "services", label: "Services" },
   { id: "containers", label: "Containers" },
   { id: "vms", label: "VMs" },
@@ -348,6 +350,7 @@ export function ServerDetailPage() {
       {tab === "os" && <OsTab {...props} />}
       {tab === "packages" && <PackagesTab {...props} />}
       {tab === "updates" && <UpdatesTab {...props} />}
+      {tab === "vulnerabilities" && <VulnerabilitiesTab {...props} />}
       {tab === "services" && <ServicesTab {...props} />}
       {tab === "containers" && <ContainersTab {...props} />}
       {tab === "vms" && <VmsTab {...props} />}

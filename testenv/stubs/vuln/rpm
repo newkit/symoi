@@ -1,0 +1,7 @@
+#!/bin/bash
+# stub rpm -qa --qf '%{NAME}\t%{EPOCHNUM}:%{VERSION}-%{RELEASE}\t%{SOURCERPM}\n'
+# two kernels installed: the newer one already contains the fix of CVE-2024-4444
+printf 'openssl-libs\t1:3.2.1-1.fc41\topenssl-3.2.1-1.fc41.src.rpm\nopenssl\t1:3.2.1-1.fc41\topenssl-3.2.1-1.fc41.src.rpm\n'
+printf 'curl\t0:8.9.0-1.fc41\tcurl-8.9.0-1.fc41.src.rpm\nvim-enhanced\t2:9.1.0-1.fc41\tvim-9.1.0-1.fc41.src.rpm\n'
+printf 'kernel\t0:6.12.0-211.22.1.el10_2\tkernel-6.12.0-211.22.1.el10_2.src.rpm\nkernel\t0:6.12.0-264.22.1.el10_3\tkernel-6.12.0-264.22.1.el10_3.src.rpm\n'
+printf 'gpg-pubkey\t0:abcd-1234\t(none)\n'

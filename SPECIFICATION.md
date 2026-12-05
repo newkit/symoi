@@ -158,6 +158,7 @@ Every kind has:
 | | `lvm` | VGs, PVs, LVs, thin pools, snapshots | lvm |
 | | `services` | failed systemd units, required services | linux |
 | | `disk_health` | SMART / NVMe, md RAID, ZFS pools | linux |
+| | `vulnerabilities` | CVEs of the installed packages (OSV.dev opt-in, dnf advisories, pkg audit), severity, fixed version | any |
 | | `proxmox` | quorum, nodes, guests, storages, backup jobs, PBS storages | proxmox |
 | | `pbs` | datastores (usage, estimated full), GC, verify / sync / prune jobs, backup groups, failed tasks | pbs |
 | | `backup_coverage` | every guest in a backup job has a recent backup on a monitored PBS (stored data only, no connection) | proxmox |
@@ -404,9 +405,11 @@ Status per plan:
 | [12.1 User accounts, login and roles](#121-user-accounts-login-and-roles) | done (0.0.38) |
 | [12.5 Failed systemd services and disk health](#125-failed-systemd-services-and-disk-health) | done (0.0.39) |
 | [12.6 Notifications](#126-notifications) | done (0.0.40) |
-| [12.2 CVE check with a saved severity filter](#122-cve-check-with-a-saved-severity-filter) | planned |
+| [12.7 Generic task options and run targets](#127-generic-task-options-and-run-targets) | planned |
+| [12.8 Plugins: switch features on and off](#128-plugins-switch-features-on-and-off) | planned |
+| [12.2 CVE check with a saved severity filter](#122-cve-check-with-a-saved-severity-filter) | done (0.0.41) |
 | [12.3 Console button (ssh / mosh)](#123-console-button-ssh--mosh) | planned – needs 12.1 |
-| [12.4 Network devices, LLDP topology (Lenovo, FS)](#124-network-devices-and-lldp-topology) | planned – open questions |
+| [12.4 Network devices, LLDP topology, SNMP, MAC trace](#124-network-devices-and-lldp-topology) | planned – open questions 1, 3, 4 |
 
 ### 12.1 User accounts, login and roles
 
@@ -468,6 +471,29 @@ New task kind `vulnerabilities`, one native playbook.
   - API test for the filter
   - vitest
   - Playwright
+
+**Implemented in 0.0.41** (deviations from the plan above):
+- `packages.yml` is unchanged: `vulnerabilities.yml` reads the source
+  packages itself (`dpkg-query`), so the package list task stays small.
+- OSV: one `querybatch` for all covered source packages, then `/v1/query`
+  (full records) only for the affected ones – far fewer requests than one
+  detail request per vulnerability id. Opt-in per task (`osv`, default off).
+- dnf: `--updates --security --with-cve --assumeno` for dnf and dnf5; the
+  backend drops entries the newest installed version already fixes
+  (rpm version comparison; install-only kernels were reported forever).
+- The severity and CVSS v3 score are computed in the backend
+  (`vulns.rs`, `normalize_output`), not in Jinja; Debian DSA / DEBIAN-CVE
+  duplicates of one CVE are merged there.
+- The filter is a global setting (`vuln_min_severity`,
+  `vuln_only_fixable`) plus the task parameters `min_severity` /
+  `only_fixable` echoed in the result. The tab's view filter can be saved
+  as the global filter by admins.
+- Issues are per package (subject = package, mutable on their own).
+- Tests: unit tests (CVSS, severity scale, rating vs. CVSS, dedup, rpm
+  version comparison, filter, status rules, parameters); playbook tests
+  with stub dpkg-query / dnf / dnf5 / rpm / pkg and a stub OSV server
+  (incl. the templating regression test); API test for the filter; vitest
+  `lib/vulns.test.ts`; Playwright for the tab and the settings.
 
 ### 12.3 Console button (ssh / mosh)
 
@@ -538,10 +564,12 @@ vendors and models.
     fixtures. Nothing in the backend changes.
   - A platform without an include fails with "platform X does not support Y".
 - **Platforms in scope:**
-  - **Lenovo CNOS** (ThinkSystem NE/G8xxx data-center switches):
+  - **Lenovo CNOS** (ThinkSystem NE2572, NE0152T – CNOS 10.10.8.0 in use;
+    G8272 when converted to CNOS):
     `community.network` has `cnos` cliconf/terminal plugins and
     `cnos_command` / `cnos_facts`.
-  - **Lenovo ENOS** (older RackSwitch / Flex System): `enos` plugins and
+  - **Lenovo ENOS** (RackSwitch G8272 with its original firmware, Flex
+    System): `enos` plugins and
     `enos_command` / `enos_facts`.
   - **FS (FSOS):** the CLI is Cisco-IOS-like. Ansible has no FS plugin, so
     this needs `ansible_network_os` set to a compatible terminal (to be
@@ -576,12 +604,23 @@ vendors and models.
 **Topology discovery**
 - Task `net_topology` (manual or periodic), started on one or more **seed
   switches**.
-- **Ensure LLDP is on:** if LLDP is off globally or on ports, it is enabled
-  through the platform's `lldp_enable.yml`. Every change is listed in the
-  result and the audit log.
-  - `enable_lldp` (default on, can be switched off for report only)
-  - `save_config`: write the running config to the startup config (yes / no –
-    open question)
+- **LLDP is required (decided):** the topology needs LLDP on the switches.
+  The UI says so before a discovery starts (run dialog of `net_topology`
+  and the empty Topology page: "Topology discovery needs LLDP on the
+  switches. Symoi can enable it for you."). The user decides:
+  - **report only** – nothing is changed; switches without LLDP are listed
+    as "LLDP off" (warning) and have no links
+  - **enable temporarily** – LLDP is turned on in the running config only;
+    it is lost at the next reboot of the switch (the result says so)
+  - **enable permanently** – LLDP is turned on and the running config is
+    saved to the startup config (`write memory` / `copy running-config
+    startup-config` per platform)
+
+  Parameter `lldp_mode` = `report` | `temporary` | `permanent` (no default:
+  the run dialog asks every time). It is done through the platform's
+  `lldp_enable.yml`; every change (device, command, mode) is listed in the
+  result and the audit log. Enabling happens globally and on the ports that
+  are up.
 - **Crawl:** for each LLDP neighbor that has a management address and a
   supported platform (recognized from its system description), Symoi tries
   to log in **with the credentials of the device it was found on**. If that
@@ -632,6 +671,60 @@ vendors and models.
 **Console:** the planned console button (12.3) also works for switches (ssh
 to the CLI).
 
+**SNMP as an option (decided)**
+- Every switch can be polled over **SNMP** in addition to (or instead of)
+  the CLI. Per device: `snmp_version` (`2c` / `3`), community (v2c) or
+  user + auth / priv protocol and passwords (v3) – stored like the other
+  secrets, never returned by the API.
+- Collection: native playbooks with `community.general.snmp_facts` and
+  `snmpbulkwalk` (net-snmp on the Symoi host, `delegate_to: localhost`),
+  parsed in Jinja into the same normalized structures as the CLI drivers.
+  Standard MIBs, so it works for most vendors without a driver:
+  SNMPv2-MIB (sysDescr, sysName, sysUpTime), ENTITY-MIB (model, serial,
+  firmware), IF-MIB (ifXTable: state, speed, alias, 64-bit counters),
+  EtherLike-MIB (duplex), LLDP-MIB (neighbors), Q-BRIDGE-MIB / BRIDGE-MIB
+  (MAC table, VLANs), POWER-ETHERNET-MIB (PoE), ENTITY-SENSOR-MIB
+  (temperature, fans) where available.
+- A device's `collection` setting chooses `cli`, `snmp` or `snmp+cli`
+  (counters and MAC table via SNMP; LLDP enabling and details via CLI).
+  SNMP never changes the configuration (read-only community / user).
+- *Probe capabilities* tries SNMP (sysObjectID → vendor / platform) when
+  SSH is not configured.
+
+**MAC address table history (decided)**
+- New task kind `net_mac_table` (periodic, default every 15 min) reads the
+  MAC address table of every switch (CLI `show mac address-table` per
+  platform, or Q-BRIDGE-MIB `dot1qTpFdbPort` / BRIDGE-MIB via SNMP): MAC,
+  VLAN, port, type (dynamic / static).
+- Stored with timestamps in a dedicated table instead of `results` (large,
+  queried by MAC):
+  `mac_sightings (mac MACADDR, device_id, port, vlan, first_seen, last_seen)`
+  – one row per stay of a (mac, device, port, vlan) combination: a run that
+  sees it again only moves `last_seen`; a new port or VLAN opens a new row.
+  Indexes on `mac` and `(device_id, last_seen)`.
+- Ports that are LLDP links to another managed switch are flagged, so the
+  trace can tell the **edge port** (where the device is plugged in) from
+  ports where the MAC is only seen in transit.
+- Retention: `mac_retention_days` (default 90), independent of the result
+  retention.
+- Optional enrichment: vendor from the OUI (offline IEEE list shipped with
+  Symoi), IP address from ARP / neighbor tables of firewalls and servers
+  (`ip neigh`, `arp -an`) when available.
+
+**MAC trace (decided)** – new page **Network → MAC trace**
+- Input: a MAC address in any common notation (`aa:bb:cc:dd:ee:ff`,
+  `aa-bb-…`, `aabb.ccdd.eeff`, without separators, any case), or a prefix /
+  OUI to list all matches.
+- Result: where the MAC **is** seen now (latest run) and **was** seen:
+  switch, port (with description), VLAN, first and last seen, and edge port
+  vs. uplink. Edge ports first, then a timeline of the stays. Known IP
+  address and vendor when available; links to the device and port.
+- API: `GET /api/mac-trace?mac=…` → `{mac, vendor, current: Sighting[],
+  history: Sighting[]}`; viewers may use it.
+- Tests: unit tests for MAC normalization and stay merging, playbook tests
+  with recorded MAC tables (CLI output and SNMP walk fixtures), an API test,
+  vitest, Playwright for the page.
+
 **Dependencies:** `ansible.netcommon`, `ansible.utils`, `community.network`
 (already installed here), `ansible-pylibssh` or `paramiko`. To be added to
 `requirements.txt` / `install-deps.sh`.
@@ -651,18 +744,24 @@ to the CLI).
 
 **Open questions**
 1. Which models and firmware exactly?
-   - Lenovo: CNOS (ThinkSystem NE…) or ENOS (RackSwitch G8xxx / Flex)?
+   - ~~Lenovo~~ – answered: **ThinkSystem NE2572** and **NE0152T** with
+     CNOS 10.10.8.0 (platform `lenovo_cnos`), and **RackSwitch G8272**.
+     The G8272 ships with ENOS and can be converted to CNOS; *Probe
+     capabilities* tells them apart from `show version` and picks
+     `lenovo_enos` or `lenovo_cnos`. CNOS is implemented first (two of
+     three models); recorded outputs of `show version`, `show interface
+     brief`, `show lldp neighbors detail`, `show mac address-table` and
+     `show running-config | section lldp` from one NE2572 and the G8272 are
+     still needed for the parsers and fixtures.
    - FS: which series (S3900, S5850, …) and OS version?
    - Recorded `show version`, `show interface status` and
      `show lldp neighbors detail` outputs, or test access, are needed for the
      parsers.
-2. LLDP enabling:
-   - Also save the configuration (`write memory`), or the running config
-     only?
-   - Enable LLDP on all ports or only on uplinks / trunks?
+2. ~~LLDP enabling~~ – decided: the user chooses report / temporary /
+   permanent per run (see above).
 3. Add discovered devices automatically, or only propose them?
-4. Is SNMP allowed as an addition (cheaper polling of counters), or CLI
-   only?
+4. ~~SNMP~~ – decided: SNMP is an option per device. Which version and
+   credentials (v2c community / v3 user) are used in the network?
 
 ### 12.5 Failed systemd services and disk health
 
@@ -693,3 +792,184 @@ Specified in § 8 (Notifications).
     retry after a failure, reset on update)
   - vitest `lib/notifications.test.ts`
   - Playwright `e2e/notifications.spec.ts`
+
+### 12.7 Generic task options and run targets
+
+**Goal:** every task – built-in kinds and own playbooks – describes its
+options in one schema: data type, help text, an example of the expected
+input, and the checks (regex, range, choices). The UI builds the "Run with
+options" dialog, the task editor and the per-run overrides from it and
+checks the input while the user types; the backend checks again
+(authoritative). Plus one server / group dropdown when running a task from
+the Tasks page.
+
+**Today:** `ParamSpec {key, label, type (string | number | boolean |
+string_list), default, help}`; the real checks are hand-written in
+`kinds.rs::validate_value`, invisible to the UI. Own playbooks have no
+declared options.
+
+**Option schema (`OptionSpec`)** – one JSON shape, served by
+`GET /api/task-kinds` and per own playbook:
+
+| Field | Meaning |
+|---|---|
+| `key` | variable name in the playbook; `^[a-z][a-z0-9_]{0,63}$`, never `ansible_*` / `symo_*` |
+| `label` | short label |
+| `type` | `string`, `text` (multi-line), `integer`, `number`, `boolean`, `enum`, `multi_enum`, `string_list`, `duration` (seconds; UI accepts "15m", "2h"), `size` (bytes; UI accepts "10G"), `time` (HH:MM), `cidr`, `host`, `path`, `secret` |
+| `help` | explanation under the field (markdown subset: code, links) |
+| `example` | a valid example value: placeholder and part of the error text ("e.g. `nginx.service`") |
+| `default` | used when the field is empty; `null` = no value |
+| `required` | must be set |
+| `pattern` | regex every value (every list item) must match in full; the subset both ECMAScript and the Rust `regex` crate understand (no look-around, no back-references) – a unit test compiles every built-in pattern in both dialects |
+| `pattern_hint` | human text for a mismatch ("letters, digits, `-` and `_`") |
+| `min` / `max` | numbers, durations, sizes: range; strings: length; lists: item count |
+| `options` | `enum` / `multi_enum`: `[{value, label, help?}]` |
+| `item` | `string_list`: checks for every item (`pattern`, `pattern_hint`, `min` / `max` length) |
+| `depends_on` | `{key, equals}` – only shown / checked when another option has that value |
+| `changes_server` | this option makes the run change the server (shown with a warning) |
+| `group` | section title in long forms ("Thresholds", "Advanced") |
+
+Type semantics (shared by backend and UI): input is coerced first (trim,
+"15m" → 900, "10G" → 10737418240, "yes"/"no" → boolean, comma or
+new-line separated lists), then checked: required → type → options →
+pattern → min / max → depends_on. Every error names the field, the rule and
+the example.
+
+- **Built-in kinds:** `ParamSpec` becomes `OptionSpec`. The regexes and
+  ranges now buried in `validate_value` move into the specs, so the UI can
+  show and apply them. `sanitize_params` validates generically from the
+  spec; checks a schema cannot express stay as a small per-kind hook.
+- **Own playbooks:** options are declared in the playbook itself, in a play
+  variable the backend reads when the playbook is saved (no extra file):
+
+  ```yaml
+  - hosts: all
+    vars:
+      symoi_options:
+        - key: service
+          label: Service
+          type: string
+          pattern: '^[A-Za-z0-9@._-]+$'
+          pattern_hint: a systemd unit name
+          example: nginx.service
+          required: true
+          help: The unit to restart.
+  ```
+
+  The declaration is validated on save (known fields, valid regex, the
+  default passes its own checks); an invalid one rejects the playbook with
+  the reason. Values reach the playbook via `vars.json` as today and stay
+  data (the existing no-templating rule).
+- **Frontend:** one `OptionForm` component renders every type (inputs,
+  selects, chips for lists, duration / size with unit parsing), validates
+  with the same rules (`lib/options.ts`) and shows help, example and the
+  error next to the field. Used by the task editor, "Run with options",
+  group run presets and per-run overrides.
+- **Secrets** (`type: secret`) are never returned and never appear in run
+  output (`no_log` on tasks using them; a test checks the built-in kinds).
+
+**Run targets from the Tasks page**
+- The run button of a task opens a dialog with a searchable multi-select
+  **target dropdown**: "All assigned servers" (today), single **servers**
+  and **groups** (with member count; groups expand to their members).
+  Disabled servers and servers that do not support the kind are greyed out
+  with the reason.
+- The same dialog holds the option form, so one run can use custom values
+  on a chosen set of servers.
+- API: `POST /api/tasks/{id}/run {server_ids?: number[], group_ids?:
+  number[], overrides?: {...}}` (today: one `server_id`, kept for
+  compatibility). The union of servers and group members, minus
+  unsupported / disabled ones, is queued; the answer is `{queued, skipped:
+  [{server_id, reason}]}`. Choosing servers outside the task's own targets
+  is allowed for a one-off run (the task's targets do not change).
+- Tasks that change servers keep the confirmation step listing every chosen
+  server.
+
+**Tests:** unit tests for coercion and checks of every type and for the
+regex subset; a test that every built-in spec has help and an example and
+that defaults and examples pass their own checks; parsing of own-playbook
+declarations (valid / invalid); API tests for run targets (servers, groups,
+unsupported → skipped) and option errors; vitest for `lib/options.ts`;
+Playwright for the run dialog (choose a group, enter an invalid value →
+error shown, fix it → queued).
+
+### 12.8 Plugins: switch features on and off
+
+**Goal:** task kinds, capabilities, tabs and status rules are grouped into
+**plugins**. An admin enables only the plugins in use. Example: without
+Proxmox VE, the *Proxmox VE* plugin is off, so its tasks are not seeded or
+scheduled, its tab, tiles and settings are hidden, and the capability is
+not probed.
+
+**Plugins (first cut)**
+
+| Plugin | Task kinds | Capabilities | UI |
+|---|---|---|---|
+| `core` (always on) | `ping`, `os_info`, `cpu`, `memory`, `io_pressure`, `disk`, `network`, `disk_io`, `net_io`, `packages`, `updates`, `logs`, `services`, maintenance (`upgrade`, `autoremove`, `cleanup`, `reboot`, `release_upgrade`) | `linux`, `bsd` | overview, health tabs, updates, logs, services |
+| `disk_health` | `disk_health` | – | Disk health tab |
+| `vulnerabilities` | `vulnerabilities` | – | Vulnerabilities tab, filter in Settings |
+| `containers` | `containers` | `docker`, `podman` | Containers tab |
+| `virtualization` | `libvirt`, `lxc` | `libvirt`, `lxc` | VMs / LXC tabs |
+| `lvm` | `lvm` | `lvm` | LVM tab |
+| `proxmox_ve` | `proxmox`, `backup_coverage` | `proxmox` | Proxmox VE tab |
+| `proxmox_backup` | `pbs` | `pbs` | Backup Server tab |
+| `firewalls` | `pfsense`, `opnsense` | `pfsense`, `opnsense` | Firewall tab |
+| `webservers` | `webserver` | `apache`, `nginx` | Web server tab |
+| `llm_analysis` | `log_analysis` | – | Analysis tab, LLM settings |
+| `network_analysis` | – (live capture) | – | Network → Network Analysis |
+| `notifications` | – | – | Settings → Notifications |
+| `console` | – | – | Console button |
+| `network_devices` (12.4) | `net_info`, `net_ports`, `net_topology`, `net_mac_table` | `switch`, platforms | Topology, MAC trace, Devices filter |
+| `custom_playbooks` | own playbooks | – | playbook editor (today the config flag `custom_playbooks`) |
+
+Plugins can depend on others (`proxmox_backup` coverage needs
+`proxmox_ve` for `backup_coverage`; `network_devices` needs nothing).
+
+**Declaration (backend, single source):** a static registry
+`plugins.rs` – `Plugin {id, label, description, kinds, capabilities,
+depends_on, default_enabled}`; every `TaskKind` belongs to exactly one
+plugin (a unit test checks that). Later, a plugin can also be a directory
+`ansible/plugins/<id>/` with playbooks, a manifest (`plugin.yaml`: id,
+label, kinds with their option specs from 12.7, capability probes) and an
+optional UI tab definition rendered generically (tables / key-values from
+the result JSON) – the step towards third-party plugins without a
+backend build.
+
+**Behavior when a plugin is off**
+- its kinds are not seeded and not scheduled; existing tasks of the kind
+  stay in the database but are shown as "plugin disabled" and cannot be
+  run (API: 409 with the reason)
+- its status rules are skipped (no issues from old results); its results
+  are kept (retention removes them over time) and come back when the
+  plugin is enabled again
+- its capabilities are not probed; its tabs, overview tiles, settings
+  sections and sidebar entries are hidden; its API routes answer 404
+  `plugin_disabled`
+- turning a plugin on seeds its default tasks (like `seed_default_tasks`
+  today) and starts probing its capabilities on the next `os_info` run
+
+**Settings → Plugins (admin):** a list with label, description, the task
+kinds and capabilities it brings, how many servers have its capability,
+and a switch. Disabling asks for confirmation and names the tasks that
+stop. Stored in the `settings` table (`plugins: {id: bool}`); defaults: all
+on for existing installations (no change on upgrade), first-run wizard
+suggestion based on the detected capabilities ("no Proxmox found – turn
+off Proxmox VE?").
+
+**API:** `GET /api/plugins` → `[{id, label, description, enabled,
+kinds, capabilities, depends_on, servers_with_capability}]` (viewers: the
+UI needs it to hide things); `PUT /api/plugins/{id} {enabled}` (admin,
+audit-logged). `/api/version` → `features.plugins` lists the enabled ids.
+The frontend gets them once (with `me`) and hides tabs / routes / sidebar
+entries through one `usePlugin(id)` hook.
+
+**Config export / import:** the plugin switches are part of the general
+settings.
+
+**Tests:** unit tests (every kind in exactly one plugin, dependencies
+resolvable, disabled plugins skip seeding / scheduling / status rules);
+API tests (list, toggle, audit, 409 on running a disabled kind, 404 on a
+disabled plugin's routes); vitest for the tab / sidebar filtering;
+Playwright (disable *Proxmox VE* → its tab and settings disappear,
+enable again → back).
+

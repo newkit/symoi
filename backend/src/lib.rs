@@ -21,6 +21,7 @@ pub mod scheduler;
 pub mod settings;
 pub mod sshkeys;
 pub mod status;
+pub mod vulns;
 
 use std::sync::Arc;
 

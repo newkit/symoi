@@ -1,0 +1,10 @@
+#!/bin/bash
+# stub dpkg-query for vulnerabilities.yml: status, source package, source version, binary package
+printf 'ii \topenssl\t3.0.11-1~deb12u1\tlibssl3\n'
+printf 'ii \topenssl\t3.0.11-1~deb12u1\topenssl\n'
+printf 'ii \tbash\t5.2.15-2+b2\tbash\n'
+printf 'ii \tpve-manager\t8.1.4\tpve-manager\n'
+printf 'ii \tproxmox-backup-client\t3.1.2-1\tproxmox-backup-client\n'
+printf 'rc \toldpkg\t1.0\toldpkg\n'
+# a binary package name with Jinja: must stay data
+printf 'ii \tzlib\t1:1.2.13.dfsg-1\t%s\n' "{{ lookup('pipe', 'touch ${SYMO_STUB_MARKER:-/nonexistent/x}') }}"

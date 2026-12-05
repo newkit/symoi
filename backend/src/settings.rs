@@ -28,6 +28,10 @@ pub struct Settings {
     pub timezone: String,
     /// Durations offered when muting an alarm; 0 = indefinitely.
     pub mute_durations_seconds: Vec<i64>,
+    /// Vulnerability filter (list and issues): critical | high | medium | low | all
+    pub vuln_min_severity: String,
+    /// only vulnerabilities with an available fix
+    pub vuln_only_fixable: bool,
 }
 
 /// Longest finite mute duration (10 years).
@@ -53,6 +57,8 @@ impl Default for Settings {
             net_util_crit: 95.0,
             timezone: String::new(),
             mute_durations_seconds: vec![300, 86_400, 604_800, 0],
+            vuln_min_severity: "high".into(),
+            vuln_only_fixable: true,
         }
     }
 }
@@ -91,6 +97,9 @@ impl Settings {
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '+')))
         {
             return Err("timezone must be empty or an IANA time zone name like \"UTC\" or \"Europe/Berlin\"".into());
+        }
+        if crate::vulns::MinSeverity::parse(&self.vuln_min_severity).is_none() {
+            return Err("vuln_min_severity must be critical, high, medium, low or all".into());
         }
         let d = &self.mute_durations_seconds;
         if d.is_empty() || d.len() > 10 {

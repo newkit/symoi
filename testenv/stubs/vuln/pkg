@@ -1,0 +1,9 @@
+#!/bin/bash
+# stub pkg audit [-F] --raw=json-compact (exit 1 = vulnerable packages found)
+# STUB_PKG_FETCH_FAIL=1: fetching the database (-F) fails
+if [ "$1" != audit ]; then echo "stub pkg: unsupported $*" >&2; exit 2; fi
+if [ "$2" = -F ] && [ -n "$STUB_PKG_FETCH_FAIL" ]; then
+    echo "pkg: cannot fetch vuln.xml: No address record" >&2; exit 3
+fi
+echo '{"pkg_count":120,"packages":{"curl":{"version":"8.1.0","issue_count":1,"issues":[{"Affected":["curl<8.4.0"],"description":"curl -- SOCKS5 heap buffer overflow","cve":["CVE-2023-38545","CVE-2023-38546"],"url":"https://vuxml.freebsd.org/freebsd/d6c19e8c-6806-11ee-9464-b42e991fc52e.html"}]},"sudo":{"version":"1.9.14","issue_count":1,"issues":[{"Affected":["sudo>=1.8<1.9.15p5"],"description":"sudo -- row hammer attack","cve":[],"url":"https://vuxml.freebsd.org/freebsd/abcdef12-3456-11ee-0000-000000000000.html"}]}}}'
+exit 1

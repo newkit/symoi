@@ -19,6 +19,7 @@ in a web UI with a green / yellow / red status per server.
 | Status | libvirt virtual machines (state, vCPUs, memory, autostart), storage pools, networks | `libvirt.yml` |
 | Status | LXC system containers (classic LXC, LXD, Incus): state, autostart, IPv4, memory, CPU time | `lxc.yml` |
 | Status | Systemd: failed units (services, timers, mounts, …) and required services that must be running | `services.yml` |
+| Status | Vulnerabilities (CVEs) of the installed packages: OSV.dev (Debian/Ubuntu/Proxmox, opt-in), dnf security advisories (Fedora/RHEL), pkg audit (FreeBSD/pfSense/OPNsense) | `vulnerabilities.yml` |
 | Status | Disk health: SMART / NVMe (smartctl), Linux software RAID (`/proc/mdstat`), ZFS pools | `disk_health.yml` |
 | Status | LVM: volume groups, physical volumes (missing), logical volumes (state, health), thin pool / snapshot usage | `lvm.yml` |
 | Status | Proxmox VE: quorum, nodes, VMs/containers, storages, last backup jobs (`pvesh`) | `proxmox.yml` |
@@ -462,6 +463,33 @@ reallocated sectors, media errors, grown defects, CRC errors (often the cable), 
 endurance used, temperature above the warning threshold (default 55 °C), a running RAID
 resync / recovery, pool capacity above the disk warning threshold. Virtual disks without SMART
 are listed with the reason and are not an issue.
+
+### Vulnerabilities (CVEs)
+
+The *Vulnerabilities* task (daily) lists known vulnerabilities of the installed packages with
+severity, installed and fixed version and a link to the advisory:
+
+* **Fedora / RHEL / Alma / Rocky:** the security advisories of `dnf` / `dnf5` for available
+  updates (`--updates --security --with-cve`); nothing leaves the server. Advisories an installed
+  newer version already fixes (several kernels installed) are dropped.
+* **Debian / Ubuntu / Proxmox VE / PBS:** [OSV.dev](https://osv.dev). This is **opt-in**: switch
+  on *Query OSV.dev* in the task parameters. The names and versions of the installed source
+  packages (no host names) are then sent from the Symoi host to `api.osv.dev`. Proxmox's own
+  packages are in no CVE database and are listed as *not covered*.
+* **FreeBSD / pfSense / OPNsense:** `pkg audit` (VuXML; refreshes the database with `-F`, falls
+  back to the existing one when that fails). VuXML has no severity, so these entries are
+  *unknown* – set the filter to *all* to see them as issues.
+
+Severity scale: critical / high / medium / low / unknown. The distribution's own rating (Debian
+urgency, Ubuntu priority, Red Hat severity) wins, otherwise the CVSS v3 base score is computed
+from the advisory's vector.
+
+The **vulnerability filter** (Settings → General → *Vulnerability filter*, default: high and
+above, only with an available fix) decides which entries become issues: one issue per package,
+critical when a critical / high vulnerability has a fix, otherwise a warning. A task can
+override it (parameters *Minimum severity* / *Only with a fix*). The server's *Vulnerabilities*
+tab shows the list with a view filter and search; admins can save the view filter as the global
+filter there.
 
 ### LVM and LXC
 

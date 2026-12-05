@@ -1,0 +1,331 @@
+---
+# Status: known vulnerabilities (CVEs) of the installed packages.
+#   Debian / Ubuntu / Proxmox VE / PBS: OSV.dev (opt-in parameter `osv`: the
+#     names and versions of the installed source packages are sent to
+#     api.osv.dev; the requests are made from the Symoi host)
+#   Fedora / RHEL / Alma / Rocky: the security advisories of dnf / dnf5
+#     (`--updates --security --with-cve`: advisories of available updates;
+#     `--assumeno`: never import keys or ask), no external service. The
+#     backend also drops entries the newest installed version already fixes
+#     (several kernels installed).
+#   FreeBSD / pfSense / OPNsense: `pkg audit` (VuXML)
+# Proxmox's own packages (pve-*, proxmox-*, …) are in no CVE database and are
+# listed as "not covered". The backend computes the severity (distribution
+# rating, else CVSS v3 base score) and applies the saved filter.
+# Parameters: osv (bool), min_severity / only_fixable (filter override, ""
+#   = the global setting; echoed in the result for the status rules)
+# Output: {available, source, ecosystem, error, checked_packages,
+#          not_covered, vulns: [{id, aliases, package, binaries, installed,
+#          fixed, summary, url, rating, cvss}], filter}
+- name: Collect known vulnerabilities
+  hosts: all
+  gather_facts: false
+  environment: "{{ symo_tool_env }}"
+  become: "{{ use_become | default(false) | bool }}"
+  vars:
+    osv_url: "{{ symo_osv_url | default('https://api.osv.dev') }}"
+    os_release_path: "{{ symo_os_release | default('/etc/os-release') }}"
+    # Proxmox packages: no CVE database knows them
+    not_covered_re: '^(pve-|proxmox-|libpve|libproxmox|pbs-|libpbs|libproxmox|proxmox$)'
+    osv_enabled: "{{ osv | default(false) | bool }}"
+  tasks:
+    - name: Find the package manager
+      ansible.builtin.shell: "command -v {{ item }}"
+      loop: [dpkg-query, rpm, dnf5, dnf, pkg]
+      register: tools
+      changed_when: false
+      failed_when: false
+
+    - name: Choose the data source
+      ansible.builtin.set_fact:
+        # symo_vuln_backend: test hook (not a task parameter)
+        backend: >-
+          {{ symo_vuln_backend | default('dpkg' if tools.results[0].rc == 0
+             else 'dnf' if tools.results[1].rc == 0 and (tools.results[2].rc == 0 or tools.results[3].rc == 0)
+             else 'pkg' if tools.results[4].rc == 0 else 'none') }}
+        dnf_cmd: "{{ symo_dnf_cmd | default('dnf5' if tools.results[2].rc == 0 else 'dnf') }}"
+
+    # ---------------- Debian / Ubuntu: OSV.dev ----------------
+    - name: Debian family
+      when: backend == 'dpkg'
+      block:
+        - name: Installed packages with their source package
+          ansible.builtin.command:
+            argv: [dpkg-query, -W, "-f=${db:Status-Abbrev}\t${source:Package}\t${source:Version}\t${Package}\n"]
+          register: dpkg
+          changed_when: false
+
+        - name: Read /etc/os-release
+          ansible.builtin.slurp:
+            src: "{{ os_release_path }}"
+          register: os_release
+
+        - name: Source packages and OSV ecosystem
+          ansible.builtin.set_fact:
+            os_rel: >-
+              {%- set kv = {} -%}
+              {%- for l in (os_release.content | b64decode).splitlines() if '=' in l -%}
+                {%- set _ = kv.update({l.split('=', 1)[0]: l.split('=', 1)[1] | trim | regex_replace('^["\']|["\']$', '')}) -%}
+              {%- endfor -%}
+              {{ kv }}
+            sources: >-
+              {%- set ns = namespace(m={}, order=[]) -%}
+              {%- for line in dpkg.stdout_lines -%}
+                {%- set f = line.split('\t') -%}
+                {%- if f | length >= 4 and f[0].startswith('ii') and f[1] and f[2] -%}
+                  {%- set key = f[1] ~ ' ' ~ f[2] -%}
+                  {%- if key not in ns.m -%}
+                    {%- set ns.order = ns.order + [key] -%}
+                    {%- set _ = ns.m.update({key: {'name': f[1], 'version': f[2], 'binaries': []}}) -%}
+                  {%- endif -%}
+                  {%- set _ = ns.m[key].binaries.append(f[3]) -%}
+                {%- endif -%}
+              {%- endfor -%}
+              {%- set out = [] -%}
+              {%- for k in ns.order -%}{%- set _ = out.append(ns.m[k]) -%}{%- endfor -%}
+              {{ out }}
+
+        - name: Covered packages
+          ansible.builtin.set_fact:
+            ecosystem: >-
+              {%- set id = os_rel.ID | default('') | lower -%}
+              {%- set ver = os_rel.VERSION_ID | default('') -%}
+              {%- if not ver -%}
+              {%- elif id == 'debian' or 'debian' in (os_rel.ID_LIKE | default('')) and id != 'ubuntu' -%}Debian:{{ ver.split('.')[0] }}
+              {%- elif id == 'ubuntu' -%}Ubuntu:{{ ver }}{{ ':LTS' if 'LTS' in os_rel.VERSION | default('') else '' }}
+              {%- endif -%}
+            covered: "{{ sources | rejectattr('name', 'match', not_covered_re) | list }}"
+            not_covered: "{{ sources | selectattr('name', 'match', not_covered_re) | map(attribute='name') | unique | list }}"
+
+        - name: Query lists for OSV.dev
+          ansible.builtin.set_fact:
+            osv_queries: >-
+              {%- set q = [] -%}
+              {%- for s in covered -%}
+                {%- set _ = q.append({'package': {'name': s.name, 'ecosystem': ecosystem}, 'version': s.version}) -%}
+              {%- endfor -%}
+              {{ q }}
+          when: osv_enabled and ecosystem
+
+        - name: Ask OSV.dev which packages are affected
+          ansible.builtin.uri:
+            url: "{{ osv_url }}/v1/querybatch"
+            method: POST
+            body_format: json
+            body: "{{ {'queries': item} }}"
+            return_content: true
+            timeout: 60
+          loop: "{{ osv_queries | batch(500) | list }}"
+          loop_control:
+            label: "{{ item | length }} packages"
+          register: osv_batch
+          failed_when: false
+          delegate_to: localhost
+          become: false
+          when: osv_enabled and ecosystem
+
+        - name: Affected packages
+          ansible.builtin.set_fact:
+            osv_errors: "{{ osv_batch.results | default([]) | rejectattr('status', 'defined') | list + (osv_batch.results | default([]) | selectattr('status', 'defined') | rejectattr('status', 'equalto', 200) | list) }}"
+            affected: >-
+              {%- set ns = namespace(out=[]) -%}
+              {%- for r in osv_batch.results | default([]) if r.status | default(0) == 200 -%}
+                {%- set bi = loop.index0 -%}
+                {%- for res in (r.json | default({})).results | default([]) -%}
+                  {%- if res.vulns | default([]) -%}{%- set ns.out = ns.out + [covered[bi * 500 + loop.index0]] -%}{%- endif -%}
+                {%- endfor -%}
+              {%- endfor -%}
+              {{ ns.out }}
+          when: osv_enabled and ecosystem
+
+        - name: Vulnerability details per affected package
+          ansible.builtin.uri:
+            url: "{{ osv_url }}/v1/query"
+            method: POST
+            body_format: json
+            body: "{{ {'package': {'name': item.name, 'ecosystem': ecosystem}, 'version': item.version} }}"
+            return_content: true
+            timeout: 60
+          loop: "{{ affected | default([]) }}"
+          loop_control:
+            label: "{{ item.name }}"
+          register: osv_vulns
+          failed_when: false
+          delegate_to: localhost
+          become: false
+          when: osv_enabled and ecosystem and not osv_errors
+
+        - name: Vulnerabilities from OSV.dev
+          ansible.builtin.set_fact:
+            vulns: >-
+              {%- set ns = namespace(out=[]) -%}
+              {%- for r in osv_vulns.results | default([]) if r.status | default(0) == 200 -%}
+                {%- set src = r.item -%}
+                {%- for v in (r.json | default({})).vulns | default([]) -%}
+                  {%- set f = namespace(fixed=none, rating=none, cvss=[]) -%}
+                  {%- for s in v.severity | default([]) -%}
+                    {%- if (s.type | default('')).startswith('CVSS_V') -%}{%- set f.cvss = f.cvss + [s.score] -%}
+                    {%- elif s.type | default('') == 'Ubuntu' and f.rating is none -%}{%- set f.rating = s.score -%}{%- endif -%}
+                  {%- endfor -%}
+                  {%- for a in v.affected | default([]) if (a.package | default({})).name | default('') == src.name -%}
+                    {%- for s in a.severity | default([]) if (s.type | default('')).startswith('CVSS_V') -%}{%- set f.cvss = f.cvss + [s.score] -%}{%- endfor -%}
+                    {%- set urgency = (a.ecosystem_specific | default({})).urgency | default(none) -%}
+                    {%- if urgency and f.rating is none -%}{%- set f.rating = urgency -%}{%- endif -%}
+                    {%- for rg in a.ranges | default([]) -%}
+                      {%- for ev in rg.events | default([]) if ev.fixed is defined -%}{%- set f.fixed = ev.fixed -%}{%- endfor -%}
+                    {%- endfor -%}
+                  {%- endfor -%}
+                  {%- set ns.out = ns.out + [{
+                       'id': v.id,
+                       'aliases': ((v.aliases | default([])) + (v.upstream | default([])) + [v.id]) | select('match', '^CVE-\d+-\d+$') | unique | list,
+                       'package': src.name, 'binaries': src.binaries, 'installed': src.version, 'fixed': f.fixed,
+                       'summary': (v.summary | default((v.details | default('')).splitlines() | first | default(''))) | truncate(300),
+                       'url': 'https://osv.dev/vulnerability/' ~ v.id,
+                       'rating': f.rating, 'cvss': f.cvss | unique | list}] -%}
+                {%- endfor -%}
+              {%- endfor -%}
+              {{ ns.out }}
+            vuln_error: >-
+              {{ none if not osv_enabled or not ecosystem else
+                 ('OSV.dev: ' ~ (osv_errors[0].msg | default('HTTP ' ~ osv_errors[0].status | default('?'))) | truncate(300)) if osv_errors
+                 else none }}
+            checked: "{{ covered | length }}"
+
+    # ---------------- Fedora / RHEL family: dnf advisories ----------------
+    - name: RPM family
+      when: backend == 'dnf'
+      block:
+        - name: Security advisories with CVE ids
+          ansible.builtin.command:
+            argv: "{{ [dnf_cmd, '-q', '--assumeno', 'advisory', 'list', '--updates', '--security', '--with-cve'] if dnf_cmd == 'dnf5'
+                      else [dnf_cmd, '-q', '--assumeno', 'updateinfo', 'list', '--updates', '--security', '--with-cve'] }}"
+          register: advisories
+          changed_when: false
+          failed_when: false
+          timeout: 300
+
+        - name: Installed versions
+          ansible.builtin.command:
+            argv: [rpm, -qa, --qf, "%{NAME}\t%{EPOCHNUM}:%{VERSION}-%{RELEASE}\t%{SOURCERPM}\n"]
+          register: rpms
+          changed_when: false
+
+        - name: Vulnerabilities from the advisories
+          ansible.builtin.set_fact:
+            vulns: >-
+              {%- set inst = {} -%}
+              {#- every installed version (install-only packages like the kernel have several); "0:" epochs dropped -#}
+              {#- source package of every binary (kernel-core → kernel): one entry per CVE and source -#}
+              {%- set srpm = {} -%}
+              {%- for l in rpms.stdout_lines if '\t' in l -%}
+                {%- set f = l.split('\t') -%}
+                {%- set _ = inst.update({f[0]: (inst.get(f[0], []) + [f[1] | regex_replace('^0:', '')])}) -%}
+                {%- if f | length > 2 and f[2] != '(none)' -%}
+                  {%- set _ = srpm.update({f[0]: f[2] | regex_replace('-[^-]+-[^-]+\.src\.rpm$', '')}) -%}
+                {%- endif -%}
+              {%- endfor -%}
+              {%- set ns = namespace(out=[], seen=[]) -%}
+              {%- set sev_words = ['critical', 'important', 'moderate', 'low', 'none', 'unknown', 'unspecified'] -%}
+              {%- for line in advisories.stdout_lines if advisories.rc == 0 -%}
+                {%- set f = line.split() -%}
+                {%- set p = namespace(i=-1) -%}
+                {%- for k in range(1, f | length) if p.i < 0 and (f[k].split('/')[0] | lower) in sev_words -%}{%- set p.i = k -%}{%- endfor -%}
+                {%- if p.i > 0 and f | length > p.i + 1 and f[0] is match('^[A-Za-z0-9][A-Za-z0-9:._-]+$') -%}
+                  {%- set nevra = f[p.i + 1] -%}
+                  {%- set m = nevra | regex_search('^(.+)-(?:\d+:)?[^-]+-[^-]+\.[^.]+$', '\\1') -%}
+                  {%- if m -%}
+                    {%- set name = m[0] -%}
+                    {%- set key = f[0] ~ ' ' ~ name -%}
+                    {%- if key not in ns.seen -%}
+                      {%- set ns.seen = ns.seen + [key] -%}
+                      {%- set sev = f[p.i].split('/')[0] -%}
+                      {%- set ns.out = ns.out + [{'id': f[0], 'aliases': [f[0]] if f[0] is match('^CVE-') else [],
+                           'package': srpm.get(name, name), 'binaries': [name], 'installed': (inst.get(name) | join(', ')) if inst.get(name) else none, 'fixed': nevra[name | length + 1:] | regex_replace('\.[^.]+$', ''),
+                           'summary': none,
+                           'url': ('https://access.redhat.com/security/cve/' ~ f[0]) if f[0] is match('^CVE-') else none,
+                           'rating': none if (sev | lower) in ['none', 'unknown', 'unspecified'] else sev, 'cvss': []}] -%}
+                    {%- endif -%}
+                  {%- endif -%}
+                {%- endif -%}
+              {%- endfor -%}
+              {{ ns.out }}
+            vuln_error: "{{ none if advisories.rc == 0 else ((advisories.stderr | default('') | trim | truncate(300)) or (dnf_cmd ~ ' failed (rc ' ~ advisories.rc ~ ')')) }}"
+            checked: "{{ rpms.stdout_lines | length }}"
+            not_covered: []
+            ecosystem: "{{ dnf_cmd }}"
+
+    # ---------------- FreeBSD / pfSense / OPNsense: pkg audit ----------------
+    - name: FreeBSD family
+      when: backend == 'pkg'
+      block:
+        - name: Fetch the vulnerability database and audit
+          ansible.builtin.command:
+            argv: [pkg, audit, -F, --raw=json-compact]
+          register: audit_f
+          changed_when: false
+          failed_when: false
+          timeout: 300
+
+        - name: Audit with the existing database (fetch failed)
+          ansible.builtin.command:
+            argv: [pkg, audit, --raw=json-compact]
+          register: audit_local
+          changed_when: false
+          failed_when: false
+          when: not (audit_f.stdout | default('') | trim).startswith('{')
+
+        - name: Vulnerabilities from VuXML
+          ansible.builtin.set_fact:
+            audit_json: >-
+              {%- set out = audit_f.stdout if (audit_f.stdout | default('') | trim).startswith('{') else (audit_local.stdout | default('')) -%}
+              {{ (out | from_json) if (out | trim).startswith('{') else {} }}
+
+        - name: Vulnerability list
+          ansible.builtin.set_fact:
+            vulns: >-
+              {%- set ns = namespace(out=[]) -%}
+              {%- for name, p in (audit_json.packages | default({})).items() -%}
+                {%- for i in p.issues | default([]) -%}
+                  {%- set cves = i.cve | default([]) | list -%}
+                  {%- set vid = (i.url | default('')) | regex_replace('^.*/', '') | regex_replace('\.html$', '') -%}
+                  {%- set fx = namespace(v=none) -%}
+                  {%- for a in i.Affected | default([]) if '<' in a -%}{%- set fx.v = a.split('<')[-1] | regex_replace('^=', '') -%}{%- endfor -%}
+                  {%- set ns.out = ns.out + [{'id': cves[0] if cves else ('VuXML-' ~ vid[:8]), 'aliases': cves,
+                       'package': name, 'binaries': [], 'installed': p.version | default(none), 'fixed': fx.v,
+                       'summary': (i.description | default('')) | truncate(300), 'url': i.url | default(none),
+                       'rating': none, 'cvss': []}] -%}
+                {%- endfor -%}
+              {%- endfor -%}
+              {{ ns.out }}
+            vuln_error: >-
+              {{ none if audit_json else ((audit_f.stderr | default('') | trim | truncate(300)) or 'pkg audit failed') }}
+            checked: "{{ audit_json.pkg_count | default(0) }}"
+            not_covered: []
+            ecosystem: VuXML
+
+    - name: Build result
+      ansible.builtin.set_fact:
+        symo_result: >-
+          {%- set off = backend == 'dpkg' and not osv_enabled -%}
+          {%- set no_eco = backend == 'dpkg' and osv_enabled and not ecosystem | default('') -%}
+          {#- available: the check could run here (an error of the run itself is in `error`) -#}
+          {{ {'available': backend != 'none' and not off and not no_eco,
+              'source': {'dpkg': 'osv', 'dnf': 'dnf', 'pkg': 'pkg'}.get(backend),
+              'ecosystem': ecosystem | default(none) or none,
+              'error': ('No supported package manager (dpkg, dnf or pkg) found' if backend == 'none'
+                        else 'OSV.dev lookup is off – enable "Query OSV.dev" in the task parameters (sends the names and versions of the installed source packages to api.osv.dev)' if off
+                        else 'No OSV.dev ecosystem for this distribution (' ~ (os_rel.PRETTY_NAME | default('unknown')) ~ ')' if no_eco
+                        else (vuln_error | default('')) or none),
+              'checked_packages': checked | default(0) | int,
+              'not_covered': not_covered | default([]),
+              'vulns': vulns | default([]),
+              'filter': {'min_severity': min_severity | default('') or none,
+                         'only_fixable': {'yes': true, 'no': false}.get(only_fixable | default(''))}} }}
+
+    - name: Write result
+      ansible.builtin.copy:
+        content: "{{ symo_result | to_json }}"
+        dest: "{{ output_file }}"
+        mode: "0600"
+      delegate_to: localhost
+      become: false

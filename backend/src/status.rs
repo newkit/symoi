@@ -3,7 +3,7 @@
 use crate::{
     kinds::{
         BackupCoverageData, ContainersData, CpuData, PbsData, FirewallData, LvmData, LxcData, ProxmoxData, WebserverData, DiskData, DiskIoData, IoPressureData, LibvirtData, NetIoData, LogAnalysisData, LogsData, MemoryData, NetworkData, OsInfoData, TaskKind,
-        ReleaseUpgradeData, UpdatesData, UpgradeData, ServicesData, DiskHealthData,
+        ReleaseUpgradeData, UpdatesData, UpgradeData, ServicesData, DiskHealthData, VulnerabilitiesData,
     },
     settings::Settings,
 };
@@ -527,6 +527,36 @@ pub fn evaluate(s: &Settings, input: &StatusInput) -> Evaluation {
             } else if z.capacity_percent >= s.disk_warn {
                 push(IssueSeverity::Warning, "disk_health", subject, format!("ZFS pool {} is {:.0}% full", z.name, z.capacity_percent));
             }
+        }
+    }
+
+    // vulnerabilities: issues per package from the entries the filter admits
+    if let Some(vd) = get::<VulnerabilitiesData>(latest, TaskKind::Vulnerabilities) {
+        if let Some(err) = vd.error.as_ref().filter(|_| vd.available) {
+            push(IssueSeverity::Warning, "vulnerabilities", None, format!("Vulnerability check failed: {}", err.chars().take(160).collect::<String>()));
+        }
+        let filter = crate::vulns::Filter::effective(s, &vd);
+        let mut by_pkg: std::collections::BTreeMap<&str, Vec<&crate::kinds::Vulnerability>> = Default::default();
+        for v in vd.vulns.iter().filter(|v| filter.admits(v)) {
+            by_pkg.entry(v.package.as_str()).or_default().push(v);
+        }
+        for (pkg, vs) in by_pkg {
+            use crate::vulns::Severity;
+            let worst = vs.iter().map(|v| Severity::parse(&v.severity)).max().unwrap_or(Severity::Unknown);
+            let urgent = vs.iter().any(|v| v.fixed.is_some() && Severity::parse(&v.severity) >= Severity::High);
+            let ids: Vec<&str> = vs.iter().map(|v| v.aliases.first().map(String::as_str).unwrap_or(v.id.as_str())).take(3).collect();
+            let more = if vs.len() > 3 { format!(" +{}", vs.len() - 3) } else { String::new() };
+            let fix = vs.iter().filter_map(|v| v.fixed.as_deref()).max_by(|a, b| a.len().cmp(&b.len()).then(a.cmp(b)));
+            let msg = format!(
+                "{pkg}: {} {} vulnerabilit{} ({}{more}){}",
+                vs.len(),
+                worst.as_str(),
+                if vs.len() == 1 { "y" } else { "ies" },
+                ids.join(", "),
+                fix.map(|f| format!(", fixed in {f}")).unwrap_or_else(|| ", no fix yet".into()),
+            );
+            let sev = if urgent { IssueSeverity::Critical } else { IssueSeverity::Warning };
+            push(sev, "vulnerabilities", Some(pkg.to_string()), msg);
         }
     }
 
@@ -1589,5 +1619,56 @@ mod tests {
         let unavailable = json!({"available": false, "uri": "qemu:///system", "version": null, "error": null, "domains": [], "pools": [], "networks": []});
         let e = eval(one(TaskKind::Libvirt, unavailable));
         assert_eq!((e.status, e.summary.vms_total), (StatusColor::Green, None));
+    }
+
+    #[test]
+    fn vulnerability_rules() {
+        let data = |vulns: Value, filter: Value| json!({
+            "available": true, "source": "osv", "ecosystem": "Debian:12", "error": null, "checked_packages": 10,
+            "not_covered": [], "vulns": vulns, "filter": filter,
+        });
+        let v = |id: &str, pkg: &str, sev: &str, fixed: Option<&str>| json!({
+            "id": id, "aliases": [id], "package": pkg, "installed": "1", "fixed": fixed, "severity": sev,
+        });
+        let list = json!([
+            v("CVE-1", "openssl", "critical", Some("3.0.2")),
+            v("CVE-2", "openssl", "medium", Some("3.0.2")),
+            v("CVE-3", "curl", "high", None),
+            v("CVE-4", "bash", "low", Some("5.3")),
+            v("CVE-5", "zlib", "unknown", None),
+        ]);
+        // default filter: high and above, only with a fix
+        let e = eval(one(TaskKind::Vulnerabilities, data(list.clone(), json!({}))));
+        let vi: Vec<&Issue> = e.issues.iter().filter(|i| i.category == "vulnerabilities").collect();
+        assert_eq!(vi.len(), 1, "{vi:?}");
+        assert_eq!((vi[0].severity, vi[0].subject.as_deref()), (IssueSeverity::Critical, Some("openssl")));
+        assert_eq!(vi[0].message, "openssl: 1 critical vulnerability (CVE-1), fixed in 3.0.2");
+        assert_eq!(e.status, StatusColor::Red);
+        // task override: everything
+        let e = eval(one(TaskKind::Vulnerabilities, data(list.clone(), json!({"min_severity": "all", "only_fixable": false}))));
+        let vi: Vec<(&str, IssueSeverity)> = e.issues.iter().filter(|i| i.category == "vulnerabilities")
+            .map(|i| (i.subject.as_deref().unwrap(), i.severity)).collect();
+        assert_eq!(vi, [("openssl", IssueSeverity::Critical), ("bash", IssueSeverity::Warning), ("curl", IssueSeverity::Warning), ("zlib", IssueSeverity::Warning)],
+            "high without a fix and low with a fix are warnings");
+        let curl = e.issues.iter().find(|i| i.subject.as_deref() == Some("curl")).unwrap();
+        assert_eq!(curl.message, "curl: 1 high vulnerability (CVE-3), no fix yet");
+        let openssl = e.issues.iter().find(|i| i.subject.as_deref() == Some("openssl")).unwrap();
+        assert!(openssl.message.starts_with("openssl: 2 critical vulnerabilities (CVE-1, CVE-2)"), "{}", openssl.message);
+        // global setting
+        let latest = one(TaskKind::Vulnerabilities, data(list.clone(), json!({})));
+        let (muted, now) = (HashSet::new(), Utc::now());
+        let input = StatusInput { enabled: true, now, last_contact: Some(now), unreachable: None, failed_runs: vec![],
+                                  latest: &latest, muted: &muted, custom: &[] };
+        let e = evaluate(&Settings { vuln_min_severity: "low".into(), ..Settings::default() }, &input);
+        assert_eq!(e.issues.iter().filter(|i| i.category == "vulnerabilities").count(), 2, "openssl + bash (fixable)");
+        // a failed check warns; a check that cannot run here (OSV off) does not
+        let mut failed = data(json!([]), json!({}));
+        failed["error"] = json!("OSV.dev: HTTP 503");
+        let e = eval(one(TaskKind::Vulnerabilities, failed));
+        assert_eq!(e.issues[0].message, "Vulnerability check failed: OSV.dev: HTTP 503");
+        let mut off = data(json!([]), json!({}));
+        off["available"] = json!(false);
+        off["error"] = json!("OSV.dev lookup is off");
+        assert!(eval(one(TaskKind::Vulnerabilities, off)).issues.is_empty());
     }
 }

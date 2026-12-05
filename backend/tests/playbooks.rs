@@ -1711,7 +1711,8 @@ async fn vulnerabilities_without_package_manager() {
 
 fn snmp_target(cfg: symoi::snmp::SnmpConfig, host: &str, default_community: Option<&str>) -> Target {
     let defaults = symoi::snmp::SnmpDefaults { community: default_community.map(Into::into) };
-    Target { snmp: Some(symoi::snmp::resolve(&cfg, host, &defaults)), ..Target::local() }
+    // a device without SSH login (switch with SNMP only): no CLI fallback
+    Target { snmp: Some(symoi::snmp::resolve(&cfg, host, &defaults)), user: String::new(), ..Target::local() }
 }
 
 fn snmp_v2(community: Option<&str>, port: u16) -> symoi::snmp::SnmpConfig {
@@ -1901,7 +1902,7 @@ async fn mac_table_playbook_q_bridge() {
     let (d, log) = mac_stub_run(&t, "q").await;
     assert!(d.available, "{:?}", d.error);
     assert_eq!(d.source.as_deref(), Some("q-bridge"));
-    let rows: Vec<_> = d.entries.iter().map(|e| (e.mac.as_str(), e.vlan, e.port.as_str(), e.if_index, e.status.as_str())).collect();
+    let rows: Vec<_> = d.entries.iter().map(|e| (e.mac.as_str(), e.vlan, e.port.as_str(), e.if_index.unwrap_or(0), e.status.as_str())).collect();
     assert_eq!(rows, [
         ("00:1b:21:aa:bb:01", Some(1), "eth-0-1", 1, "learned"),
         ("00:1b:21:aa:bb:02", Some(100), "eth-0-2", 2, "learned"),   // FDB 2 → VLAN 100 (dot1qVlanFdbId)
@@ -1910,7 +1911,7 @@ async fn mac_table_playbook_q_bridge() {
         ("52:54:00:00:00:02", Some(1), "eth-0-49", 49, "learned"),
         ("52:54:00:00:00:03", Some(1), "eth-0-49", 49, "learned"),
     ], "own MAC (self, port 0) and multicast left out");
-    let arp: Vec<_> = d.arp.iter().map(|a| (a.ip.as_str(), a.mac.as_str(), a.if_index)).collect();
+    let arp: Vec<_> = d.arp.iter().map(|a| (a.ip.as_str(), a.mac.as_str(), a.if_index.unwrap_or(0))).collect();
     assert_eq!(arp, [("10.0.1.21", "00:1b:21:aa:bb:01", 100), ("10.0.1.22", "00:1b:21:aa:bb:02", 100)], "broadcast left out");
     assert!(log.contains("-Ox udp:192.0.2.10:161 .1.3.6.1.2.1.4.22.1.2"), "ARP as hex: {log}");
     assert!(!log.contains("fs-ro"), "community on a command line: {log}");
@@ -1933,9 +1934,13 @@ async fn mac_table_playbook_bridge_fallback_and_errors() {
     let (d, _) = mac_stub_run(&snmp_target(snmp_v2(Some("wrong"), 161), "192.0.2.10", None), "q").await;
     assert!(!d.available && d.error.as_deref().unwrap().starts_with("no SNMP response"), "{:?}", d.error);
     // not configured
-    let o = runner().run("mac_table.yml", &Target::local(), &json!({})).await.unwrap();
+    let no_ssh = Target { user: String::new(), ..Target::local() };
+    let o = runner().run("mac_table.yml", &no_ssh, &json!({})).await.unwrap();
     let d: MacTableData = serde_json::from_value(TaskKind::MacTable.normalize_output(o.result.unwrap()).unwrap()).unwrap();
     assert_eq!(d.error.as_deref(), Some("SNMP is not configured for this device"));
+    let o = runner().run("mac_table.yml", &no_ssh, &json!({"mac_source": "cli"})).await.unwrap();
+    let d: MacTableData = serde_json::from_value(TaskKind::MacTable.normalize_output(o.result.unwrap()).unwrap()).unwrap();
+    assert_eq!(d.error.as_deref(), Some("no SSH access configured for the CLI"));
 }
 
 /// The real agent of the test target serves a fake forwarding table
@@ -1953,4 +1958,146 @@ async fn mac_table_playbook_real_agent() {
     assert!(d.available && d.source.as_deref() == Some("q-bridge"), "{d:?}");
     let rows: Vec<_> = d.entries.iter().map(|e| (e.mac.as_str(), e.vlan, e.port.as_str())).collect();
     assert_eq!(rows, [("02:00:00:00:00:01", Some(10), "lo"), ("02:00:00:00:00:02", Some(10), "port 2"), ("02:00:00:00:00:03", Some(20), "port 2")]);
+}
+
+// ---------------- Switch CLI (Lenovo CNOS) ----------------
+
+/// Params with the stub CNOS "show" command (testenv/stubs/cnos). The raw
+/// module does not get the play environment, so a wrapper in a temp dir sets
+/// the stub's variables (log file, faults). Returns the params, the log file
+/// and the wrapper dir (keep it alive).
+fn cnos_params(kind: TaskKind, params: Value, env: &[(&str, &str)]) -> (Value, tempfile::NamedTempFile, tempfile::TempDir) {
+    use std::os::unix::fs::PermissionsExt;
+    let stub = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../testenv/stubs/cnos/show");
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let vars: String = env.iter().map(|(k, v)| format!("{k}='{v}' ")).collect();
+    let wrapper = dir.path().join("show");
+    std::fs::write(&wrapper, format!("#!/bin/sh\nCNOS_STUB_LOG='{}' {vars}exec '{}' \"$@\"\n", log.path().display(), stub.display())).unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut p = kind.sanitize_params(&params).unwrap();
+    p.as_object_mut().unwrap().insert("symo_cli_dir".into(), json!(dir.path()));
+    (p, log, dir)
+}
+
+async fn cnos_run<T: DeserializeOwned>(kind: TaskKind, target: &Target, params: Value, env: &[(&str, &str)]) -> (T, String) {
+    let (p, log, _dir) = cnos_params(kind, params, env);
+    let o = runner().run(&kind.playbook(), target, &p).await.unwrap();
+    assert!(o.success, "{:?}\n{}", o.error, o.output);
+    let d = serde_json::from_value(kind.normalize_output(o.result.unwrap()).unwrap()).unwrap();
+    (d, std::fs::read_to_string(log.path()).unwrap_or_default())
+}
+
+#[tokio::test]
+async fn net_info_playbook_cnos() {
+    if !ansible_available() {
+        return;
+    }
+    let (d, log): (NetInfoData, String) = cnos_run(TaskKind::NetInfo, &Target::local(), json!({}), &[]).await;
+    assert!(d.available, "{:?}", d.error);
+    assert_eq!(d.platform.as_deref(), Some("lenovo_cnos"));
+    assert_eq!((d.model.as_deref(), d.description.as_deref(), d.os_version.as_deref(), d.bootloader_version.as_deref()),
+               (Some("NE0152T"), Some("48x1GE + 4x10GE"), Some("10.10.8.0"), Some("10.10.8.0")));
+    assert_eq!((d.device_name.as_deref(), d.memory_mb, d.mtm.as_deref()), (Some("sw-lab-01"), Some(4096), Some("7Y81CTO1WW")));
+    assert_eq!(d.cpu.as_deref(), Some("Intel(R) Celeron(R)"));
+    assert_eq!(d.uptime_seconds, Some(924 * 86400 + 6 * 3600 + 57 * 60 + 54));
+    assert_eq!(d.last_reset.as_deref(), Some("Reset by Service Manager"));
+    assert_eq!(d.serial, None, "placeholder serial 00000000000 dropped");
+    let psu: Vec<_> = d.power_supplies.iter().map(|p| (p.name.as_str(), p.manufacturer.as_deref(), p.model.as_deref(), p.state.as_str(), p.ok)).collect();
+    assert_eq!(psu, [("Power Supply 1", Some("3Y POWER"), Some("YM-1151D"), "Normal ON", true), ("Power Supply 2", Some("3Y POWER"), Some("YM-1151D"), "Normal ON", true)]);
+    assert!(d.power_supplies[0].serial.as_deref().unwrap().starts_with("PSU"), "serial from show inventory");
+    let fans: Vec<_> = d.fans.iter().map(|f| (f.name.as_str(), f.airflow.as_str(), f.speed_pct, f.rpm, f.ok)).collect();
+    assert_eq!(fans, [("Fan1", "Front-to-Back", Some(50), Some(6139), true), ("Fan2", "Front-to-Back", Some(50), Some(6253), true), ("Fan3", "Front-to-Back", Some(50), Some(6139), true)]);
+    let temps: Vec<_> = d.temperatures.iter().map(|t| (t.name.as_str(), t.celsius, t.ok)).collect();
+    assert_eq!(temps, [("CPU Local", Some(35.0), true), ("FAN", Some(33.0), true), ("LM77", Some(39.0), true), ("LM75", Some(44.0), true)]);
+    assert_eq!(d.ports.len(), 53, "52 Ethernet ports + mgmt0");
+    let p1 = &d.ports[0];
+    assert_eq!((p1.port.as_str(), p1.name.as_str(), p1.status.as_str(), p1.vlan.as_str(), p1.speed.as_str()), ("Ethernet1/1", "server-01", "notconnec", "trunk", "auto"));
+    let up = d.ports.iter().find(|p| p.port == "Ethernet1/52").unwrap();
+    assert_eq!((up.name.as_str(), up.status.as_str(), up.speed.as_str()), ("-> core-sw-1 p50", "connected", "10000"), "names with spaces (fixed columns)");
+    assert_eq!(d.ports.iter().find(|p| p.port == "Ethernet1/50").unwrap().name, "", "-- = no description");
+    // only read-only show commands
+    assert!(log.lines().all(|l| l.starts_with("show ")), "{log}");
+    assert!(log.contains("show version") && log.contains("show env power") && log.contains("show interface status"), "{log}");
+}
+
+#[tokio::test]
+async fn net_info_playbook_faults_and_unsupported() {
+    if !ansible_available() {
+        return;
+    }
+    let (d, _): (NetInfoData, String) = cnos_run(TaskKind::NetInfo, &Target::local(), json!({}), &[("CNOS_STUB_PSU_FAULT", "1")]).await;
+    let psu2 = &d.power_supplies[1];
+    assert_eq!((psu2.state.as_str(), psu2.ok), ("12V Output Fault", false));
+    let lm75 = d.temperatures.iter().find(|t| t.name == "LM75").unwrap();
+    assert_eq!((lm75.celsius, lm75.state.as_str(), lm75.ok), (Some(78.0), "Warning", false));
+    // not a CNOS switch: "show" is unknown (here: no such command)
+    let empty = tempfile::tempdir().unwrap();
+    let mut p = TaskKind::NetInfo.sanitize_params(&json!({})).unwrap();
+    p["symo_cli_dir"] = json!(empty.path());
+    let o = runner().run("net_info.yml", &Target::local(), &p).await.unwrap();
+    assert!(o.success, "{}", o.output);
+    let d: NetInfoData = serde_json::from_value(TaskKind::NetInfo.normalize_output(o.result.unwrap()).unwrap()).unwrap();
+    assert!(!d.available && d.error.as_deref().unwrap().contains("not supported"), "{d:?}");
+}
+
+#[tokio::test]
+async fn mac_table_playbook_cli() {
+    if !ansible_available() {
+        return;
+    }
+    // no SNMP configured: the CLI
+    let (d, log): (MacTableData, String) = cnos_run(TaskKind::MacTable, &Target::local(), json!({}), &[]).await;
+    assert!(d.available, "{:?}", d.error);
+    assert_eq!((d.source.as_deref(), d.version.as_deref()), (Some("cli"), None));
+    assert_eq!(d.entries.len(), 105, "all dynamic entries of the recorded switch");
+    assert!(d.entries.iter().all(|e| e.if_index.is_none() && e.status == "dynamic"));
+    let uplink = d.entries.iter().filter(|e| e.port == "Ethernet1/52").count();
+    assert_eq!(uplink, 98);
+    let ports: Vec<&str> = d.entries.iter().map(|e| e.port.as_str()).collect();
+    let mut natural = ports.clone();
+    natural.sort_by_key(|p| natural_key(p));
+    assert_eq!(ports, natural, "natural port order");
+    assert_eq!(ports[0], "Ethernet1/14");
+    assert!(d.entries.iter().all(|e| e.mac.len() == 17 && e.mac.matches(':').count() == 5), "xxxx.xxxx.xxxx → colons");
+    let arp: Vec<_> = d.arp.iter().map(|a| (a.ip.as_str(), a.interface.as_deref())).collect();
+    assert_eq!(arp, [("192.0.2.11", Some("mgmt0")), ("192.0.2.12", Some("mgmt0")), ("192.0.2.13", Some("mgmt0")), ("192.0.2.14", Some("Vlan1010"))]);
+    assert_eq!(log, "show mac address-table\nshow ip arp vrf all\n");
+    // SNMP configured but not answering: falls back to the CLI ...
+    let stubs = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../testenv/stubs/snmp");
+    let t = Target { user: "admin".into(), ..snmp_target(snmp_v2(Some("wrong"), 161), "192.0.2.10", None) };
+    let (mut p, _log, _dir) = cnos_params(TaskKind::MacTable, json!({"snmp_timeout": 1, "snmp_retries": 0}), &[]);
+    p["symo_env"] = json!({"PATH": format!("{}:{}", stubs.display(), std::env::var("PATH").unwrap())});
+    let o = runner().run("mac_table.yml", &t, &p).await.unwrap();
+    let d: MacTableData = serde_json::from_value(TaskKind::MacTable.normalize_output(o.result.unwrap()).unwrap()).unwrap();
+    assert_eq!((d.available, d.source.as_deref()), (true, Some("cli")));
+    // ... but not with mac_source = snmp
+    let (mut p, log, _dir2) = cnos_params(TaskKind::MacTable, json!({"mac_source": "snmp", "snmp_timeout": 1, "snmp_retries": 0}), &[]);
+    p["symo_env"] = json!({"PATH": format!("{}:{}", stubs.display(), std::env::var("PATH").unwrap())});
+    let o = runner().run("mac_table.yml", &t, &p).await.unwrap();
+    let d: MacTableData = serde_json::from_value(TaskKind::MacTable.normalize_output(o.result.unwrap()).unwrap()).unwrap();
+    assert!(!d.available && d.error.as_deref().unwrap().starts_with("no SNMP response"), "{d:?}");
+    assert_eq!(std::fs::read_to_string(log.path()).unwrap_or_default(), "", "no CLI command");
+}
+
+/// Against a real Lenovo CNOS switch, read-only: SYMO_TEST_CNOS=host:port:user,
+/// password in SYMO_TEST_CNOS_PASSWORD.
+#[tokio::test]
+async fn cnos_playbooks_real_switch() {
+    let (Ok(spec), Ok(password)) = (std::env::var("SYMO_TEST_CNOS"), std::env::var("SYMO_TEST_CNOS_PASSWORD")) else { return };
+    if !ansible_available() {
+        return;
+    }
+    let parts: Vec<&str> = spec.splitn(3, ':').collect();
+    let t = Target { host: parts[0].into(), port: parts[1].parse().unwrap(), user: parts[2].into(), password: Some(password),
+                     private_key: None, use_become: false, become_password: None, connection: None, snmp: None };
+    let (_, v) = run_kind_on(TaskKind::NetInfo, &t, json!({})).await;
+    let d: NetInfoData = serde_json::from_value(v).unwrap();
+    assert!(d.available && d.platform.as_deref() == Some("lenovo_cnos"), "{d:?}");
+    assert!(d.model.is_some() && d.os_version.is_some() && !d.power_supplies.is_empty() && !d.fans.is_empty() && !d.ports.is_empty(), "{d:?}");
+    eprintln!("{} {} · {} PSUs · {} fans · {} sensors · {} ports", d.model.unwrap(), d.os_version.unwrap(), d.power_supplies.len(), d.fans.len(), d.temperatures.len(), d.ports.len());
+    let (_, v) = run_kind_on(TaskKind::MacTable, &t, json!({"mac_source": "cli"})).await;
+    let d: MacTableData = serde_json::from_value(v).unwrap();
+    assert!(d.available && d.source.as_deref() == Some("cli") && !d.entries.is_empty(), "{d:?}");
+    eprintln!("{} MAC entries, {} ARP entries", d.entries.len(), d.arp.len());
 }

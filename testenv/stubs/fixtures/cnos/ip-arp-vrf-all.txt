@@ -1,0 +1,18 @@
+
+Flags: D - Static Adjacencies attached to down interface
+
+Current ARP configuration
+ARP refresh: enabled
+Global ARP timeout: 1500
+
+IP ARP Table for all contexts
+IP ARP Table for context management
+Total number of entries: 3
+Address          Age      MAC Address     Interface       State     
+192.0.2.11       00:02:19 0225.8113.e83e  mgmt0           REACHABLE            
+192.0.2.12      00:00:22 0288.f479.4e6a  mgmt0           STALE            
+192.0.2.13      00:08:38 0225.7716.eda4  mgmt0           STALE            
+IP ARP Table for context default
+Total number of entries: 1
+Address          Age      MAC Address     Interface       State     
+192.0.2.14     00:02:15 020f.0f5d.36d7  Vlan1010        STALE            

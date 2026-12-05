@@ -30,7 +30,7 @@ async fn api_end_to_end() {
     assert_eq!(s, StatusCode::NOT_FOUND);
     assert!(v["error"].is_string());
     let (_, kinds) = call(&app, "GET", "/api/task-kinds", None).await;
-    assert_eq!(kinds.as_array().unwrap().len(), 33);
+    assert_eq!(kinds.as_array().unwrap().len(), 34);
     let kind = |k: &str| kinds.as_array().unwrap().iter().find(|x| x["kind"] == k).unwrap().clone();
     assert_eq!((kind("pbs")["requires"].clone(), kind("pbs")["playbook"].as_str()), (json!(["pbs"]), Some("pbs.yml")));
     assert_eq!((kind("backup_coverage")["requires"].clone(), kind("backup_coverage")["playbook"].as_str()),
@@ -67,7 +67,7 @@ async fn api_end_to_end() {
     // ---- seeded tasks ----
     let (_, tasks) = call(&app, "GET", "/api/tasks", None).await;
     let tasks = tasks.as_array().unwrap().clone();
-    assert_eq!(tasks.len(), 32);
+    assert_eq!(tasks.len(), 33);
     for k in ["disk_io", "net_io", "containers", "libvirt", "lvm", "services", "disk_health", "vulnerabilities", "lxc", "proxmox", "pfsense", "opnsense", "webserver"] {
         assert_eq!(tasks.iter().find(|t| t["kind"] == k).unwrap()["periodic"], true, "{k} is a periodic monitoring task");
     }
@@ -514,7 +514,7 @@ async fn api_end_to_end() {
     let (_, srv) = call(&app, "GET", &format!("/api/servers/{db1_id}"), None).await;
     assert_eq!(srv["capabilities"], Value::Null, "{srv}");
     let monitoring_sql = "SELECT count(*) FROM tasks WHERE enabled AND kind NOT IN ('upgrade', 'autoremove', 'cleanup', 'reboot', 'log_analysis', 'release_upgrade', \
-        'containers', 'libvirt', 'lvm', 'lxc', 'proxmox', 'pfsense', 'opnsense', 'webserver', 'pbs', 'backup_coverage', 'snmp', 'mac_table') AND (all_servers OR $1 = ANY(server_ids)) AND NOT $1 = ANY(excluded_server_ids)";
+        'containers', 'libvirt', 'lvm', 'lxc', 'proxmox', 'pfsense', 'opnsense', 'webserver', 'pbs', 'backup_coverage', 'snmp', 'mac_table', 'net_info') AND (all_servers OR $1 = ANY(server_ids)) AND NOT $1 = ANY(excluded_server_ids)";
     let enabled_monitoring = sqlx::query_as::<_, (i64,)>(monitoring_sql)
     .bind(db1_id)
     .fetch_one(&pool)

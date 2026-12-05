@@ -8,7 +8,7 @@ import { filterHistory, macTraceLink, macsPerPort } from "../../lib/macs";
 import { useAsync } from "../../lib/useAsync";
 import type { TabProps } from "./ServerDetailPage";
 
-const SOURCE: Record<string, string> = { "q-bridge": "Q-BRIDGE-MIB (per VLAN)", bridge: "BRIDGE-MIB (no VLAN)" };
+const SOURCE: Record<string, string> = { "q-bridge": "Q-BRIDGE-MIB (per VLAN)", bridge: "BRIDGE-MIB (no VLAN)", cli: "switch CLI over SSH" };
 
 export function MacTableTab({ serverId, detail }: TabProps) {
   const p = detail.latest.mac_table as ResultPoint<MacTableData> | undefined;
@@ -21,7 +21,7 @@ export function MacTableTab({ serverId, detail }: TabProps) {
   if (!p)
     return (
       <Section>
-        <EmptyState title="No MAC table collected yet">Make sure the "MAC address table (SNMP)" task targets this device, then run it.</EmptyState>
+        <EmptyState title="No MAC table collected yet">Make sure the "MAC address table" task targets this device, then run it.</EmptyState>
       </Section>
     );
   const d = p.data;
@@ -31,8 +31,8 @@ export function MacTableTab({ serverId, detail }: TabProps) {
         {!d.available ? (
           <ErrorBox error={d.error ?? "No SNMP response"} />
         ) : !d.source ? (
-          <EmptyState title="This device reports no forwarding table over SNMP">
-            Switches answer BRIDGE-MIB / Q-BRIDGE-MIB; servers and routers usually only have an ARP table (below).
+          <EmptyState title="This device reports no forwarding table">
+            Switches answer BRIDGE-MIB / Q-BRIDGE-MIB over SNMP or "show mac address-table" over SSH; servers and routers usually only have an ARP table (below).
           </EmptyState>
         ) : null}
         {hist.loading && !hist.data ? (
@@ -105,6 +105,7 @@ export function MacTableTab({ serverId, detail }: TabProps) {
                 <tr>
                   <th>IP</th>
                   <th>MAC</th>
+                  <th>Interface</th>
                 </tr>
               </thead>
               <tbody>
@@ -116,6 +117,7 @@ export function MacTableTab({ serverId, detail }: TabProps) {
                         {a.mac}
                       </Link>
                     </td>
+                    <td className="text-xs">{a.interface ?? (a.if_index != null ? `ifIndex ${a.if_index}` : "–")}</td>
                   </tr>
                 ))}
               </tbody>

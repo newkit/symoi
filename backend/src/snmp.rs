@@ -475,6 +475,8 @@ mod tests {
         assert_eq!(m.as_deref(), Some("S3900-24T4S"));
         let (m, v, p) = describe(Some("Lenovo"), "Lenovo ThinkSystem NE2572 RackSwitch, Lenovo CNOS Version 10.10.8.0");
         assert_eq!((m.as_deref(), v.as_deref(), p), (Some("NE2572"), Some("10.10.8.0"), Some("lenovo_cnos")));
+        let (m, v, p) = describe(Some("Lenovo"), "Lenovo ThinkSystem NE0152T RackSwitch, Lenovo CNOS Version 10.10.8.0");
+        assert_eq!((m.as_deref(), v.as_deref(), p), (Some("NE0152T"), Some("10.10.8.0"), Some("lenovo_cnos")));
         let (m, _, p) = describe(Some("Lenovo (IBM / BNT)"), "Lenovo RackSwitch G8272, Networking OS 8.4");
         assert_eq!((m.as_deref(), p), (Some("G8272"), Some("lenovo_enos")));
         assert_eq!(describe(Some("Net-SNMP"), "Linux host 6.1.0").2, None);

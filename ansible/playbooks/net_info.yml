@@ -1,0 +1,151 @@
+---
+# Status: switch hardware and firmware over the SSH CLI (switches with SSH
+# access). Only read-only "show" commands; the raw module needs no Python on
+# the switch, each command is one SSH exec (no paging there).
+# Platforms: Lenovo CNOS (NE0152T, NE2572, NE1032, G8272 with CNOS, …),
+# recognized from "show version"; others report "platform not supported".
+#   show version          model, description, OS / bootloader version, device
+#                         name, CPU, memory, uptime, last reset reason
+#   show inventory        MTM, chassis / power supply serial numbers
+#   show env fan detail   fans: air flow, speed % and RPM
+#   show env power        power supplies: manufacturer, model, state
+#   show env temperature  sensors: °C, state
+#   show interface status ports: description, state, VLAN, duplex, speed
+# Tests set symo_cli_dir (directory of a stub "show" command).
+# Output: {available, platform, error, model, description, os_version,
+#          bootloader_version, device_name, cpu, memory_mb, uptime_seconds,
+#          last_reset, mtm, serial, power_supplies: [{id, name, manufacturer,
+#          model, serial, state, ok}], fans: [{module, id, name, airflow,
+#          speed_pct, rpm, ok}], temperatures: [{id, name, celsius, state, ok}],
+#          ports: [{port, name, status, vlan, duplex, speed}]}
+- name: Switch hardware and firmware (SSH CLI)
+  hosts: all
+  gather_facts: false
+  become: false
+  vars:
+    cli_prefix: "{{ (symo_cli_dir ~ '/') if symo_cli_dir is defined else '' }}"
+    cnos_cmds:
+      - {name: inventory, cmd: show inventory}
+      - {name: fans, cmd: show env fan detail}
+      - {name: power, cmd: show env power}
+      - {name: temperature, cmd: show env temperature}
+      - {name: ports, cmd: show interface status}
+  tasks:
+    - name: show version
+      ansible.builtin.raw: "{{ cli_prefix }}show version"
+      register: ver
+      changed_when: false
+      # a command error is reported as "platform not supported"; no SSH login still fails the run
+      failed_when: false
+
+    - name: Platform
+      ansible.builtin.set_fact:
+        platform: "{{ 'lenovo_cnos' if (ver.stdout | default('') is search('Lenovo Networking Operating System|Cloud Network')
+                                         and ver.stdout is search('System version:')) else '' }}"
+
+    - name: CNOS show commands
+      ansible.builtin.raw: "{{ cli_prefix }}{{ item.cmd }}"
+      loop: "{{ cnos_cmds }}"
+      loop_control:
+        label: "{{ item.cmd }}"
+      register: shows
+      changed_when: false
+      failed_when: false
+      when: platform == 'lenovo_cnos'
+
+    - name: Parse
+      ansible.builtin.set_fact:
+        parsed: >-
+          {%- set out = {} -%}
+          {%- for r in shows.results | default([]) if r.stdout is defined -%}
+            {%- set _ = out.update({r.item.name: r.stdout | replace('\r', '')}) -%}
+          {%- endfor -%}
+          {#- regexes only in set statements: Ansible doubles backslashes in literals inside {{ }} -#}
+          {%- set v = ver.stdout | default('') | replace('\r', '') -%}
+          {%- set up = v | regex_search('uptime is (\\d+) day\\(s\\), (\\d+) hour\\(s\\), (\\d+) minute\\(s\\), (\\d+) second\\(s\\)', '\\1', '\\2', '\\3', '\\4') -%}
+          {%- set inv = out.inventory | default('') -%}
+          {%- set chassis = inv | regex_search('(?m)^\\s*\\d+\\s+Chassis\\s+System Board\\s+(\\S+)\\s+(\\S+)\\s+(\\S+)\\s*$', '\\1', '\\2', '\\3') -%}
+          {%- set serial = chassis[2] if chassis and not (chassis[2] is search('^0+$|[xX]{3}|N/A')) else none -%}
+          {%- set psu_serials = {} -%}
+          {%- for l in inv.split('\n') -%}
+            {%- set f = l | trim | regex_replace('\\s{2,}', '\t') | split('\t') -%}
+            {%- if f | length >= 4 and f[0] is search('^\\d+$') and f[1] is search('^Power Supply') -%}
+              {%- set _ = psu_serials.update({f[1]: (f[-1] if f[-1] not in ['N/A', ''] else none)}) -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {%- set psus = [] -%}
+          {%- for l in (out.power | default('')).split('\n') -%}
+            {%- set f = l | trim | regex_replace('\\s{2,}', '\t') | split('\t') -%}
+            {%- if f | length >= 3 and f[0] is search('^\\d+$') -%}
+              {%- set state = f[-1] -%}
+              {%- set _ = psus.append({'id': f[0] | int, 'name': f[1],
+                                       'manufacturer': f[2] if f | length >= 5 else none,
+                                       'model': f[3] if f | length >= 5 else none,
+                                       'serial': psu_serials.get(f[1]),
+                                       'state': state, 'ok': state | lower == 'normal on'}) -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {%- set fans = [] -%}
+          {%- for l in (out.fans | default('')).split('\n') -%}
+            {%- set m = l | regex_search('^\\s*(\\d+)\\s+(\\d+)\\s+(\\S+)\\s+(\\S+)\\s+(\\S+)\\s+(\\S+)\\s*$', '\\1', '\\2', '\\3', '\\4', '\\5', '\\6') -%}
+            {%- if m -%}
+              {%- set rpm = (m[5] | int) if m[5] is search('^\\d+$') else none -%}
+              {%- set _ = fans.append({'module': m[0] | int, 'id': m[1] | int, 'name': m[2], 'airflow': m[3],
+                                       'speed_pct': (m[4] | int) if m[4] is search('^\\d+$') else none,
+                                       'rpm': rpm, 'ok': rpm is not none and rpm > 0}) -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {%- set temps = [] -%}
+          {%- for l in (out.temperature | default('')).split('\n') -%}
+            {%- set f = l | trim | regex_replace('\\s{2,}', '\t') | split('\t') -%}
+            {%- if f | length == 4 and f[0] is search('^\\d+$') -%}
+              {%- set _ = temps.append({'id': f[0] | int, 'name': f[1],
+                                        'celsius': (f[2] | float) if f[2] is search('^-?\\d+(\\.\\d+)?$') else none,
+                                        'state': f[3], 'ok': f[3] | upper == 'OK'}) -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {%- set ports = [] -%}
+          {%- set pl = (out.ports | default('')).split('\n') -%}
+          {%- set hdr = (pl | select('search', '^Port\\s+Name\\s+Status') | list + [''])[0] -%}
+          {%- if hdr -%}
+            {%- set c = {'name': hdr.find('Name'), 'status': hdr.find('Status'), 'vlan': hdr.find('Vlan'),
+                         'duplex': hdr.find('Duplex'), 'speed': hdr.find('Speed'), 'type': hdr.find('Type')} -%}
+            {%- for l in pl if l is search('^(Ethernet|mgmt|po)\\S*\\s') -%}
+              {%- set name = l[c.name:c.status] | trim -%}
+              {%- set _ = ports.append({'port': l[:c.name] | trim,
+                                        'name': '' if name == '--' else name,
+                                        'status': l[c.status:c.vlan] | trim,
+                                        'vlan': l[c.vlan:c.duplex] | trim,
+                                        'duplex': l[c.duplex:c.speed] | trim,
+                                        'speed': l[c.speed:c.type] | trim}) -%}
+            {%- endfor -%}
+          {%- endif -%}
+          {%- set f = namespace() -%}
+          {%- set f.model = (v | regex_search('(?m)^Hardware:\\s*\\n\\s*(\\S+)', '\\1') or [none])[0] -%}
+          {%- set f.descr = (v | regex_search('(?m)^Hardware:\\s*\\n\\s*\\S+\\s+\\("([^"]*)"\\)', '\\1') or [none])[0] -%}
+          {%- set f.os = (v | regex_search('System version:\\s*(\\S+)', '\\1') or [none])[0] -%}
+          {%- set f.boot = (v | regex_search('(?:Bootloader|startuploader) version:\\s*(\\S+)', '\\1') or [none])[0] -%}
+          {%- set f.name = (v | regex_search('Device name:\\s*(\\S+)', '\\1') or [none])[0] -%}
+          {%- set f.cpu = (v | regex_search('(?m)^[ \\t]*(\\S.*?) CPU with \\d+ MB of memory', '\\1') or [none])[0] -%}
+          {%- set f.mem = (v | regex_search('CPU with (\\d+) MB of memory', '\\1') or [none])[0] -%}
+          {%- set f.reset = (v | regex_search('Last Reset Reason:[ \\t]*(\\S.*)', '\\1') or [none])[0] -%}
+          {%- set f.mtm = (inv | regex_search('MTM value is\\s*(\\S+)', '\\1') or [none])[0] -%}
+          {{ {'model': f.model, 'description': f.descr, 'os_version': f.os, 'bootloader_version': f.boot,
+              'device_name': f.name, 'cpu': f.cpu | trim if f.cpu else none,
+              'memory_mb': f.mem | int if f.mem else none,
+              'uptime_seconds': ((up[0] | int) * 86400 + (up[1] | int) * 3600 + (up[2] | int) * 60 + (up[3] | int)) if up else none,
+              'last_reset': f.reset | trim if f.reset else none,
+              'mtm': f.mtm,
+              'serial': serial,
+              'power_supplies': psus, 'fans': fans, 'temperatures': temps, 'ports': ports} }}
+
+    - name: Write result
+      ansible.builtin.copy:
+        content: >-
+          {{ parsed | combine({'available': platform | length > 0,
+                               'platform': platform or none,
+                               'error': none if platform | length > 0
+                                        else 'platform not supported for the CLI yet (supported: Lenovo CNOS) – "show version" did not identify it'}) | to_json }}
+        dest: "{{ output_file }}"
+        mode: "0600"
+      delegate_to: localhost

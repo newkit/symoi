@@ -28,7 +28,8 @@ export type TaskKind =
   | "services" | "disk_health"
   | "vulnerabilities"
   | "snmp"                                                   // SNMP from the Symoi host (capability snmp: switches, servers with SNMP)
-  | "mac_table"                                              // SNMP: forwarding table + ARP table → MAC history (capability snmp)
+  | "mac_table"                                              // forwarding table + ARP table → MAC history: SNMP, else the switch CLI (capability snmp or ssh; param mac_source auto|snmp|cli)
+  | "net_info"                                               // switch CLI over SSH, read-only show commands (capability ssh; Lenovo CNOS)
   | "proxmox" | "pfsense" | "opnsense" | "webserver"         // only on servers with that capability
   | "upgrade" | "autoremove" | "cleanup" | "reboot"          // maintenance: changes the server
   | "release_upgrade"
@@ -323,13 +324,25 @@ export interface SnmpData {
   interfaces: SnmpInterface[]; watch_ports: string[];
 }
 // mac_table (mac_table.yml + backend normalization; every successful run also updates the MAC history)
-export interface MacEntry { mac: string; vlan: number | null; bridge_port: number; if_index: number; port: string; status: string }
-export interface ArpEntry { ip: string; mac: string; if_index: number }
+export interface MacEntry { mac: string; vlan: number | null; bridge_port: number | null; if_index: number | null; port: string; status: string }   // CLI: no bridge port / ifIndex, status dynamic|static
+export interface ArpEntry { ip: string; mac: string; if_index: number | null; interface: string | null }   // CLI: interface name
 export interface MacTableData {
   available: boolean; error: string | null; version: "1" | "2c" | "3" | null;
-  source: "q-bridge" | "bridge" | null;   // null: no forwarding table over SNMP
+  source: "q-bridge" | "bridge" | "cli" | null;   // null: no forwarding table
   entries: MacEntry[];                    // own MACs (self), invalid, bridge port 0 and multicast left out; lower-case MACs
   arp: ArpEntry[];
+}
+// net_info (net_info.yml, switch CLI over SSH; issues category "hardware": PSU not "Normal ON" critical,
+// fan 0 RPM warning, temperature "Warning" warning / other non-OK critical; not available → warning)
+export interface NetInfoData {
+  available: boolean; platform: "lenovo_cnos" | null; error: string | null;
+  model: string | null; description: string | null; os_version: string | null; bootloader_version: string | null;
+  device_name: string | null; cpu: string | null; memory_mb: number | null; uptime_seconds: number | null; last_reset: string | null;
+  mtm: string | null; serial: string | null;
+  power_supplies: { id: number; name: string; manufacturer: string | null; model: string | null; serial: string | null; state: string; ok: boolean }[];
+  fans: { module: number; id: number; name: string; airflow: string; speed_pct: number | null; rpm: number | null; ok: boolean }[];
+  temperatures: { id: number; name: string; celsius: number | null; state: string; ok: boolean }[];
+  ports: { port: string; name: string; status: string; vlan: string; duplex: string; speed: string }[];
 }
 // vulnerabilities (vulnerabilities.yml + backend normalization, src/vulns.rs)
 export type VulnSeverity = "critical" | "high" | "medium" | "low" | "unknown";

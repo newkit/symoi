@@ -8,7 +8,8 @@ export type TaskKind =
   | "services" | "disk_health"                              // systemd units; SMART, RAID, ZFS (linux)
   | "vulnerabilities"                                        // CVEs: OSV.dev (opt-in), dnf advisories, pkg audit
   | "snmp"                                                   // SNMP: system and interfaces (switches, devices with SNMP)
-  | "mac_table"                                              // SNMP: forwarding table (MAC → port / VLAN) and ARP table; feeds the MAC history
+  | "mac_table"                                              // forwarding table (MAC → port / VLAN) and ARP table over SNMP, else the switch CLI; feeds the MAC history
+  | "net_info"                                               // switch CLI over SSH: model, firmware, PSUs, fans, temperatures, ports (Lenovo CNOS)
   | "proxmox" | "pfsense" | "opnsense" | "webserver"         // only on servers with that capability
   | "pbs" | "backup_coverage"
   | "upgrade" | "autoremove" | "cleanup" | "reboot" | "release_upgrade"   // maintenance: changes the server
@@ -325,18 +326,34 @@ export interface SnmpData {
 export interface MacEntry {
   mac: string;                     // aa:bb:cc:dd:ee:ff
   vlan: number | null;             // null with BRIDGE-MIB
-  bridge_port: number; if_index: number;
-  port: string;                    // ifName, else "port N"
-  status: string;                  // learned / mgmt / other / unknown
+  bridge_port: number | null; if_index: number | null;   // null from the CLI
+  port: string;                    // ifName (SNMP) / interface name (CLI), else "port N"
+  status: string;                  // learned / mgmt / other / unknown (SNMP); dynamic / static (CLI)
 }
-export interface ArpEntry { ip: string; mac: string; if_index: number }
+export interface ArpEntry { ip: string; mac: string; if_index: number | null; interface: string | null }
 export interface MacTableData {
   available: boolean;
   error: string | null;
   version: SnmpVersion | null;
-  source: "q-bridge" | "bridge" | null;   // null: no forwarding table over SNMP
+  source: "q-bridge" | "bridge" | "cli" | null;   // null: no forwarding table
   entries: MacEntry[];
   arp: ArpEntry[];
+}
+export interface PowerSupply { id: number; name: string; manufacturer: string | null; model: string | null; serial: string | null; state: string; ok: boolean }
+export interface Fan { module: number; id: number; name: string; airflow: string; speed_pct: number | null; rpm: number | null; ok: boolean }
+export interface TempSensor { id: number; name: string; celsius: number | null; state: string; ok: boolean }
+export interface CliPort { port: string; name: string; status: string; vlan: string; duplex: string; speed: string }
+export interface NetInfoData {
+  available: boolean;
+  platform: "lenovo_cnos" | null;
+  error: string | null;
+  model: string | null; description: string | null;          // NE0152T, "48x1GE + 4x10GE"
+  os_version: string | null; bootloader_version: string | null;
+  device_name: string | null; cpu: string | null; memory_mb: number | null;
+  uptime_seconds: number | null; last_reset: string | null;
+  mtm: string | null; serial: string | null;
+  power_supplies: PowerSupply[]; fans: Fan[]; temperatures: TempSensor[];
+  ports: CliPort[];                // show interface status
 }
 /** GET /api/mac-trace?q=<MAC | part of a MAC (≥ 4 hex digits) | IPv4> */
 export interface MacSighting {

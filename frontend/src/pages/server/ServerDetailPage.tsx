@@ -30,9 +30,10 @@ import { DiskHealthTab, ServicesTab } from "./SystemTabs";
 import { VulnerabilitiesTab } from "./VulnerabilitiesTab";
 import { SnmpTab } from "./SnmpTab";
 import { MacTableTab } from "./MacTableTab";
+import { HardwareTab } from "./HardwareTab";
 import { consoleAvailable } from "../../lib/console";
 
-export type TabId = "overview" | "cpu" | "memory" | "io" | "disk" | "disk_io" | "disk_health" | "network" | "net_io" | "os" | "packages" | "updates" | "vulnerabilities" | "snmp" | "macs" | "services" | "containers" | "vms" | "lxc" | "lvm" | "proxmox" | "pbs" | "firewall" | "web" | "custom" | "logs" | "analysis" | "tasks" | "runs";
+export type TabId = "overview" | "cpu" | "memory" | "io" | "disk" | "disk_io" | "disk_health" | "network" | "net_io" | "os" | "packages" | "updates" | "vulnerabilities" | "snmp" | "macs" | "hardware" | "services" | "containers" | "vms" | "lxc" | "lvm" | "proxmox" | "pbs" | "firewall" | "web" | "custom" | "logs" | "analysis" | "tasks" | "runs";
 
 const TABS: { id: TabId; label: string }[] = [
   { id: "overview", label: "Overview" },
@@ -49,6 +50,7 @@ const TABS: { id: TabId; label: string }[] = [
   { id: "updates", label: "Updates" },
   { id: "vulnerabilities", label: "Vulnerabilities" },
   { id: "services", label: "Services" },
+  { id: "hardware", label: "Hardware" },
   { id: "snmp", label: "SNMP" },
   { id: "macs", label: "MAC table" },
   { id: "containers", label: "Containers" },
@@ -65,6 +67,13 @@ const TABS: { id: TabId; label: string }[] = [
   { id: "tasks", label: "Tasks" },
   { id: "runs", label: "Task runs" },
 ];
+
+/** Model of a switch: from the CLI (net_info), else SNMP. */
+function switchModel(d: ServerStatusDetail): string | null {
+  const ni = d.latest.net_info?.data as { model?: string | null } | undefined;
+  const sn = d.latest.snmp?.data as { model?: string | null } | undefined;
+  return ni?.model ?? sn?.model ?? null;
+}
 
 export interface TabProps {
   serverId: number;
@@ -282,7 +291,7 @@ export function ServerDetailPage() {
             <div className="text-sm text-zinc-500 dark:text-zinc-400">
               {d.server.device_type === "switch" ? (
                 <>
-                  Switch · {d.server.username ? `${d.server.username}@` : ""}{d.server.hostname}
+                  Switch{switchModel(d) ? ` ${switchModel(d)}` : ""} · {d.server.username ? `${d.server.username}@` : ""}{d.server.hostname}
                   {d.server.username ? ` · SSH` : ""}
                   {d.server.snmp ? ` · SNMP v${d.server.snmp.version}` : ""}
                 </>
@@ -374,6 +383,7 @@ export function ServerDetailPage() {
       {tab === "vulnerabilities" && <VulnerabilitiesTab {...props} />}
       {tab === "snmp" && <SnmpTab {...props} />}
       {tab === "macs" && <MacTableTab {...props} />}
+      {tab === "hardware" && <HardwareTab {...props} />}
       {tab === "services" && <ServicesTab {...props} />}
       {tab === "containers" && <ContainersTab {...props} />}
       {tab === "vms" && <VmsTab {...props} />}

@@ -31,6 +31,7 @@ pub enum TaskKind {
     /// SNMP: system information and interfaces (switches and other devices)
     Snmp,
     MacTable,
+    NetInfo,
     Proxmox,
     Pfsense,
     Opnsense,
@@ -64,7 +65,7 @@ pub enum TaskGroup {
 }
 
 impl TaskKind {
-    pub const ALL: [TaskKind; 33] = [
+    pub const ALL: [TaskKind; 34] = [
         TaskKind::Cpu,
         TaskKind::Memory,
         TaskKind::IoPressure,
@@ -85,6 +86,7 @@ impl TaskKind {
         TaskKind::Vulnerabilities,
         TaskKind::Snmp,
         TaskKind::MacTable,
+        TaskKind::NetInfo,
         TaskKind::Proxmox,
         TaskKind::Pfsense,
         TaskKind::Opnsense,
@@ -122,6 +124,7 @@ impl TaskKind {
             TaskKind::Vulnerabilities => "vulnerabilities",
             TaskKind::Snmp => "snmp",
             TaskKind::MacTable => "mac_table",
+            TaskKind::NetInfo => "net_info",
             TaskKind::Proxmox => "proxmox",
             TaskKind::Pfsense => "pfsense",
             TaskKind::Opnsense => "opnsense",
@@ -209,7 +212,10 @@ impl TaskKind {
             TaskKind::Pfsense => Requirement::Any(&["pfsense"]),
             TaskKind::Opnsense => Requirement::Any(&["opnsense"]),
             TaskKind::Webserver => Requirement::Any(&["apache", "nginx"]),
-            TaskKind::Snmp | TaskKind::MacTable => Requirement::Any(&["snmp"]),
+            TaskKind::Snmp => Requirement::Any(&["snmp"]),
+            // SNMP, else the switch CLI over SSH
+            TaskKind::MacTable => Requirement::Any(&["snmp", "ssh"]),
+            TaskKind::NetInfo => Requirement::Any(&["ssh"]),
             _ => Requirement::None,
         }
     }
@@ -280,7 +286,8 @@ impl TaskKind {
             TaskKind::DiskHealth => "Disk health (SMART, RAID, ZFS)",
             TaskKind::Vulnerabilities => "Vulnerabilities (CVEs)",
             TaskKind::Snmp => "SNMP (system and interfaces)",
-            TaskKind::MacTable => "MAC address table (SNMP)",
+            TaskKind::MacTable => "MAC address table",
+            TaskKind::NetInfo => "Switch hardware and firmware (SSH)",
             TaskKind::Proxmox => "Proxmox VE",
             TaskKind::Pfsense => "pfSense",
             TaskKind::Opnsense => "OPNsense",
@@ -315,7 +322,8 @@ impl TaskKind {
             TaskKind::Lvm => "LVM volume groups, physical volumes and logical volumes: size and free space, missing PVs, LV state and health, thin pool and snapshot usage. Needs sudo/become or root. Only runs where LVM volumes are active.",
             TaskKind::Services => "Failed systemd units (services, timers, mounts, …) and services that must be running (required services). Failed units can be ignored by name pattern. No sudo needed.",
             TaskKind::DiskHealth => "Health of the physical disks: SMART / NVMe status, reallocated and pending sectors, wear, temperature (smartctl from smartmontools, needs sudo/become or root); Linux software RAID (/proc/mdstat) and ZFS pools. Virtual disks without SMART are listed as such.",
-            TaskKind::MacTable => "Which MAC address the device has learned on which port and VLAN (forwarding database: Q-BRIDGE-MIB, else BRIDGE-MIB) and its ARP table (IP ↔ MAC), over SNMP with the device's SNMP settings. Every sighting is kept with first / last seen for the MAC trace (Network → MAC trace). Runs from the Symoi host (net-snmp tools); needs SNMP configured on the device.",
+            TaskKind::MacTable => "Which MAC address the device has learned on which port and VLAN and its ARP table (IP ↔ MAC). Over SNMP (Q-BRIDGE-MIB, else BRIDGE-MIB; net-snmp tools on the Symoi host) when SNMP is configured and answers, else over the switch CLI via SSH (read-only \"show mac address-table\" and \"show ip arp\"; Lenovo CNOS). Every sighting is kept with first / last seen for the MAC trace (Network → MAC trace).",
+            TaskKind::NetInfo => "Switch model, firmware, uptime, power supplies, fans, temperatures and port states over the switch CLI via SSH, with read-only \"show\" commands only (no Python needed on the switch). Supported: Lenovo CNOS (NE0152T, NE2572, NE1032, …). Needs SSH access (a user) on the switch.",
             TaskKind::Snmp => "System information (description, uptime, contact, location; vendor, model and OS version where recognized) and all interfaces (name, alias, admin / operational state, speed, MAC, traffic and error counters) over SNMP v1, v2c or v3 with the device's SNMP settings (community: the device's own or the global default). Runs from the Symoi host (net-snmp tools); needs SNMP configured on the device.",
             TaskKind::Vulnerabilities => "Known vulnerabilities (CVEs) of the installed packages with severity and fixed version. Debian / Ubuntu / Proxmox: OSV.dev (opt-in – sends package names and versions to api.osv.dev); Fedora / RHEL family: dnf security advisories; FreeBSD / pfSense / OPNsense: pkg audit. Which ones raise an issue is set by the vulnerability filter (Settings).",
             TaskKind::Proxmox => "Proxmox VE cluster: quorum, nodes, VMs and containers, storages and the last backup jobs (pvesh). Needs sudo/become or root. Only runs on Proxmox VE hosts.",
@@ -465,6 +473,8 @@ impl TaskKind {
                     "Retries after a timeout (0–5)."),
             ],
             TaskKind::MacTable => vec![
+                ParamSpec::new("mac_source", "Source", ParamType::String, json!("auto"),
+                    "auto: SNMP when configured and answering, else the CLI over SSH · snmp: SNMP only · cli: CLI over SSH only."),
                 ParamSpec::new("snmp_timeout", "Timeout (s)", ParamType::Number, json!(5),
                     "Seconds to wait for an SNMP response (1–30)."),
                 ParamSpec::new("snmp_retries", "Retries", ParamType::Number, json!(1),
@@ -555,6 +565,7 @@ impl TaskKind {
             TaskKind::Vulnerabilities => crate::vulns::normalize(v),
             TaskKind::Snmp => normalize_snmp(v),
             TaskKind::MacTable => normalize_mac_table(v),
+            TaskKind::NetInfo => norm::<NetInfoData>(v),
             TaskKind::Proxmox => norm::<ProxmoxData>(v),
             TaskKind::Pfsense | TaskKind::Opnsense => norm::<FirewallData>(v),
             TaskKind::Webserver => norm::<WebserverData>(v),
@@ -652,6 +663,11 @@ fn validate_value(key: &str, v: &Value) -> Result<(), String> {
         "only_fixable" => {
             if !matches!(v.as_str().unwrap_or_default(), "" | "yes" | "no") {
                 return Err("only_fixable must be yes, no or empty".into());
+            }
+        }
+        "mac_source" => {
+            if !matches!(v.as_str().unwrap_or_default(), "auto" | "snmp" | "cli") {
+                return Err("mac_source must be auto, snmp or cli".into());
             }
         }
         "snmp_timeout" => {
@@ -1592,6 +1608,78 @@ fn normalize_snmp(v: Value) -> Result<Value, String> {
     serde_json::to_value(d).map_err(|e| e.to_string())
 }
 
+// ---------------- Switch hardware (CLI) ----------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PowerSupply {
+    pub id: u32,
+    pub name: String,
+    pub manufacturer: Option<String>,
+    pub model: Option<String>,
+    pub serial: Option<String>,
+    /// e.g. "Normal ON", "12V Output Fault"
+    pub state: String,
+    pub ok: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Fan {
+    pub module: u32,
+    pub id: u32,
+    pub name: String,
+    pub airflow: String,
+    pub speed_pct: Option<u32>,
+    pub rpm: Option<u32>,
+    pub ok: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TempSensor {
+    pub id: u32,
+    pub name: String,
+    pub celsius: Option<f64>,
+    pub state: String,
+    pub ok: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CliPort {
+    pub port: String,
+    /// description
+    pub name: String,
+    /// connected / notconnec / disabled / err-disabled / …
+    pub status: String,
+    pub vlan: String,
+    pub duplex: String,
+    pub speed: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct NetInfoData {
+    pub available: bool,
+    /// lenovo_cnos
+    pub platform: Option<String>,
+    pub error: Option<String>,
+    pub model: Option<String>,
+    /// e.g. "48x1GE + 4x10GE"
+    pub description: Option<String>,
+    pub os_version: Option<String>,
+    pub bootloader_version: Option<String>,
+    pub device_name: Option<String>,
+    pub cpu: Option<String>,
+    pub memory_mb: Option<u64>,
+    pub uptime_seconds: Option<u64>,
+    pub last_reset: Option<String>,
+    /// machine type model (Lenovo)
+    pub mtm: Option<String>,
+    pub serial: Option<String>,
+    pub power_supplies: Vec<PowerSupply>,
+    pub fans: Vec<Fan>,
+    pub temperatures: Vec<TempSensor>,
+    pub ports: Vec<CliPort>,
+}
+
 // ---------------- MAC address table ----------------
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -1600,11 +1688,14 @@ pub struct MacEntry {
     pub mac: String,
     /// VLAN (Q-BRIDGE-MIB); None with BRIDGE-MIB
     pub vlan: Option<u32>,
-    pub bridge_port: u32,
-    pub if_index: u32,
-    /// ifName, else "port N"
+    /// None from the CLI
+    #[serde(default)]
+    pub bridge_port: Option<u32>,
+    #[serde(default)]
+    pub if_index: Option<u32>,
+    /// ifName (SNMP), interface name (CLI), else "port N"
     pub port: String,
-    /// learned / mgmt / other / unknown
+    /// learned / mgmt / other / unknown (SNMP); dynamic / static (CLI)
     pub status: String,
 }
 
@@ -1612,7 +1703,11 @@ pub struct MacEntry {
 pub struct ArpEntry {
     pub ip: String,
     pub mac: String,
-    pub if_index: u32,
+    #[serde(default)]
+    pub if_index: Option<u32>,
+    /// interface name (CLI)
+    #[serde(default)]
+    pub interface: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -1622,7 +1717,7 @@ pub struct MacTableData {
     #[serde(default, skip_serializing)]
     pub error_raw: Option<String>,
     pub version: Option<String>,
-    /// q-bridge | bridge | None (the device has no forwarding table over SNMP)
+    /// q-bridge | bridge (SNMP), cli (SSH), None (no forwarding table)
     #[serde(default)]
     pub source: Option<String>,
     #[serde(default)]
@@ -1638,6 +1733,25 @@ pub fn canonical_mac(s: &str) -> Option<String> {
     ok.then(|| parts.join(":").to_ascii_lowercase())
 }
 
+/// Sort key that orders numbers inside names numerically (Ethernet1/2 < Ethernet1/10).
+pub fn natural_key(s: &str) -> Vec<Result<u64, String>> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut digits = false;
+    for c in s.chars() {
+        if !cur.is_empty() && c.is_ascii_digit() != digits {
+            out.push(if digits { cur.parse().map_err(|_| cur.clone()) } else { Err(cur.to_ascii_lowercase()) });
+            cur.clear();
+        }
+        digits = c.is_ascii_digit();
+        cur.push(c);
+    }
+    if !cur.is_empty() {
+        out.push(if digits { cur.parse().map_err(|_| cur.clone()) } else { Err(cur.to_ascii_lowercase()) });
+    }
+    out
+}
+
 fn normalize_mac_table(v: Value) -> Result<Value, String> {
     let mut d: MacTableData = serde_json::from_value(v).map_err(|e| format!("unexpected playbook output: {e}"))?;
     if d.error.as_deref().is_none_or(str::is_empty) {
@@ -1651,7 +1765,7 @@ fn normalize_mac_table(v: Value) -> Result<Value, String> {
         }
         _ => false,
     });
-    d.entries.sort_by(|a, b| (a.if_index, &a.port, a.vlan, &a.mac).cmp(&(b.if_index, &b.port, b.vlan, &b.mac)));
+    d.entries.sort_by(|a, b| (a.if_index, natural_key(&a.port), a.vlan, &a.mac).cmp(&(b.if_index, natural_key(&b.port), b.vlan, &b.mac)));
     d.entries.dedup_by(|a, b| a.mac == b.mac && a.vlan == b.vlan && a.port == b.port);
     d.arp.retain_mut(|a| match (canonical_mac(&a.mac), a.ip.parse::<std::net::Ipv4Addr>()) {
         (Some(m), Ok(_)) if m != "00:00:00:00:00:00" && m != "ff:ff:ff:ff:ff:ff" => {
@@ -2431,8 +2545,8 @@ mod tests {
         for k in TaskKind::ALL {
             assert_eq!(k.supported_by(Some(&switch)), matches!(k, TaskKind::Snmp | TaskKind::MacTable), "{k} on a switch");
             assert!(!k.supported_by(Some(&switch_no_snmp)), "{k} on a switch without SNMP");
-            assert!(!k.supported_by(Some(&switch_ssh)), "{k} on a switch with SSH only (no CLI kinds yet)");
-            assert_eq!(k.supported_by(Some(&switch_both)), matches!(k, TaskKind::Snmp | TaskKind::MacTable), "{k} on a switch with SSH and SNMP");
+            assert_eq!(k.supported_by(Some(&switch_ssh)), matches!(k, TaskKind::MacTable | TaskKind::NetInfo), "{k} on a switch with SSH only");
+            assert_eq!(k.supported_by(Some(&switch_both)), matches!(k, TaskKind::Snmp | TaskKind::MacTable | TaskKind::NetInfo), "{k} on a switch with SSH and SNMP");
         }
         let linux_snmp = caps(&["linux", "snmp"]);
         assert!(TaskKind::Snmp.supported_by(Some(&linux_snmp)) && TaskKind::Cpu.supported_by(Some(&linux_snmp)));
@@ -2612,6 +2726,13 @@ mod tests {
     }
 
     #[test]
+    fn natural_port_order() {
+        let mut v = vec!["Ethernet1/10", "Ethernet1/2", "mgmt0", "Ethernet1/52", "Ethernet1/1"];
+        v.sort_by_key(|p| natural_key(p));
+        assert_eq!(v, ["Ethernet1/1", "Ethernet1/2", "Ethernet1/10", "Ethernet1/52", "mgmt0"]);
+    }
+
+    #[test]
     fn mac_table_normalization() {
         assert_eq!(canonical_mac("AA-bb-CC-00-11-22").as_deref(), Some("aa:bb:cc:00:11:22"));
         assert_eq!(canonical_mac("aabb.cc00.1122"), None);
@@ -2627,12 +2748,15 @@ mod tests {
         let macs: Vec<_> = d.entries.iter().map(|e| (e.mac.as_str(), e.port.as_str(), e.vlan)).collect();
         assert_eq!(macs, [("02:00:00:00:00:01", "Eth1/1", Some(10)), ("02:00:00:00:00:02", "Eth1/2", Some(10)), ("02:00:00:00:00:0a", "Eth1/2", Some(20))],
             "sorted by port, deduplicated, multicast and malformed entries dropped, lower case");
-        assert_eq!(d.arp, [ArpEntry { ip: "10.0.0.2".into(), mac: "02:00:00:00:00:0a".into(), if_index: 2 }]);
+        assert_eq!(d.arp, [ArpEntry { ip: "10.0.0.2".into(), mac: "02:00:00:00:00:0a".into(), if_index: Some(2), interface: None }]);
         // errors are explained like the SNMP task
         let raw = json!({"available": false, "error": null, "error_raw": "Timeout: No Response from udp:192.0.2.1:161", "version": "2c", "source": null, "entries": [], "arp": []});
         let d = TaskKind::MacTable.normalize_output(raw).unwrap();
         assert!(d["error"].as_str().unwrap().len() > 10 && d.get("error_raw").is_none(), "{d}");
-        assert_eq!(TaskKind::MacTable.requires(), Requirement::Any(&["snmp"]));
+        assert_eq!(TaskKind::MacTable.requires(), Requirement::Any(&["snmp", "ssh"]));
+        assert_eq!(TaskKind::NetInfo.requires(), Requirement::Any(&["ssh"]));
+        assert!(TaskKind::MacTable.sanitize_params(&json!({"mac_source": "cli"})).is_ok());
+        assert!(TaskKind::MacTable.sanitize_params(&json!({"mac_source": "telnet"})).is_err());
         assert_eq!(TaskKind::MacTable.seed_interval(), Some(900));
     }
 }

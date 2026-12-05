@@ -127,7 +127,7 @@ test("admins set the global default SNMP community", async ({ page }) => {
 // A switch with SSH and SNMP: the "switch" is the disposable test target,
 // reached over SSH (SYMO_TEST_TARGET) and SNMP (SYMO_TEST_SNMP).
 test("a switch can use SSH and SNMP together", async ({ page }) => {
-  test.setTimeout(120_000);
+  test.setTimeout(180_000);
   const target = process.env.SYMO_TEST_TARGET;
   test.skip(!snmp || !target, "SYMO_TEST_SNMP / SYMO_TEST_TARGET not set");
   const [host, port] = snmp!.split(":");
@@ -171,6 +171,19 @@ test("a switch can use SSH and SNMP together", async ({ page }) => {
     await expect(page.getByRole("link", { name: "Console" })).toBeVisible();
     const info = await (await page.request.get(`/api/console/${id}`)).json();
     expect(info).toMatchObject({ switch: true, target: `${user}@${host}:${sshPort}` });
+
+    // hardware over the CLI: the test target is Linux, not CNOS → "not supported" in the Hardware tab
+    const tasks = await (await page.request.get("/api/tasks")).json();
+    const netInfo = tasks.find((t: { kind: string }) => t.kind === "net_info");
+    const run = await page.request.post(`/api/tasks/${netInfo.id}/run`, { headers: H, data: { server_id: id } });
+    expect(run.ok(), await run.text()).toBe(true);
+    await expect
+      .poll(async () => (await (await page.request.get(`/api/servers/${id}/status`)).json()).latest.net_info?.data?.available, { timeout: 90_000 })
+      .toBe(false);
+    await page.reload();
+    await page.getByRole("tab", { name: "Hardware" }).click();
+    await expect(page.getByRole("alert").filter({ hasText: "platform not supported for the CLI yet" })).toBeVisible();
+    await expect(page.getByRole("listitem").filter({ hasText: "No switch hardware data" })).toBeVisible(); // status issue
   } finally {
     if (id) await page.request.delete(`/api/servers/${id}`, { headers: H });
   }

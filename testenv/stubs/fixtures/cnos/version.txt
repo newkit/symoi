@@ -1,0 +1,18 @@
+Lenovo Networking Operating System (NOS) Software
+Technical Assistance Center: http://www.lenovo.com
+Copyright (C) Lenovo, 2016.  All rights reserved.
+
+Software:
+  Bootloader version: 10.10.8.0
+  System version: 10.10.8.0
+  System compile time: Feb 19 11:13:38 PST 2021 
+Hardware:
+  NE0152T ("48x1GE + 4x10GE")
+  Intel(R) Celeron(R) CPU with 4096 MB of memory
+
+  Device name: sw-lab-01
+  Boot Flash: 16 MB
+
+Kernel uptime is 924 day(s), 6 hour(s), 57 minute(s), 54 second(s)
+
+Last Reset Reason: Reset by Service Manager

@@ -409,7 +409,7 @@ Status per plan:
 | [12.8 Plugins: switch features on and off](#128-plugins-switch-features-on-and-off) | planned |
 | [12.2 CVE check with a saved severity filter](#122-cve-check-with-a-saved-severity-filter) | done (0.0.41) |
 | [12.3 Console button (ssh / mosh)](#123-console-button-ssh--mosh) | done (0.0.42) |
-| [12.4 Network devices, LLDP topology, SNMP, MAC trace](#124-network-devices-and-lldp-topology) | devices and SNMP done (0.0.43); switch access SSH / SNMP / both, MAC history and MAC trace done (0.0.44); LLDP topology, CLI drivers planned |
+| [12.4 Network devices, LLDP topology, SNMP, MAC trace](#124-network-devices-and-lldp-topology) | devices and SNMP done (0.0.43); switch access SSH / SNMP / both, MAC history and MAC trace done (0.0.44); Lenovo CNOS CLI (hardware, MAC table) done (0.0.45); LLDP topology, other CLI platforms planned |
 
 ### 12.1 User accounts, login and roles
 
@@ -823,6 +823,42 @@ to the CLI).
 - Not yet: OUI vendor names (offline IEEE list).
 - Test target: the snmpd of `make target` serves a fake forwarding table
   (`testenv/fake-bridge.py`, snmpd `pass`).
+
+**Implemented in 0.0.45 (Lenovo CNOS over the CLI, recorded from a real
+NE0152T with CNOS 10.10.8.0):**
+- **Transport (decided while implementing):** the `raw` module over the
+  normal SSH connection instead of `network_cli` + `cnos_command`. CNOS
+  runs a single command per SSH exec without paging, so no extra
+  collections, terminal plugins or `ansible_network_os` are needed. Only
+  read-only `show` commands are sent. Ansible doubles backslashes in string
+  literals inside `{{ }}`, so all regexes of these playbooks live in
+  `{% set %}` statements.
+- Task kind `net_info` ("Switch hardware and firmware (SSH)", `requires:
+  ssh`, i.e. switches with a user): `show version` (model, description,
+  OS / bootloader version, device name, CPU, memory, uptime, last reset;
+  also the platform check), `show inventory` (MTM, serials; the placeholder
+  chassis serial `00000000000` is dropped), `show env fan detail`, `show env
+  power`, `show env temperature`, `show interface status` (fixed columns,
+  descriptions with spaces). Not CNOS → "platform not supported" (warning).
+- Status (category `hardware`, mutable per PSU / fan / sensor): power supply
+  not "Normal ON" → critical; fan with 0 RPM → warning; temperature state
+  "Warning" → warning, other non-OK states → critical. A switch's SNMP
+  failure is only a warning when the CLI answers.
+- `mac_table` gets a CLI path (`requires: snmp | ssh`, parameter
+  `mac_source` auto / snmp / cli; auto = SNMP when configured and answering,
+  else the CLI): `show mac address-table` and `show ip arp vrf all`
+  (MAC notations `xxxx.xxxx.xxxx`, `xx:xx:…`, `xx-xx-…`); entries have no
+  ifIndex; source `cli`.
+- UI: tab **Hardware** on switches with SSH (facts, PSUs, fans,
+  temperatures, ports); a switch's tabs follow its access (SSH: Hardware,
+  MAC table; SNMP: SNMP, MAC table); the switch header shows the model.
+- Tests: fixtures `testenv/stubs/fixtures/cnos/` (anonymized recording) and
+  a stub `show` command (`testenv/stubs/cnos/show`, playbooks prefix the
+  commands with `symo_cli_dir` in tests); `cnos_playbooks_real_switch` runs
+  both playbooks read-only against a real switch (`SYMO_TEST_CNOS`).
+- Still open: recordings of an NE2572 (same CNOS, expected to work) and of
+  the G8272 / FS switches; LLDP via the CLI (`show lldp neighbors` works on
+  the NE0152T) for the topology.
 
 **Dependencies:** `ansible.netcommon`, `ansible.utils`, `community.network`
 (already installed here), `ansible-pylibssh` or `paramiko`. To be added to

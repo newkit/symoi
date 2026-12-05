@@ -1,0 +1,8 @@
+Total Fan: 3
++--------+-----+-----------------+---------------+-------+--------+
+| Module | Fan | Name            | Air-Flow      | Speed | Speed  |
+| Number | ID  |                 | Direction     | (%)   | (RPM)  |
++--------+-----+-----------------+---------------+-------+--------+
+  01       01    Fan1              Front-to-Back   50      6139
+  02       02    Fan2              Front-to-Back   50      6253
+  03       03    Fan3              Front-to-Back   50      6139

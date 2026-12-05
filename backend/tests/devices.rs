@@ -50,6 +50,8 @@ async fn devices_and_snmp() {
     assert_eq!(s, StatusCode::CREATED, "a switch with SSH only: {v}");
     let ssh_id = v["id"].as_i64().unwrap();
     assert_eq!((v["capabilities"].clone(), v["snmp"].clone()), (json!(["switch", "ssh"]), Value::Null), "{v}");
+    let (s, v) = call(&app, "POST", &format!("/api/servers/{ssh_id}/run"), None).await;
+    assert_eq!((s, v["queued"].as_i64()), (StatusCode::OK, Some(2)), "SSH only: mac_table (CLI) and net_info: {v}");
     let (s, v) = call(&app, "POST", "/api/servers", Some(json!({"name": "sw-nopw", "hostname": "192.0.2.12", "device_type": "switch", "username": "admin"}))).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "SSH with password auth needs a password: {v}");
     let mut both = ssh_sw.clone();

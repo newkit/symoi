@@ -84,6 +84,12 @@ describe("switches", () => {
     expect(["overview", "cpu", "logs", "snmp", "tasks", "runs"].filter((t) => tabVisible(t, sw, none))).toEqual(["snmp", "tasks", "runs"]);
     expect(tabVisible("snmp", ["linux"], none)).toBe(false);
     expect(tabVisible("snmp", ["linux", "snmp"], none)).toBe(true);
+    // a switch's tabs follow its access: SSH (hardware, MAC table), SNMP (SNMP, MAC table)
+    const all = ["overview", "hardware", "snmp", "macs", "tasks", "runs"];
+    expect(all.filter((t) => tabVisible(t, ["switch", "ssh"], none))).toEqual(["hardware", "macs", "tasks", "runs"]);
+    expect(all.filter((t) => tabVisible(t, ["switch", "snmp", "ssh"], none))).toEqual(["hardware", "snmp", "macs", "tasks", "runs"]);
+    expect(tabVisible("snmp", ["switch", "ssh"], (k) => k === "snmp")).toBe(true); // old data stays visible
+    expect(tabVisible("hardware", ["linux", "snmp"], none)).toBe(false);
   });
 });
 

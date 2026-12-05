@@ -39,7 +39,8 @@ Host names and addresses in the screenshots are replaced by examples.
 | Status | Vulnerabilities (CVEs) of the installed packages: OSV.dev (Debian/Ubuntu/Proxmox, opt-in), dnf security advisories (Fedora/RHEL), pkg audit (FreeBSD/pfSense/OPNsense) | `vulnerabilities.yml` |
 | Status | Disk health: SMART / NVMe (smartctl), Linux software RAID (`/proc/mdstat`), ZFS pools | `disk_health.yml` |
 | Status | **SNMP** (switches, servers with an SNMP agent): system information, vendor / model, all interfaces with state, speed, MAC, traffic and errors | `snmp.yml` (net-snmp on the Symoi host) |
-| Status | **MAC address table** (SNMP): learned MAC → port / VLAN (Q-BRIDGE-MIB, else BRIDGE-MIB) and the ARP table; kept as MAC history for the MAC trace | `mac_table.yml` (net-snmp on the Symoi host) |
+| Status | **MAC address table**: learned MAC → port / VLAN and the ARP table, over SNMP (Q-BRIDGE-MIB, else BRIDGE-MIB) or the switch CLI via SSH; kept as MAC history for the MAC trace | `mac_table.yml` (net-snmp on the Symoi host / `show mac address-table`) |
+| Status | **Switch hardware** (SSH CLI, Lenovo CNOS: NE0152T, NE2572, …): model, firmware, uptime, power supplies, fans, temperatures, port states – read-only `show` commands | `net_info.yml` (raw, no Python on the switch) |
 | Status | LVM: volume groups, physical volumes (missing), logical volumes (state, health), thin pool / snapshot usage | `lvm.yml` |
 | Status | Proxmox VE: quorum, nodes, VMs/containers, storages, last backup jobs (`pvesh`) | `proxmox.yml` |
 | Status | Proxmox Backup Server: datastores (usage, estimated full date), garbage collection, verify/sync/prune jobs, backup groups (age, verification), failed backup tasks | `pbs.yml` |
@@ -522,10 +523,22 @@ down. *Test connection* of a switch checks every configured access: an SSH login
 `show version`, no Python needed; the exit code is ignored) and one SNMP query. Switches
 with SSH get a plain ssh *Console* (no mosh, no root shell).
 
+### Switch CLI over SSH (Lenovo CNOS)
+
+Switches with *Log in over SSH* get the *Switch hardware and firmware (SSH)* task. It sends only
+read-only `show` commands (`show version`, `show inventory`, `show env fan detail`, `show env
+power`, `show env temperature`, `show interface status`) with Ansible's `raw` module, so the
+switch needs no Python. The *Hardware* tab shows model, firmware, uptime, power supplies, fans,
+temperatures and all ports. A failed power supply makes the switch red, a stopped fan or a
+temperature warning yellow. Supported so far: Lenovo CNOS (recorded on an NE0152T with CNOS
+10.10.8.0; NE2572 and NE1032 run the same CNOS); other platforms report "not supported".
+
 ### MAC history and MAC trace
 
-The *MAC address table (SNMP)* task (every 15 minutes, on devices with SNMP) reads which MAC
-address a switch has learned on which port and VLAN, plus its ARP table (IP ↔ MAC). Symoi keeps
+The *MAC address table* task (every 15 minutes) reads which MAC address a switch has learned on
+which port and VLAN, plus its ARP table (IP ↔ MAC) – over SNMP when it is configured and answers,
+else over the switch CLI via SSH (`show mac address-table`, `show ip arp vrf all`; task option
+*Source*: auto / snmp / cli). Symoi keeps
 every sighting with first and last seen (*MAC history retention* in the settings, default 90
 days). The switch page gets a *MAC table* tab (current entries, optionally the ones no longer
 seen, MACs per port, the ARP table).

@@ -2,9 +2,14 @@
 # Status: MAC address table – which MAC address a switch has learned on which
 # port and VLAN (the forwarding database), plus the device's ARP table (IP ↔
 # MAC). The backend keeps every sighting with first / last seen (MAC trace).
-# Runs completely on the Symoi host (delegate_to: localhost) with the net-snmp
-# tools and the device's SNMP settings (symo_snmp_confdir, see snmp.yml);
-# nothing connects to the device over SSH.
+# Source (parameter mac_source): auto = SNMP when configured and answering,
+# else the switch CLI over SSH; snmp; cli.
+# SNMP runs completely on the Symoi host (delegate_to: localhost) with the
+# net-snmp tools and the device's SNMP settings (symo_snmp_confdir, see
+# snmp.yml). The CLI path runs read-only commands with the raw module (no
+# Python on the switch): "show mac address-table" and "show ip arp vrf all"
+# (Lenovo CNOS; MAC notations xxxx.xxxx.xxxx, xx:xx:…, xx-xx-…). Tests set
+# symo_cli_dir (directory of a stub "show" command).
 #   forwarding table: Q-BRIDGE-MIB dot1qTpFdbPort / dot1qTpFdbStatus (per VLAN;
 #                     FDB id → VLAN via dot1qVlanFdbId), else BRIDGE-MIB
 #                     dot1dTpFdbPort / dot1dTpFdbStatus (no VLAN)
@@ -12,10 +17,10 @@
 #   ARP: IP-MIB ipNetToMediaPhysAddress (routers / L3 switches / servers)
 # Entries with status "self" (the device's own MACs) or "invalid" and bridge
 # port 0 are left out.
-# Parameters: snmp_timeout, snmp_retries
-# Output: {available, error, error_raw, version, source: q-bridge | bridge | null,
+# Parameters: mac_source, snmp_timeout, snmp_retries
+# Output: {available, error, error_raw, version, source: q-bridge | bridge | cli | null,
 #          entries: [{mac, vlan, bridge_port, if_index, port, status}],
-#          arp: [{ip, mac, if_index}]}
+#          arp: [{ip, mac, if_index, interface}]}
 - name: MAC address table
   hosts: all
   gather_facts: false
@@ -25,7 +30,10 @@
                                            'SNMP_PERSISTENT_DIR': symo_snmp_confdir | default('/nonexistent'),
                                            'MIBS': ''}) }}
   vars:
-    configured: "{{ symo_snmp_confdir is defined and symo_snmp_peer is defined }}"
+    src_mode: "{{ mac_source | default('auto') }}"
+    configured: "{{ symo_snmp_confdir is defined and symo_snmp_peer is defined and src_mode != 'cli' }}"
+    cli_prefix: "{{ (symo_cli_dir ~ '/') if symo_cli_dir is defined else '' }}"
+    mac_any: '([0-9a-fA-F]{4}\.[0-9a-fA-F]{4}\.[0-9a-fA-F]{4}|(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2})' 
     snmp_opts: "{{ ['-m', '', '-On', '-Oq', '-Ot', '-Oe', '-t', snmp_timeout | default(5) | int | string, '-r', snmp_retries | default(1) | int | string] }}"
     walk_cmd: "{{ ['snmpwalk'] if symo_snmp_version | default('2c') == '1' else ['snmpbulkwalk', '-Cr50'] }}"
     oid_re: '(?ms)^\.(1\.3\.6\.1\.[0-9.]+) (.*?)(?=\n\.1\.3\.6\.1\.|\n*\Z)'
@@ -61,6 +69,19 @@
       failed_when: false
       delegate_to: localhost
       when: configured and sysget.rc | default(1) == 0
+
+    - name: Choose the CLI (no SNMP answer)
+      ansible.builtin.set_fact:
+        snmp_ok: "{{ configured and sysget.rc | default(1) == 0 }}"
+        use_cli: "{{ not (configured and sysget.rc | default(1) == 0) and src_mode != 'snmp' and symo_ssh | default(false) | bool }}"
+
+    - name: CLI (read-only show commands)
+      ansible.builtin.raw: "{{ cli_prefix }}{{ item }}"
+      loop: ['show mac address-table', 'show ip arp vrf all']
+      register: cli
+      changed_when: false
+      failed_when: false
+      when: use_cli
 
     - name: Parse
       ansible.builtin.set_fact:
@@ -128,15 +149,42 @@
               {%- set _ = arp.append({'ip': m[1], 'mac': h.split() | join(':'), 'if_index': m[0] | int}) -%}
             {%- endif -%}
           {%- endfor -%}
+          {%- if use_cli -%}
+            {%- set entries = [] -%}
+            {%- set arp = [] -%}
+            {#- regexes only in set statements: Ansible doubles backslashes in literals inside {{ }} -#}
+            {%- for l in (cli.results[0].stdout | default('') | replace('\r', '')).split('\n') -%}
+              {%- set m = l | regex_search('^\\s*(\\d+)\\s+' ~ mac_any ~ '\\s+(\\S+)\\s+(\\S+)\\s*$', '\\1', '\\2', '\\3', '\\4') -%}
+              {%- if m -%}
+                {%- set mac = m[1] | lower | regex_replace('[.:-]', '') | regex_replace('(..)(?=.)', '\\1:') -%}
+                {%- set _ = entries.append({'mac': mac, 'vlan': m[0] | int, 'bridge_port': none, 'if_index': none,
+                                           'port': m[3], 'status': m[2] | lower}) -%}
+              {%- endif -%}
+            {%- endfor -%}
+            {%- for l in (cli.results[1].stdout | default('') | replace('\r', '')).split('\n') -%}
+              {%- set m = l | regex_search('^\\s*([0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+)\\s+\\S+\\s+' ~ mac_any ~ '\\s+(\\S+)', '\\1', '\\2', '\\3') -%}
+              {%- if m -%}
+                {%- set mac = m[1] | lower | regex_replace('[.:-]', '') | regex_replace('(..)(?=.)', '\\1:') -%}
+                {%- set _ = arp.append({'ip': m[0], 'mac': mac, 'if_index': none, 'interface': m[2]}) -%}
+              {%- endif -%}
+            {%- endfor -%}
+            {%- set source = 'cli' -%}
+          {%- endif -%}
           {{ {'source': source, 'entries': entries, 'arp': arp} }}
 
     - name: Write result
       ansible.builtin.copy:
         content: >-
-          {{ {'available': configured and sysget.rc | default(1) == 0,
-              'version': symo_snmp_version | default(none),
-              'error': none if configured else (symo_snmp_problem | default('') or 'SNMP is not configured for this device'),
-              'error_raw': none if (not configured or sysget.rc | default(1) == 0)
+          {%- set cli_ok = use_cli and cli.results[0].rc | default(1) == 0 and not (cli.results[0].stdout | default('') is search('% Invalid')) -%}
+          {%- set cli_err = (cli.results[0].stdout | default('') | trim | split('\n') | first) if use_cli and not cli_ok else '' -%}
+          {{ {'available': snmp_ok or cli_ok,
+              'version': symo_snmp_version | default(none) if snmp_ok else none,
+              'error': none if (snmp_ok or cli_ok)
+                       else ('CLI: ' ~ (cli_err or 'show mac address-table failed')) if use_cli
+                       else 'no SSH access configured for the CLI' if src_mode == 'cli'
+                       else none if configured
+                       else (symo_snmp_problem | default('') or 'SNMP is not configured for this device'),
+              'error_raw': none if (snmp_ok or cli_ok or use_cli or not configured)
                            else ((sysget.stderr | default('') | trim) or (sysget.msg | default('')) or 'SNMP query failed'),
               'source': built.source,
               'entries': built.entries,

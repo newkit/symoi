@@ -248,6 +248,8 @@ impl Runner {
         vars.insert("output_file".into(), json!(output_file.to_string_lossy()));
         vars.insert("output_dir".into(), json!(out_dir.to_string_lossy()));
         vars.insert("use_become".into(), json!(target.use_become));
+        // the device has an SSH login (switches may be SNMP only)
+        vars.insert("symo_ssh".into(), json!(!target.user.trim().is_empty()));
         if let Some(snmp) = &target.snmp {
             // secrets go into a private snmp.conf (SNMPCONFPATH), never on a command line
             vars.insert("symo_snmp_version".into(), json!(snmp.version.as_str()));

@@ -1,0 +1,25 @@
+#!/bin/sh
+# Stub of the Lenovo CNOS "show" CLI commands for the playbook tests (the
+# playbooks prefix their switch commands with symo_cli_dir in tests, so
+# "show version" runs this script). Answers with the recorded, anonymized
+# output of a ThinkSystem NE0152T (CNOS 10.10.8.0) in fixtures/cnos.
+# CNOS_STUB_LOG: file that receives the commands. CNOS_STUB_PSU_FAULT=1
+# reports a failed power supply and a hot sensor.
+fx="$(dirname "$0")/../fixtures/cnos"
+[ -n "$CNOS_STUB_LOG" ] && echo "show $*" >> "$CNOS_STUB_LOG"
+case "$*" in
+    "version") cat "$fx/version.txt" ;;
+    "inventory") cat "$fx/inventory.txt" ;;
+    "env fan detail") cat "$fx/env-fan-detail.txt" ;;
+    "env power")
+        if [ -n "$CNOS_STUB_PSU_FAULT" ]; then sed 's/02   Power Supply 2    3Y POWER         YM-1151D          Normal ON/02   Power Supply 2    3Y POWER         YM-1151D          12V Output Fault/' "$fx/env-power.txt"
+        else cat "$fx/env-power.txt"; fi ;;
+    "env temperature")
+        if [ -n "$CNOS_STUB_PSU_FAULT" ]; then sed 's/04   LM75               44         OK/04   LM75               78         Warning/' "$fx/env-temperature.txt"
+        else cat "$fx/env-temperature.txt"; fi ;;
+    "interface status") cat "$fx/interface-status.txt" ;;
+    "mac address-table") cat "$fx/mac-address-table.txt" ;;
+    "ip arp vrf all") cat "$fx/ip-arp-vrf-all.txt" ;;
+    "lldp neighbors") cat "$fx/lldp-neighbors.txt" ;;
+    *) echo "% Invalid input detected"; exit 1 ;;
+esac

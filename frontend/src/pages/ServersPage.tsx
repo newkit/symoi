@@ -367,7 +367,7 @@ function ServerFormModal({
               checked={f.ssh}
               onChange={(v) => setF((x) => ({ ...x, ssh: v, username: v && !x.username ? "admin" : x.username }))}
               label="Log in over SSH"
-              help="For the console and the CLI-based switch features. Off: Symoi never logs in to the switch."
+              help="Read-only show commands for the hardware status (Lenovo CNOS) and the MAC table, and the console. Off: Symoi never logs in to the switch."
             />
           </div>
         )}

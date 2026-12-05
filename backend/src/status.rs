@@ -3,7 +3,7 @@
 use crate::{
     kinds::{
         BackupCoverageData, ContainersData, CpuData, PbsData, FirewallData, LvmData, LxcData, ProxmoxData, WebserverData, DiskData, DiskIoData, IoPressureData, LibvirtData, NetIoData, LogAnalysisData, LogsData, MemoryData, NetworkData, OsInfoData, TaskKind,
-        ReleaseUpgradeData, UpdatesData, UpgradeData, ServicesData, DiskHealthData, VulnerabilitiesData, SnmpData,
+        ReleaseUpgradeData, UpdatesData, UpgradeData, ServicesData, DiskHealthData, VulnerabilitiesData, SnmpData, NetInfoData,
     },
     settings::Settings,
 };
@@ -450,10 +450,30 @@ pub fn evaluate(s: &Settings, input: &StatusInput) -> Evaluation {
         }
     }
 
+    // switch hardware over the CLI
+    let net_info = get::<NetInfoData>(latest, TaskKind::NetInfo);
+    if let Some(ni) = &net_info {
+        if !ni.available {
+            push(IssueSeverity::Warning, "hardware", None, format!("No switch hardware data: {}", ni.error.as_deref().unwrap_or("CLI query failed")));
+        }
+        for p in ni.power_supplies.iter().filter(|p| !p.ok) {
+            push(IssueSeverity::Critical, "hardware", Some(p.name.clone()), format!("{}: {}", p.name, p.state));
+        }
+        for f in ni.fans.iter().filter(|f| !f.ok) {
+            push(IssueSeverity::Warning, "hardware", Some(f.name.clone()), format!("Fan {} is not running", f.name));
+        }
+        for t in ni.temperatures.iter().filter(|t| !t.ok) {
+            let sev = if t.state.to_ascii_lowercase().contains("warn") { IssueSeverity::Warning } else { IssueSeverity::Critical };
+            let temp = t.celsius.map(|c| format!("{c:.0} °C, ")).unwrap_or_default();
+            push(sev, "hardware", Some(t.name.clone()), format!("Temperature {}: {temp}{}", t.name, t.state));
+        }
+    }
+
     // SNMP: critical when it is the only way the device is monitored (switches)
     if let Some(sn) = get::<SnmpData>(latest, TaskKind::Snmp) {
         if !sn.available {
-            let sev = if latest.contains_key(&TaskKind::OsInfo) { IssueSeverity::Warning } else { IssueSeverity::Critical };
+            let other_source = latest.contains_key(&TaskKind::OsInfo) || net_info.as_ref().is_some_and(|n| n.available);
+            let sev = if other_source { IssueSeverity::Warning } else { IssueSeverity::Critical };
             push(sev, "snmp", None, format!("No SNMP data: {}", sn.error.as_deref().unwrap_or("SNMP query failed")));
         }
         for port in &sn.watch_ports {
@@ -1261,6 +1281,42 @@ mod tests {
         let ifs = vec![iface("Eth1/49", "uplink-core", "up", "down")];
         let e = eval(HashMap::from([(TaskKind::Snmp, data(true, ifs, vec!["uplink-core"]))]));
         assert_eq!(e.issues[0].subject.as_deref(), Some("uplink-core"));
+    }
+
+    #[test]
+    fn switch_hardware_rules() {
+        let eval = |latest: HashMap<TaskKind, Value>| {
+            let muted = HashSet::new();
+            let input = StatusInput { enabled: true, now: Utc::now(), last_contact: Some(Utc::now()), unreachable: None, failed_runs: vec![],
+                latest: &latest, muted: &muted, custom: &[] };
+            evaluate(&Settings::default(), &input)
+        };
+        let psu = |name: &str, state: &str| json!({"id": 1, "name": name, "manufacturer": null, "model": null, "serial": null, "state": state, "ok": state == "Normal ON"});
+        let fan = |name: &str, rpm: u32| json!({"module": 1, "id": 1, "name": name, "airflow": "Front-to-Back", "speed_pct": 50, "rpm": rpm, "ok": rpm > 0});
+        let temp = |name: &str, c: f64, state: &str| json!({"id": 1, "name": name, "celsius": c, "state": state, "ok": state == "OK"});
+        let data = |psus: Vec<Value>, fans: Vec<Value>, temps: Vec<Value>| json!({"available": true, "platform": "lenovo_cnos",
+            "power_supplies": psus, "fans": fans, "temperatures": temps, "ports": []});
+        let ok = data(vec![psu("Power Supply 1", "Normal ON")], vec![fan("Fan1", 6000)], vec![temp("LM75", 44.0, "OK")]);
+        assert_eq!(eval(HashMap::from([(TaskKind::NetInfo, ok.clone())])).status, StatusColor::Green);
+        let bad = data(vec![psu("Power Supply 1", "Normal ON"), psu("Power Supply 2", "12V Output Fault")],
+                       vec![fan("Fan1", 6000), fan("Fan2", 0)], vec![temp("LM75", 78.0, "Warning"), temp("CPU", 95.0, "Critical")]);
+        let e = eval(HashMap::from([(TaskKind::NetInfo, bad)]));
+        let got: Vec<(IssueSeverity, &str, Option<&str>)> = e.issues.iter().map(|i| (i.severity, i.message.as_str(), i.subject.as_deref())).collect();
+        assert_eq!(got, [
+            (IssueSeverity::Critical, "Power Supply 2: 12V Output Fault", Some("Power Supply 2")),
+            (IssueSeverity::Critical, "Temperature CPU: 95 °C, Critical", Some("CPU")),
+            (IssueSeverity::Warning, "Fan Fan2 is not running", Some("Fan2")),
+            (IssueSeverity::Warning, "Temperature LM75: 78 °C, Warning", Some("LM75")),
+        ], "criticals first");
+        assert!(e.issues.iter().all(|i| i.category == "hardware"));
+        assert_eq!(e.status, StatusColor::Red);
+        let e = eval(HashMap::from([(TaskKind::NetInfo, json!({"available": false, "error": "platform not supported"}))]));
+        assert_eq!((e.status, e.issues[0].message.as_str()), (StatusColor::Yellow, "No switch hardware data: platform not supported"));
+        // SNMP failing on a switch the CLI reaches: only a warning
+        let snmp_down = json!({"available": false, "error": "no SNMP response", "version": "2c", "system": {}, "interfaces": [], "watch_ports": []});
+        let e = eval(HashMap::from([(TaskKind::NetInfo, ok), (TaskKind::Snmp, snmp_down.clone())]));
+        assert_eq!(e.status, StatusColor::Yellow, "{:?}", e.issues);
+        assert_eq!(eval(HashMap::from([(TaskKind::Snmp, snmp_down)])).status, StatusColor::Red);
     }
 
     #[test]

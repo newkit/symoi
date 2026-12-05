@@ -1,0 +1,12 @@
++----+----------------+---------------+---------------+------+-------------+
+| ID | Name           | Description   | PID           | REV  | SN#         |
++----+----------------+---------------+---------------+------+-------------+
+  01   Chassis          System Board    GSxxxx          REVx   00000000000
+  02   Power Supply 1   Power Supply                    A03R   PSU5EA9DB4A51DC
+  03   Power Supply 2   Power Supply                    A03R   PSUE1453425D165
+  04   Fan1             Fan Module                      N/A    N/A
+  05   Fan2             Fan Module                      N/A    N/A
+  06   Fan3             Fan Module                      N/A    N/A
+
+MTM value is 7Y81CTO1WW
+ESN value is MMM0000000

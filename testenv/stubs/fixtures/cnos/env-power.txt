@@ -1,0 +1,6 @@
+Total Power Supplies: 2
++----+-----------------+----------------+-----------------+------------------+
+| ID | Name            | Manufacturer   | Model           | State            |
++----+-----------------+----------------+-----------------+------------------+
+  01   Power Supply 1    3Y POWER         YM-1151D          Normal ON
+  02   Power Supply 2    3Y POWER         YM-1151D          Normal ON

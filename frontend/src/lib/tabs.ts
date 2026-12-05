@@ -20,11 +20,12 @@ export const TAB_REQUIRES: Record<string, string[]> = {
   firewall: ["pfsense", "opnsense"],
   web: ["apache", "nginx"],
   snmp: ["snmp"],
-  macs: ["snmp"],
+  macs: ["snmp", "ssh"],
+  hardware: ["ssh"],
 };
 
-/** The only tabs of a switch (no shell, data over SNMP). */
-export const SWITCH_TABS = ["snmp", "macs", "tasks", "runs"];
+/** The only tabs of a switch (no shell; data over SNMP and / or the CLI via SSH). */
+export const SWITCH_TABS = ["hardware", "snmp", "macs", "tasks", "runs"];
 
 /** Task kinds whose data a tab shows (to keep tabs with data before detection). */
 export const TAB_KINDS: Record<string, TaskKind[]> = {
@@ -45,6 +46,7 @@ export const TAB_KINDS: Record<string, TaskKind[]> = {
   web: ["webserver"],
   snmp: ["snmp"],
   macs: ["mac_table"],
+  hardware: ["net_info"],
 };
 
 /**
@@ -53,7 +55,8 @@ export const TAB_KINDS: Record<string, TaskKind[]> = {
  * Linux tabs are shown, capability specific ones only when data exists.
  */
 export function tabVisible(tab: string, caps: string[] | null | undefined, hasData: (k: TaskKind) => boolean): boolean {
-  if (caps?.includes("switch")) return SWITCH_TABS.includes(tab);
+  // switches: their tab set, as far as their access (SSH, SNMP) or existing data allows
+  if (caps?.includes("switch")) return SWITCH_TABS.includes(tab) && (!TAB_REQUIRES[tab] || TAB_REQUIRES[tab].some((r) => caps.includes(r)) || (TAB_KINDS[tab] ?? []).some(hasData));
   const req = TAB_REQUIRES[tab];
   if (!req) return true;
   if (caps == null) return (req.length === 1 && req[0] === "linux") || (TAB_KINDS[tab] ?? []).some(hasData);

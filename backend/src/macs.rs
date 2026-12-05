@@ -25,7 +25,7 @@ pub async fn record(pool: &PgPool, server_id: i64, at: DateTime<Utc>, data: &Val
     let rows: BTreeMap<(String, String, i32), Option<i32>> = d
         .entries
         .iter()
-        .map(|e| ((e.mac.clone(), e.port.clone(), e.vlan.map_or(0, |v| v as i32)), i32::try_from(e.if_index).ok()))
+        .map(|e| ((e.mac.clone(), e.port.clone(), e.vlan.map_or(0, |v| v as i32)), e.if_index.and_then(|i| i32::try_from(i).ok())))
         .collect();
     let (mut macs, mut ports, mut vlans, mut ifs) = (vec![], vec![], vec![], vec![]);
     for ((mac, port, vlan), ifi) in rows {

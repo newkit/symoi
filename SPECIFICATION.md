@@ -1,6 +1,6 @@
 # Symoi – Specification
 
-Version: 0.0.38.
+Version: 0.0.45.
 This document describes what Symoi is and must do. How to install and run it
 is in [README.md](README.md). The exact request and response types are in
 [docs/API.md](docs/API.md). Planned features are in [§ 12 Planning](#12-planning).

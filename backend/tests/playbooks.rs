@@ -337,6 +337,7 @@ async fn failing_playbook_reports_error() {
         use_become: false,
         become_password: None,
         connection: None,
+        snmp: None,
     };
     let o = runner().run("cpu.yml", &target, &json!({})).await.unwrap();
     assert!(!o.success);
@@ -386,6 +387,7 @@ async fn upgrade_playbook_on_test_target() {
         use_become: true,
         become_password: Some(parts[3].into()),
         connection: None,
+        snmp: None,
     };
     let params = TaskKind::Upgrade.sanitize_params(&json!({"autoremove": true})).unwrap();
     let r = runner();
@@ -446,6 +448,7 @@ async fn reboot_playbook_only_if_required_on_test_target() {
         use_become: true,
         become_password: Some(parts[3].into()),
         connection: None,
+        snmp: None,
     };
     let params = TaskKind::Reboot.sanitize_params(&json!({"only_if_required": true})).unwrap();
     let o = runner().run("reboot.yml", &target, &params).await.unwrap();
@@ -497,6 +500,7 @@ async fn autoremove_playbook_on_test_target() {
         use_become: true,
         become_password: Some(parts[3].into()),
         connection: None,
+        snmp: None,
     };
     let params = TaskKind::Autoremove.sanitize_params(&Value::Null).unwrap();
     let r = runner();
@@ -608,6 +612,7 @@ async fn libvirt_playbook_test_driver_on_test_target() {
         use_become: false,
         become_password: None,
         connection: None,
+        snmp: None,
     };
     let params = TaskKind::Libvirt.sanitize_params(&json!({"libvirt_uri": "test:///default"})).unwrap();
     let o = runner().run("libvirt.yml", &target, &params).await.unwrap();
@@ -692,6 +697,7 @@ fn test_target(use_become: bool) -> Option<Target> {
         use_become,
         become_password: use_become.then(|| parts[3].into()),
         connection: None,
+        snmp: None,
     })
 }
 
@@ -1699,4 +1705,135 @@ async fn vulnerabilities_without_package_manager() {
     let d = run_vulns(vars).await;
     assert!(!d.available && d.error.as_deref().unwrap().contains("No supported package manager"));
     assert!(d.vulns.is_empty());
+}
+
+// ---------------- SNMP ----------------
+
+fn snmp_target(cfg: symoi::snmp::SnmpConfig, host: &str, default_community: Option<&str>) -> Target {
+    let defaults = symoi::snmp::SnmpDefaults { community: default_community.map(Into::into) };
+    Target { snmp: Some(symoi::snmp::resolve(&cfg, host, &defaults)), ..Target::local() }
+}
+
+fn snmp_v2(community: Option<&str>, port: u16) -> symoi::snmp::SnmpConfig {
+    symoi::snmp::SnmpConfig { version: symoi::snmp::SnmpVersion::V2c, port, community: community.map(Into::into), ..Default::default() }
+}
+
+/// Runs snmp.yml with the stub net-snmp tools (testenv/stubs/snmp); returns
+/// the normalized data and the logged command lines.
+async fn snmp_stub_run(target: &Target, params: Value) -> (SnmpData, String) {
+    let stubs = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../testenv/stubs/snmp");
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let mut p = TaskKind::Snmp.sanitize_params(&params).unwrap();
+    p.as_object_mut().unwrap().insert(
+        "symo_env".into(),
+        json!({"PATH": format!("{}:{}", stubs.display(), std::env::var("PATH").unwrap()), "SNMP_STUB_LOG": log.path()}),
+    );
+    let o = runner().run("snmp.yml", target, &p).await.unwrap();
+    assert!(o.success, "{:?}\n{}", o.error, o.output);
+    let d = serde_json::from_value(TaskKind::Snmp.normalize_output(o.result.unwrap()).unwrap()).unwrap();
+    (d, std::fs::read_to_string(log.path()).unwrap())
+}
+
+#[tokio::test]
+async fn snmp_playbook_fs_switch() {
+    if !ansible_available() {
+        return;
+    }
+    let t = snmp_target(snmp_v2(Some("fs-ro"), 161), "192.0.2.10", Some("global-ro"));
+    let (d, log) = snmp_stub_run(&t, json!({"watch_ports": ["uplink-core"]})).await;
+    assert!(d.available, "{:?}", d.error);
+    assert_eq!(d.version.as_deref(), Some("2c"));
+    assert_eq!((d.vendor.as_deref(), d.model.as_deref(), d.os_version.as_deref(), d.platform.as_deref()),
+               (Some("FS"), Some("S5850-48S6Q"), Some("7.4.1.r3"), Some("fs_fsos")));
+    assert!(d.system.descr.contains("FSOS Software") && d.system.descr.contains('\n'), "multi-line sysDescr: {:?}", d.system.descr);
+    assert_eq!((d.system.name.as_str(), d.system.location.as_str(), d.system.uptime_seconds), ("sw-core-01", "DC1 rack 12", Some(1_234_567)));
+    assert_eq!(d.interfaces.iter().map(|i| i.index).collect::<Vec<_>>(), vec![1, 2, 49, 50, 100]);
+    let up = d.interfaces.iter().find(|i| i.index == 49).unwrap();
+    assert_eq!((up.name.as_str(), up.alias.as_str(), up.admin.as_str(), up.oper.as_str()), ("eth-0-49", "uplink-core", "up", "up"));
+    assert_eq!(up.speed_mbps, Some(40_000), "ifHighSpeed");
+    assert_eq!((up.in_octets, up.out_octets), (Some(9_000_000_000_000), Some(7_000_000_000_000)), "64-bit counters");
+    assert_eq!((up.in_errors, up.in_discards, up.mtu), (Some(17), Some(3), Some(9216)));
+    assert_eq!(up.mac.as_deref(), Some("64:9d:99:11:22:31"));
+    let down = d.interfaces.iter().find(|i| i.index == 2).unwrap();
+    assert_eq!((down.oper.as_str(), down.alias.as_str()), ("down", "server-07"));
+    assert_eq!(d.interfaces.iter().find(|i| i.index == 50).unwrap().admin, "down");
+    let vlan = d.interfaces.iter().find(|i| i.index == 100).unwrap();
+    assert_eq!((vlan.if_type, vlan.speed_mbps), (Some(136), None));
+    assert_eq!(d.watch_ports, vec!["uplink-core"]);
+    // credentials only in snmp.conf, never on the command line
+    assert!(log.contains("udp:192.0.2.10:161") && log.contains("snmpbulkwalk -Cr50"), "{log}");
+    assert!(!log.contains("fs-ro") && !log.contains("global-ro"), "community on a command line: {log}");
+}
+
+#[tokio::test]
+async fn snmp_playbook_errors_and_v1() {
+    if !ansible_available() {
+        return;
+    }
+    // wrong community: the agent does not answer
+    let (d, _) = snmp_stub_run(&snmp_target(snmp_v2(Some("wrong"), 161), "192.0.2.10", None), json!({"snmp_timeout": 1})).await;
+    assert!(!d.available && d.interfaces.is_empty());
+    assert!(d.error.as_deref().unwrap().starts_with("no SNMP response"), "{:?}", d.error);
+    // no community on the device: the global default is used
+    let (d, _) = snmp_stub_run(&snmp_target(snmp_v2(None, 161), "192.0.2.10", Some("fs-ro")), json!({})).await;
+    assert!(d.available, "{:?}", d.error);
+    // ... and without a default there is nothing to query with
+    let (d, log) = snmp_stub_run(&snmp_target(snmp_v2(None, 161), "192.0.2.10", None), json!({})).await;
+    assert!(!d.available && d.error.as_deref().unwrap().contains("community"), "{:?}", d.error);
+    assert!(log.is_empty(), "nothing is queried: {log}");
+    // v1: no GETBULK
+    let v1 = symoi::snmp::SnmpConfig { version: symoi::snmp::SnmpVersion::V1, ..snmp_v2(Some("fs-ro"), 1161) };
+    let (d, log) = snmp_stub_run(&snmp_target(v1, "2001:db8::10", None), json!({})).await;
+    assert!(d.available && d.version.as_deref() == Some("1"));
+    assert!(log.contains("snmpwalk ") && !log.contains("snmpbulkwalk") && log.contains("udp6:[2001:db8::10]:1161"), "{log}");
+    // not configured at all
+    let o = runner().run("snmp.yml", &Target::local(), &json!({})).await.unwrap();
+    let d: SnmpData = serde_json::from_value(TaskKind::Snmp.normalize_output(o.result.unwrap()).unwrap()).unwrap();
+    assert_eq!(d.error.as_deref(), Some("SNMP is not configured for this device"));
+}
+
+/// Against the SNMP agent of the disposable test target (`make target`:
+/// SYMO_TEST_SNMP=127.0.0.1:1161) with v1, v2c and v3.
+#[tokio::test]
+async fn snmp_playbook_real_agent() {
+    let Ok(spec) = std::env::var("SYMO_TEST_SNMP") else { return };
+    if !ansible_available() {
+        return;
+    }
+    let (host, port) = spec.rsplit_once(':').unwrap();
+    let port: u16 = port.parse().unwrap();
+    use symoi::snmp::{SecurityLevel, SnmpConfig, SnmpVersion};
+    let v3 = SnmpConfig {
+        version: SnmpVersion::V3, port, user: "symoiv3".into(), level: SecurityLevel::AuthPriv,
+        auth_protocol: "SHA".into(), auth_password: Some("symoi-auth-pass".into()),
+        priv_protocol: "AES".into(), priv_password: Some("symoi-priv-pass".into()), community: None,
+    };
+    let configs = [
+        SnmpConfig { version: SnmpVersion::V1, ..snmp_v2(Some("symoi-test"), port) },
+        snmp_v2(None, port), // global default
+        v3,
+    ];
+    for cfg in configs {
+        let version = cfg.version;
+        let t = snmp_target(cfg, host, Some("symoi-test"));
+        let (_, v) = run_kind_on(TaskKind::Snmp, &t, json!({})).await;
+        let d: SnmpData = serde_json::from_value(v).unwrap();
+        assert!(d.available, "{version:?}: {:?}", d.error);
+        assert_eq!((d.system.name.as_str(), d.system.location.as_str(), d.vendor.as_deref()), ("test-switch", "Lab rack 1", Some("Net-SNMP")));
+        assert!(d.interfaces.iter().any(|i| i.name == "lo" && i.oper == "up"), "{version:?}: {:?}", d.interfaces);
+    }
+    // wrong v3 passphrase
+    let bad = SnmpConfig { auth_password: Some("wrong-pass".into()), ..SnmpConfig {
+        version: SnmpVersion::V3, port, user: "symoiv3".into(), level: SecurityLevel::AuthNoPriv, auth_protocol: "SHA".into(), ..Default::default() } };
+    let (_, v) = run_kind_on(TaskKind::Snmp, &snmp_target(bad, host, None), json!({"snmp_timeout": 2, "snmp_retries": 0})).await;
+    let d: SnmpData = serde_json::from_value(v).unwrap();
+    assert!(!d.available && d.error.is_some(), "{d:?}");
+}
+
+async fn run_kind_on(kind: TaskKind, target: &Target, params: Value) -> (Outcome, Value) {
+    let params = kind.sanitize_params(&params).expect("valid params");
+    let o = runner().run(&kind.playbook(), target, &params).await.expect("runner error");
+    assert!(o.success, "{kind}: {:?}\n{}", o.error, o.output);
+    let v = kind.normalize_output(o.result.clone().unwrap()).unwrap();
+    (o, v)
 }

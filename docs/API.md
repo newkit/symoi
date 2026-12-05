@@ -27,6 +27,7 @@ export type TaskKind =
   | "containers" | "libvirt" | "lxc" | "lvm"
   | "services" | "disk_health"
   | "vulnerabilities"
+  | "snmp"                                                   // SNMP from the Symoi host (capability snmp: switches, servers with SNMP)
   | "proxmox" | "pfsense" | "opnsense" | "webserver"         // only on servers with that capability
   | "upgrade" | "autoremove" | "cleanup" | "reboot"          // maintenance: changes the server
   | "release_upgrade"
@@ -57,8 +58,27 @@ export interface SshKeyGenerate { name: string; key_type: "ed25519" | "rsa"; com
 // DELETE /api/ssh-keys/:id -> 204   (409 if used by a server)
 // The private key is NEVER returned by the API.
 
-// ---------- Servers ----------
+// ---------- Devices (servers and switches; the API keeps the name "servers") ----------
 export type AuthMethod = "password" | "key";
+export type DeviceType = "server" | "switch";     // switch: polled over SNMP only, no SSH
+export type Platform = "" | "fs_fsos" | "lenovo_cnos" | "lenovo_enos" | "generic";   // switch driver hint, "" = detect
+export type SnmpVersion = "1" | "2c" | "3";
+export type SnmpLevel = "noAuthNoPriv" | "authNoPriv" | "authPriv";
+export interface SnmpView {        // stored SNMP access without secrets
+  version: SnmpVersion; port: number;                   // port default 161
+  community_set: boolean;                               // false: the global default community is used (v1 / v2c)
+  user: string; level: SnmpLevel;                       // v3
+  auth_protocol: string; auth_password_set: boolean;    // MD5 | SHA | SHA-224 | SHA-256 | SHA-384 | SHA-512
+  priv_protocol: string; priv_password_set: boolean;    // DES | AES | AES-192 | AES-256
+}
+// Secrets (community, passphrases): omitted = keep the stored value, "" = remove it.
+// Communities, v3 user names and passphrases: printable ASCII without spaces, quotes and
+// backslashes; community 1–64, user 1–32, passphrases 8–64 characters.
+export interface SnmpInput {
+  enabled: boolean;                // false = SNMP off (a switch needs SNMP: 400)
+  version?: SnmpVersion; port?: number; community?: string;
+  user?: string; level?: SnmpLevel; auth_protocol?: string; auth_password?: string; priv_protocol?: string; priv_password?: string;
+}
 export interface Server {
   id: number;
   name: string;            // display name, unique
@@ -73,8 +93,13 @@ export interface Server {
   description: string;
   group_ids: number[];     // server groups this server belongs to
   // detected by the OS information task: linux, bsd, freebsd, openbsd, netbsd, proxmox, pfsense,
-  // opnsense, apache, nginx, docker, podman, libvirt, lvm, lxc; null = not detected yet
+  // opnsense, apache, nginx, docker, podman, libvirt, lvm, lxc; null = not detected yet.
+  // Derived (never stored from input): switches ["switch", "snmp"?], "snmp" added when SNMP is configured.
+  // Switches only run kinds that require one of their capabilities (snmp).
   capabilities: string[] | null;
+  device_type: DeviceType;
+  platform: Platform;
+  snmp: SnmpView | null;   // null = SNMP off
   created_at: string;
   updated_at: string;
 }
@@ -91,13 +116,19 @@ export interface ServerInput {
   description?: string;
   group_ids?: number[];        // on PUT: omitted keeps the membership
   capabilities?: string[];     // selected or probed; omitted keeps them (OS information replaces them with the detected ones)
+  device_type?: DeviceType;    // default "server"; for switches username / password may be empty
+  platform?: Platform;
+  snmp?: SnmpInput;            // on PUT: omitted keeps the SNMP settings
 }
 // GET    /api/servers           -> Server[]
 // POST   /api/servers           body ServerInput -> Server (201)
 // GET    /api/servers/:id       -> Server
 // PUT    /api/servers/:id       body ServerInput -> Server
 // DELETE /api/servers/:id       -> 204 (cascades results/runs/logs)
-// POST   /api/servers/:id/test  -> { success: boolean; message: string }  (ansible ping, synchronous)
+// POST   /api/servers/:id/test  -> { success: boolean; message: string }  (ansible ping, synchronous;
+//        switches: one SNMP query; servers with SNMP: both)
+// GET    /api/settings/snmp     -> { community_set: boolean }        (admins; global default community)
+// PUT    /api/settings/snmp     body { community?: string } -> { community_set: boolean }  ("" removes, omitted keeps)
 // POST   /api/servers/probe     body ServerInput & { server_id?: number } -> ProbeResult
 //        connects with the unsaved values (server_id: use that server's stored password if none is given),
 //        runs the OS information playbook once and returns the detected capabilities; stores nothing
@@ -271,6 +302,22 @@ export interface MdArray {
 }
 export interface ZPool { name: string; health: string; size_bytes: number; alloc_bytes: number; free_bytes: number; capacity_percent: number; fragmentation_percent: number | null }
 export interface DiskHealthData { smartctl: boolean; error: string | null; temp_warn_c: number; temp_crit_c: number; disks: SmartDisk[]; md: MdArray[]; zpools: ZPool[] }
+// snmp (snmp.yml from the Symoi host with the net-snmp tools; vendor / model / platform by src/snmp.rs)
+export interface SnmpInterface {
+  index: number; name: string; descr: string; alias: string;   // name = ifName (else ifDescr), alias = ifAlias
+  if_type: number | null;                                       // IANAifType (6 = Ethernet, 24 = loopback, 136 = VLAN …)
+  admin: string; oper: string;                                  // up | down | testing | unknown | dormant | notPresent | lowerLayerDown
+  speed_mbps: number | null; mtu: number | null; mac: string | null;
+  in_octets: number | null; out_octets: number | null;          // 64-bit counters where available (not v1)
+  in_errors: number | null; out_errors: number | null; in_discards: number | null; out_discards: number | null;
+}
+export interface SnmpData {
+  available: boolean; error: string | null; version: "1" | "2c" | "3" | null;
+  system: { descr: string; object_id: string; uptime_seconds: number | null; contact: string; name: string; location: string };
+  vendor: string | null; model: string | null; os_version: string | null;   // from sysObjectID / sysDescr (FS, Lenovo, …)
+  platform: "fs_fsos" | "lenovo_cnos" | "lenovo_enos" | null;
+  interfaces: SnmpInterface[]; watch_ports: string[];
+}
 // vulnerabilities (vulnerabilities.yml + backend normalization, src/vulns.rs)
 export type VulnSeverity = "critical" | "high" | "medium" | "low" | "unknown";
 export type VulnMinSeverity = "critical" | "high" | "medium" | "low" | "all";
@@ -742,6 +789,9 @@ export type NetEvent =
   `only_fixable`), one issue per package – critical when one of them is critical / high and has a
   fix, otherwise warning; a failed check (OSV.dev unreachable, dnf error) is a warning; a check
   that cannot run here (OSV off, no ecosystem) is no issue.
+* SNMP (`snmp`): no SNMP response or no credentials – critical when SNMP is the only data source
+  (switches), otherwise warning; a watched port (`watch_ports`, subject = port) that is not up or
+  not found (warning).
 * LXC (`lxc`): container in an error state (critical); autostart container not running,
   frozen container, manager error (warning).
 * Proxmox VE (`proxmox`): cluster without quorum or offline node (critical), storage not

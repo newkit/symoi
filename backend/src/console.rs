@@ -313,6 +313,7 @@ mod tests {
             use_become: false,
             become_password: None,
             connection: None,
+            snmp: None,
         }
     }
 

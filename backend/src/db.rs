@@ -17,7 +17,11 @@ pub const SERVER_SELECT: &str = "SELECT s.id, s.name, s.hostname, s.port, s.user
         s.ssh_key_id, s.use_become, s.enabled, s.description, s.created_at, s.updated_at, \
         COALESCE((SELECT array_agg(m.group_id ORDER BY m.group_id) FROM server_group_members m \
                   WHERE m.server_id = s.id), '{}'::bigint[]) AS group_ids, \
-        s.capabilities \
+        CASE WHEN s.device_type = 'switch' \
+             THEN ARRAY['switch'] || CASE WHEN s.snmp IS NULL THEN '{}'::text[] ELSE ARRAY['snmp'] END \
+             WHEN s.capabilities IS NULL OR s.snmp IS NULL THEN s.capabilities \
+             ELSE array_append(s.capabilities, 'snmp') END AS capabilities, \
+        s.device_type, s.platform, s.snmp \
      FROM servers s";
 pub const TASK_COLS: &str = "id, name, kind, description, parameters, server_ids, group_ids, periodic, interval_seconds, \
                              enabled, created_at, updated_at, all_servers, excluded_server_ids, playbook";
@@ -63,6 +67,10 @@ pub async fn target_for(pool: &PgPool, s: &ServerRow) -> anyhow::Result<Target> 
         use_become: s.use_become,
         become_password: if s.use_become { s.password.clone() } else { None },
         connection: None,
+        snmp: match &s.snmp {
+            Some(c) => Some(crate::snmp::resolve(&c.0, &s.hostname, &crate::snmp::load_defaults(pool).await?)),
+            None => None,
+        },
     })
 }
 

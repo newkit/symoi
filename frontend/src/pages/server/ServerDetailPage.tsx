@@ -28,8 +28,9 @@ import { CustomTab } from "./CustomTab";
 import { tabVisible } from "../../lib/tabs";
 import { DiskHealthTab, ServicesTab } from "./SystemTabs";
 import { VulnerabilitiesTab } from "./VulnerabilitiesTab";
+import { SnmpTab } from "./SnmpTab";
 
-export type TabId = "overview" | "cpu" | "memory" | "io" | "disk" | "disk_io" | "disk_health" | "network" | "net_io" | "os" | "packages" | "updates" | "vulnerabilities" | "services" | "containers" | "vms" | "lxc" | "lvm" | "proxmox" | "pbs" | "firewall" | "web" | "custom" | "logs" | "analysis" | "tasks" | "runs";
+export type TabId = "overview" | "cpu" | "memory" | "io" | "disk" | "disk_io" | "disk_health" | "network" | "net_io" | "os" | "packages" | "updates" | "vulnerabilities" | "snmp" | "services" | "containers" | "vms" | "lxc" | "lvm" | "proxmox" | "pbs" | "firewall" | "web" | "custom" | "logs" | "analysis" | "tasks" | "runs";
 
 const TABS: { id: TabId; label: string }[] = [
   { id: "overview", label: "Overview" },
@@ -46,6 +47,7 @@ const TABS: { id: TabId; label: string }[] = [
   { id: "updates", label: "Updates" },
   { id: "vulnerabilities", label: "Vulnerabilities" },
   { id: "services", label: "Services" },
+  { id: "snmp", label: "SNMP" },
   { id: "containers", label: "Containers" },
   { id: "vms", label: "VMs" },
   { id: "lxc", label: "LXC" },
@@ -257,7 +259,8 @@ export function ServerDetailPage() {
   const props: TabProps = { serverId, detail: d, t };
   // tabs for capabilities the server does not have (e.g. Proxmox, firewall, Linux-only data on BSD) are hidden
   const tabs = TABS.filter((x) => (x.id === "custom" ? (d.custom ?? []).length > 0 : tabVisible(x.id, d.server.capabilities, (k) => !!d.latest[k])));
-  const tab: TabId = tabs.some((x) => x.id === requested) ? requested : "overview";
+  // switches have no overview tab: the first visible one
+  const tab: TabId = tabs.some((x) => x.id === requested) ? requested : tabs.some((x) => x.id === "overview") ? "overview" : tabs[0].id;
 
   return (
     <div>
@@ -274,8 +277,17 @@ export function ServerDetailPage() {
               {!d.server.enabled && <span className="rounded bg-zinc-200 px-1.5 py-0.5 text-xs text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400">disabled</span>}
             </div>
             <div className="text-sm text-zinc-500 dark:text-zinc-400">
-              {d.server.username}@{d.server.hostname}:{d.server.port}
-              {d.summary.os ? ` · ${d.summary.os}` : ""}
+              {d.server.device_type === "switch" ? (
+                <>
+                  Switch · {d.server.hostname}
+                  {d.server.snmp ? ` · SNMP v${d.server.snmp.version}` : ""}
+                </>
+              ) : (
+                <>
+                  {d.server.username}@{d.server.hostname}:{d.server.port}
+                  {d.summary.os ? ` · ${d.summary.os}` : ""}
+                </>
+              )}
             </div>
             <div className="text-xs text-zinc-500 dark:text-zinc-400" title={formatDateTime(d.last_contact)}>
               Last successful contact: {relativeTime(d.last_contact)}
@@ -294,7 +306,7 @@ export function ServerDetailPage() {
             {canOperate && !d.mutes.some((m) => m.category === MUTE_ALL) && (
               <MuteMenu label="Mute all alarms" durations={t.mute_durations_seconds} onMute={(s) => void mute(MUTE_ALL, s)} disabled={muting} />
             )}
-            {canOperate && (
+            {canOperate && d.server.device_type !== "switch" && (
               <Link className="btn-secondary" to={`/console/${serverId}`} target="_blank" rel="noopener" title="Open an ssh / mosh console in a new tab">
                 <SquareTerminal className="size-4" /> Console
               </Link>
@@ -356,6 +368,7 @@ export function ServerDetailPage() {
       {tab === "packages" && <PackagesTab {...props} />}
       {tab === "updates" && <UpdatesTab {...props} />}
       {tab === "vulnerabilities" && <VulnerabilitiesTab {...props} />}
+      {tab === "snmp" && <SnmpTab {...props} />}
       {tab === "services" && <ServicesTab {...props} />}
       {tab === "containers" && <ContainersTab {...props} />}
       {tab === "vms" && <VmsTab {...props} />}

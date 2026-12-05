@@ -44,6 +44,8 @@ pub struct Target {
     pub become_password: Option<String>,
     /// Override the ansible connection plugin (`local` is used by tests).
     pub connection: Option<String>,
+    /// SNMP access for SNMP kinds (None = not configured)
+    pub snmp: Option<crate::snmp::SnmpTarget>,
 }
 
 impl Target {
@@ -57,6 +59,7 @@ impl Target {
             use_become: false,
             become_password: None,
             connection: Some("local".into()),
+            snmp: None,
         }
     }
 }
@@ -245,6 +248,23 @@ impl Runner {
         vars.insert("output_file".into(), json!(output_file.to_string_lossy()));
         vars.insert("output_dir".into(), json!(out_dir.to_string_lossy()));
         vars.insert("use_become".into(), json!(target.use_become));
+        if let Some(snmp) = &target.snmp {
+            // secrets go into a private snmp.conf (SNMPCONFPATH), never on a command line
+            vars.insert("symo_snmp_version".into(), json!(snmp.version.as_str()));
+            vars.insert("symo_snmp_peer".into(), json!(snmp.peer));
+            match &snmp.conf {
+                Some(conf) => {
+                    let conf_dir = dir.join("snmp");
+                    tokio::fs::create_dir(&conf_dir).await?;
+                    tokio::fs::set_permissions(&conf_dir, std::fs::Permissions::from_mode(0o700)).await?;
+                    write_private(&conf_dir.join("snmp.conf"), conf.as_bytes()).await?;
+                    vars.insert("symo_snmp_confdir".into(), json!(conf_dir.to_string_lossy()));
+                }
+                None => {
+                    vars.insert("symo_snmp_problem".into(), json!(snmp.problem.clone().unwrap_or_default()));
+                }
+            }
+        }
         let vars_path = dir.join("vars.json");
         write_private(&vars_path, serde_json::to_vec(&Value::Object(vars))?.as_slice()).await?;
 
@@ -466,6 +486,7 @@ mod tests {
             use_become: true,
             become_password: Some("s3cret".into()),
             connection: None,
+            snmp: None,
         };
         let inv = runner(false).build_inventory(&t, None);
         let h = &inv["all"]["hosts"][HOST_ALIAS];

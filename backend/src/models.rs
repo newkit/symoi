@@ -53,8 +53,15 @@ pub struct ServerRow {
     pub updated_at: DateTime<Utc>,
     /// server groups this server belongs to
     pub group_ids: Vec<i64>,
-    /// capabilities from the latest os_info result (None = not detected yet)
+    /// capabilities from the latest os_info result (None = not detected yet);
+    /// for switches `switch`, plus `snmp` when SNMP is configured (SERVER_SELECT)
     pub capabilities: Option<Vec<String>>,
+    /// `server` or `switch`
+    pub device_type: String,
+    /// switch driver hint ('' = detect)
+    pub platform: String,
+    /// SNMP access (None = off), with secrets
+    pub snmp: Option<sqlx::types::Json<crate::snmp::SnmpConfig>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -74,6 +81,11 @@ pub struct Server {
     /// detected capabilities (linux, bsd, proxmox, pfsense, opnsense, apache,
     /// nginx, docker, podman, libvirt, …); null = not detected yet
     pub capabilities: Option<Vec<String>>,
+    /// `server` or `switch`
+    pub device_type: String,
+    pub platform: String,
+    /// SNMP access without secrets (null = off)
+    pub snmp: Option<crate::snmp::SnmpView>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -94,6 +106,9 @@ impl From<ServerRow> for Server {
             description: r.description,
             group_ids: r.group_ids,
             capabilities: r.capabilities,
+            device_type: r.device_type,
+            platform: r.platform,
+            snmp: r.snmp.map(|c| c.0.view()),
             created_at: r.created_at,
             updated_at: r.updated_at,
         }
@@ -105,7 +120,10 @@ pub struct ServerInput {
     pub name: String,
     pub hostname: String,
     pub port: Option<i32>,
+    /// SSH login; may be empty for switches (SNMP only)
+    #[serde(default)]
     pub username: String,
+    #[serde(default = "default_auth_method")]
     pub auth_method: String,
     pub password: Option<String>,
     pub ssh_key_id: Option<i64>,
@@ -117,9 +135,29 @@ pub struct ServerInput {
     /// capabilities (manually selected or probed); omitted = unchanged.
     /// The OS information task replaces them with the detected ones.
     pub capabilities: Option<Vec<String>>,
+    /// `server` (default) or `switch`; omitted = unchanged (on update)
+    pub device_type: Option<String>,
+    /// switch driver: '' (detect), fs_fsos, lenovo_cnos, lenovo_enos, generic
+    pub platform: Option<String>,
+    /// SNMP access; omitted = unchanged (on update), `{"enabled": false}` = off
+    pub snmp: Option<crate::snmp::SnmpInput>,
 }
 
+fn default_auth_method() -> String {
+    "password".into()
+}
+
+pub const DEVICE_TYPES: [&str; 2] = ["server", "switch"];
+pub const PLATFORMS: [&str; 5] = ["", "fs_fsos", "lenovo_cnos", "lenovo_enos", "generic"];
+/// Capabilities Symoi derives itself; never stored from input.
+pub const DERIVED_CAPABILITIES: [&str; 2] = ["switch", "snmp"];
+
 impl ServerInput {
+    /// Device type after applying the input to `existing` (None = new device).
+    pub fn device_type_or(&self, existing: Option<&str>) -> String {
+        self.device_type.clone().or_else(|| existing.map(str::to_string)).unwrap_or_else(|| "server".into())
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         let host_ok = |s: &str| {
             !s.is_empty()
@@ -132,8 +170,19 @@ impl ServerInput {
         if !host_ok(self.hostname.trim()) {
             return Err("hostname must be a valid host name or IP address".into());
         }
+        if let Some(t) = &self.device_type {
+            if !DEVICE_TYPES.contains(&t.as_str()) {
+                return Err("device_type must be 'server' or 'switch'".into());
+            }
+        }
+        if let Some(p) = &self.platform {
+            if !PLATFORMS.contains(&p.as_str()) {
+                return Err(format!("platform must be one of: {}", PLATFORMS[1..].join(", ")));
+            }
+        }
+        let switch = self.device_type.as_deref() == Some("switch");
         let user = self.username.trim();
-        if user.is_empty() || user.starts_with('-') || user.chars().any(|c| c.is_whitespace() || c == '@') {
+        if (!switch || !user.is_empty()) && (user.is_empty() || user.starts_with('-') || user.chars().any(|c| c.is_whitespace() || c == '@')) {
             return Err("username is invalid".into());
         }
         if let Some(p) = self.port {
@@ -467,7 +516,7 @@ mod tests {
             id, name: format!("s{id}"), hostname: "h".into(), port: 22, username: "u".into(),
             auth_method: "password".into(), password: None, ssh_key_id: None, use_become: false,
             enabled: true, description: String::new(), created_at: Utc::now(), updated_at: Utc::now(),
-            group_ids: groups.to_vec(), capabilities: None,
+            group_ids: groups.to_vec(), capabilities: None, device_type: "server".into(), platform: String::new(), snmp: None,
         }
     }
 

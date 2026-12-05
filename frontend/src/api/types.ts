@@ -7,6 +7,7 @@ export type TaskKind =
   | "containers" | "libvirt" | "lxc" | "lvm"
   | "services" | "disk_health"                              // systemd units; SMART, RAID, ZFS (linux)
   | "vulnerabilities"                                        // CVEs: OSV.dev (opt-in), dnf advisories, pkg audit
+  | "snmp"                                                   // SNMP: system and interfaces (switches, devices with SNMP)
   | "proxmox" | "pfsense" | "opnsense" | "webserver"         // only on servers with that capability
   | "pbs" | "backup_coverage"
   | "upgrade" | "autoremove" | "cleanup" | "reboot" | "release_upgrade"   // maintenance: changes the server
@@ -52,9 +53,33 @@ export interface Server {
   group_ids: number[];     // server groups this server belongs to
   // detected by the OS information task: linux, bsd, freebsd, openbsd, netbsd, proxmox, pfsense,
   // opnsense, apache, nginx, docker, podman, libvirt, lvm, lxc; null = not detected yet
+  // switches: ["switch"] plus "snmp" when SNMP is configured; servers with SNMP get "snmp" in addition
   capabilities: string[] | null;
+  device_type: DeviceType;
+  platform: Platform;      // switch driver hint ("" = detect)
+  snmp: SnmpView | null;   // SNMP access without secrets; null = off
   created_at: string;
   updated_at: string;
+}
+export type DeviceType = "server" | "switch";
+export type Platform = "" | "fs_fsos" | "lenovo_cnos" | "lenovo_enos" | "generic";
+export type SnmpVersion = "1" | "2c" | "3";
+export type SnmpLevel = "noAuthNoPriv" | "authNoPriv" | "authPriv";
+export interface SnmpView {
+  version: SnmpVersion; port: number;
+  community_set: boolean;               // false = the global default community is used
+  user: string; level: SnmpLevel;       // v3
+  auth_protocol: string; auth_password_set: boolean;
+  priv_protocol: string; priv_password_set: boolean;
+}
+/** Secrets: omitted = keep the stored value, "" = remove (community: use the global default). */
+export interface SnmpInput {
+  enabled: boolean;                     // false = SNMP off (switches need SNMP)
+  version?: SnmpVersion; port?: number;
+  community?: string;
+  user?: string; level?: SnmpLevel;
+  auth_protocol?: "MD5" | "SHA" | "SHA-224" | "SHA-256" | "SHA-384" | "SHA-512"; auth_password?: string;
+  priv_protocol?: "DES" | "AES" | "AES-192" | "AES-256"; priv_password?: string;
 }
 export interface ServerInput {
   name: string;
@@ -69,6 +94,9 @@ export interface ServerInput {
   description?: string;
   group_ids?: number[];        // on PUT: omitted keeps the membership
   capabilities?: string[];     // selected or probed; omitted keeps them (OS information replaces them with the detected ones)
+  device_type?: DeviceType;    // default "server"; switches need snmp, username may be empty
+  platform?: Platform;
+  snmp?: SnmpInput;            // on PUT: omitted keeps the SNMP settings
 }
 // GET    /api/servers           -> Server[]
 // POST   /api/servers           body ServerInput -> Server (201)
@@ -275,6 +303,27 @@ export interface Vulnerability {
   cvss: string[]; cvss_score: number | null;
   severity: VulnSeverity;          // rating wins, else CVSS v3 base score
 }
+export interface SnmpInterface {
+  index: number; name: string; descr: string; alias: string; if_type: number | null;
+  admin: "up" | "down" | "testing" | string;
+  oper: "up" | "down" | "testing" | "unknown" | "dormant" | "notPresent" | "lowerLayerDown" | string;
+  speed_mbps: number | null; mtu: number | null; mac: string | null;
+  in_octets: number | null; out_octets: number | null;      // since the device's counter reset
+  in_errors: number | null; out_errors: number | null; in_discards: number | null; out_discards: number | null;
+}
+export interface SnmpData {
+  available: boolean;                  // the device answered
+  error: string | null;
+  version: SnmpVersion | null;
+  system: { descr: string; object_id: string; uptime_seconds: number | null; contact: string; name: string; location: string };
+  vendor: string | null; model: string | null; os_version: string | null;   // recognized from sysObjectID / sysDescr
+  platform: Platform | null;
+  interfaces: SnmpInterface[];
+  watch_ports: string[];               // the task's ports that must be up
+}
+/** GET / PUT /api/settings/snmp (admins): the community is never returned; PUT {community: "..."} sets, "" removes. */
+export interface SnmpDefaults { community_set: boolean }
+
 export interface VulnerabilitiesData {
   available: boolean;              // the check can run on this server (OSV on, supported package manager)
   source: "osv" | "dnf" | "pkg" | null;

@@ -14,7 +14,7 @@ import { useToast } from "./Toast";
 
 const NAV = [
   { to: "/", label: "Status", icon: Activity, end: true },
-  { to: "/servers", label: "Servers", icon: Server, end: false },
+  { to: "/servers", label: "Devices", icon: Server, end: false },
   { to: "/tasks", label: "Tasks", icon: ListChecks, end: false },
 ];
 

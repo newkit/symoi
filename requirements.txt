@@ -22,11 +22,13 @@ ansible-core>=2.16,<2.19
 # podman-compose or docker compose  (tested podman-compose 1.5.0)  used by run.sh / make db
 # openssh-clients     ssh, ssh-keygen (tested OpenSSH 9.9)
 # sshpass             password authentication (tested 1.09)
+# net-snmp tools      SNMP polling of switches: snmpget, snmpwalk, snmpbulkwalk
+#                     (Fedora/RHEL: net-snmp-utils, Debian/Ubuntu: snmp; tested 5.9.4)
 # python3             >= 3.10       for ansible-core
 # curl                used by run.sh for the health check
 #
-# Fedora/RHEL:   dnf install rust cargo nodejs npm openssh-clients sshpass python3-pip podman-compose curl
-# Debian/Ubuntu: apt install rustc cargo nodejs npm openssh-client sshpass python3-pip podman-compose curl
+# Fedora/RHEL:   dnf install rust cargo nodejs npm openssh-clients sshpass net-snmp-utils python3-pip podman-compose curl
+# Debian/Ubuntu: apt install rustc cargo nodejs npm openssh-client sshpass snmp python3-pip podman-compose curl
 
 # ---------------------------------------------------------------------------
 # Monitored servers

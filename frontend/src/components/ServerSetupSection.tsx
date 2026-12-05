@@ -19,6 +19,7 @@ export function ServerSetupSection({
   selected,
   onToggleTask,
   onReset,
+  showCapabilities = true,
 }: {
   caps: string[] | null;
   onCaps: (c: string[] | null) => void;
@@ -31,12 +32,14 @@ export function ServerSetupSection({
   selected: Record<number, boolean>;
   onToggleTask: (id: number) => void;
   onReset: () => void;
+  /** false for switches: their capabilities follow from the device type and SNMP */
+  showCapabilities?: boolean;
 }) {
   const extra = (caps ?? []).filter((c) => !KNOWN_CAPABILITIES.some((k) => k.id === c));
   const count = tasks ? tasks.filter((t) => selected[t.id]).length : 0;
   return (
     <>
-      <fieldset className="sm:col-span-6">
+      {showCapabilities && <fieldset className="sm:col-span-6">
         <legend className="label">Capabilities</legend>
         <div className="mb-2 flex flex-wrap items-center gap-2">
           <button type="button" className="btn-secondary" onClick={onProbe} disabled={probe === "pending"} title="Connect with the values above and detect what the server runs">
@@ -76,7 +79,7 @@ export function ServerSetupSection({
             ? "Not known yet – the first OS information run detects them. Until then only generic and Linux tasks run."
             : "The OS information task (hourly) updates them with what it detects."}
         </p>
-      </fieldset>
+      </fieldset>}
 
       <fieldset className="sm:col-span-6">
         <legend className="label flex w-full items-center justify-between">

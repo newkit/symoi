@@ -1,15 +1,18 @@
 # Disposable SSH target for manual / end-to-end testing of Symoi.
 # Login: user "symo", password "symo" (sudo allowed with password).
+# SNMP agent (snmpd.conf) on UDP 161: v1 / v2c community "symoi-test",
+# v3 user "symoiv3" (SHA "symoi-auth-pass", AES "symoi-priv-pass").
 # BASE: use an old point release (e.g. docker.io/library/debian:12.0-slim) to get a
 # target with outstanding updates for testing the "Update server" task
 ARG BASE=docker.io/library/debian:bookworm-slim
 FROM ${BASE}
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        openssh-server python3 sudo iputils-ping procps \
+        openssh-server python3 sudo iputils-ping procps snmpd \
     && mkdir -p /run/sshd \
     && useradd -m -s /bin/bash symo && echo 'symo:symo' | chpasswd \
     && echo 'symo ALL=(ALL) ALL' > /etc/sudoers.d/symo \
     && printf 'Nov  6 10:00:00 target app[1]: started\nNov  6 10:00:01 target app[1]: ERROR: database connection lost\nNov  6 10:00:02 target app[1]: warning: retrying in 5s\n' > /var/log/app.log \
     && chmod 640 /var/log/app.log
-EXPOSE 22
-CMD ["/usr/sbin/sshd", "-D", "-e"]
+COPY snmpd.conf /etc/snmp/snmpd.conf
+EXPOSE 22 161/udp
+CMD ["sh", "-c", "/usr/sbin/snmpd -Lo -C -c /etc/snmp/snmpd.conf -u Debian-snmp -g Debian-snmp && exec /usr/sbin/sshd -D -e"]

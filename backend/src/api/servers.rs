@@ -29,11 +29,26 @@ pub async fn get(State(st): State<AppState>, Path(id): Path<i64>) -> AppResult<J
 /// Capabilities from the input, sorted and deduplicated (`None` = keep).
 fn caps(input: &ServerInput) -> Option<Vec<String>> {
     input.capabilities.as_ref().map(|c| {
-        let mut c = c.clone();
+        // switch / snmp are derived from the device type and SNMP settings
+        let mut c: Vec<String> = c.iter().filter(|x| !crate::models::DERIVED_CAPABILITIES.contains(&x.as_str())).cloned().collect();
         c.sort();
         c.dedup();
         c
     })
+}
+
+/// SNMP settings after applying the input (omitted = unchanged); switches
+/// need SNMP (the only way Symoi talks to them so far).
+fn device_snmp(input: &ServerInput, device_type: &str, existing: Option<&ServerRow>) -> AppResult<Option<crate::snmp::SnmpConfig>> {
+    let stored = existing.and_then(|e| e.snmp.as_ref()).map(|s| &s.0);
+    let snmp = match &input.snmp {
+        Some(i) => crate::snmp::merge(stored, i).map_err(AppError::BadRequest)?,
+        None => stored.cloned(),
+    };
+    if device_type == "switch" && snmp.is_none() {
+        return Err(AppError::BadRequest("a switch needs SNMP access (enable SNMP for the device)".into()));
+    }
+    Ok(snmp)
 }
 
 async fn check_key(st: &AppState, input: &ServerInput) -> AppResult<()> {
@@ -86,15 +101,17 @@ pub async fn create(
 ) -> AppResult<(StatusCode, Json<Server>)> {
     check_key(&st, &input).await?;
     let password = non_empty(&input.password);
-    if input.auth_method == "password" && password.is_none() {
+    let device_type = input.device_type_or(None);
+    let snmp = device_snmp(&input, &device_type, None)?;
+    if device_type == "server" && input.auth_method == "password" && password.is_none() {
         return Err(AppError::BadRequest("password is required for password authentication".into()));
     }
     let groups = check_groups(&st, input.group_ids.as_deref()).await?;
     let mut tx = st.pool.begin().await?;
     let (id,): (i64,) = sqlx::query_as(
         "INSERT INTO servers (name, hostname, port, username, auth_method, password, ssh_key_id,
-                              use_become, enabled, description, capabilities)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id",
+                              use_become, enabled, description, capabilities, device_type, platform, snmp)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) RETURNING id",
     )
     .bind(input.name.trim())
     .bind(input.hostname.trim())
@@ -107,6 +124,9 @@ pub async fn create(
     .bind(input.enabled.unwrap_or(true))
     .bind(input.description.clone().unwrap_or_default())
     .bind(caps(&input))
+    .bind(&device_type)
+    .bind(input.platform.clone().unwrap_or_default())
+    .bind(snmp.map(sqlx::types::Json))
     .fetch_one(&mut *tx)
     .await?;
     if let Some(g) = groups {
@@ -124,8 +144,10 @@ pub async fn update(
     let existing = load(&st, id).await?;
     check_key(&st, &input).await?;
     // empty / missing password keeps the stored one
-    let password = non_empty(&input.password).or(existing.password);
-    if input.auth_method == "password" && password.is_none() {
+    let password = non_empty(&input.password).or(existing.password.clone());
+    let device_type = input.device_type_or(Some(&existing.device_type));
+    let snmp = device_snmp(&input, &device_type, Some(&existing))?;
+    if device_type == "server" && input.auth_method == "password" && password.is_none() {
         return Err(AppError::BadRequest("password is required for password authentication".into()));
     }
     let groups = check_groups(&st, input.group_ids.as_deref()).await?;
@@ -133,7 +155,8 @@ pub async fn update(
     sqlx::query(
         "UPDATE servers SET name = $2, hostname = $3, port = $4, username = $5, auth_method = $6,
                 password = $7, ssh_key_id = $8, use_become = $9, enabled = $10, description = $11,
-                capabilities = COALESCE($12, capabilities), updated_at = now()
+                capabilities = COALESCE($12, capabilities), device_type = $13, platform = COALESCE($14, platform),
+                snmp = $15, updated_at = now()
          WHERE id = $1",
     )
     .bind(id)
@@ -148,6 +171,9 @@ pub async fn update(
     .bind(input.enabled.unwrap_or(true))
     .bind(input.description.clone().unwrap_or_default())
     .bind(caps(&input))
+    .bind(&device_type)
+    .bind(input.platform.clone())
+    .bind(snmp.map(sqlx::types::Json))
     .execute(&mut *tx)
     .await?;
     if let Some(g) = groups {
@@ -216,6 +242,9 @@ pub async fn probe(State(st): State<AppState>, ApiJson(input): ApiJson<ProbeInpu
         updated_at: chrono::Utc::now(),
         group_ids: vec![],
         capabilities: None,
+        device_type: "server".into(),
+        platform: String::new(),
+        snmp: None,
     };
     let target = db::target_for(&st.pool, &row).await?;
     Ok(Json(match st.executor.probe(&target).await {
@@ -233,7 +262,19 @@ pub async fn probe(State(st): State<AppState>, ApiJson(input): ApiJson<ProbeInpu
 pub async fn test(State(st): State<AppState>, Path(id): Path<i64>) -> AppResult<Json<Value>> {
     let server = load(&st, id).await?;
     let target = db::target_for(&st.pool, &server).await?;
-    let (success, message) = st.executor.test_connection(&target).await;
+    // switches: SNMP only; servers: SSH, plus SNMP when configured
+    let (success, message) = if server.device_type == "switch" {
+        st.executor.test_snmp(&target).await
+    } else {
+        let (ok, msg) = st.executor.test_connection(&target).await;
+        match server.snmp.is_some() {
+            true => {
+                let (sok, smsg) = st.executor.test_snmp(&target).await;
+                (ok && sok, format!("SSH: {msg} · {smsg}"))
+            }
+            false => (ok, msg),
+        }
+    };
     Ok(Json(json!({ "success": success, "message": message })))
 }
 

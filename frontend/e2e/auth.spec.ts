@@ -69,8 +69,8 @@ test.describe("viewer", () => {
   test("sees status and devices but no run, edit or admin controls", async ({ page }) => {
     const servers = await (await page.request.get("/api/servers")).json();
     await page.goto("/servers");
-    await expect(page.getByRole("heading", { name: "Servers", exact: true })).toBeVisible();
-    await expect(page.getByRole("button", { name: "Add server" })).toHaveCount(0);
+    await expect(page.getByRole("heading", { name: "Devices", exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Add device" })).toHaveCount(0);
     await expect(page.getByRole("link", { name: "Network Analysis" })).toHaveCount(0);
     if (servers.length) {
       await page.goto(`/servers/${servers[0].id}`);

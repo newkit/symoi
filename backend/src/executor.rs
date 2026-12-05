@@ -400,6 +400,31 @@ impl Executor {
             Err(e) => (false, format!("{e:#}")),
         }
     }
+
+    /// One SNMP query (system group) with the device's SNMP settings.
+    pub async fn test_snmp(&self, target: &Target) -> (bool, String) {
+        let params = json!({"snmp_timeout": 3, "snmp_retries": 1});
+        let o = match self.inner.runner.run_fresh(&TaskKind::Snmp.playbook(), target, &params).await {
+            Ok(o) => o,
+            Err(e) => return (false, format!("{e:#}")),
+        };
+        let data = o.result.ok_or_else(|| o.error.unwrap_or_else(|| "SNMP test failed".into())).and_then(|r| TaskKind::Snmp.normalize_output(r));
+        match data.map(serde_json::from_value::<crate::kinds::SnmpData>) {
+            Ok(Ok(d)) => snmp_test_message(&d),
+            Ok(Err(e)) => (false, e.to_string()),
+            Err(e) => (false, e),
+        }
+    }
+}
+
+/// Result line of an SNMP connection test.
+pub fn snmp_test_message(d: &crate::kinds::SnmpData) -> (bool, String) {
+    if !d.available {
+        return (false, format!("SNMP: {}", d.error.as_deref().unwrap_or("no response")));
+    }
+    let what = [d.vendor.as_deref(), d.model.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" ");
+    let name = if d.system.name.is_empty() { "device" } else { d.system.name.as_str() };
+    (true, format!("SNMP v{} OK: {name}{} – {} interfaces", d.version.as_deref().unwrap_or("?"), if what.is_empty() { String::new() } else { format!(" ({what})") }, d.interfaces.len()))
 }
 
 fn truncate_output(s: &str) -> String {

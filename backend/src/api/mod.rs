@@ -114,6 +114,7 @@ pub fn api_router(state: AppState) -> Router<AppState> {
         .route("/settings/llm", get(settings::get_llm).put(settings::put_llm))
         .route("/settings/llm/test", post(settings::test_llm))
         .route("/settings/llm/models", post(settings::list_llm_models))
+        .route("/settings/snmp", get(settings::get_snmp).put(settings::put_snmp))
         // notifications
         .route("/notifications/channels", get(notifications::list).post(notifications::create))
         .route("/notifications/channels/{id}", put(notifications::update).delete(notifications::delete))

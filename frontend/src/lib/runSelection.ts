@@ -55,10 +55,13 @@ export function targetsSummary(t: Targets, groupName: (id: number) => string, se
 /**
  * Does a server with these capabilities support the task kind? Mirrors the backend:
  * requires [] = any server; ["linux"] also runs before detection (null); capability
- * specific kinds need a detected capability.
+ * specific kinds need a detected capability; switches only run kinds that require one of
+ * their capabilities (snmp).
  */
 export function kindSupported(info: Pick<TaskKindInfo, "requires"> | undefined, caps: string[] | null | undefined): boolean {
   const req = info?.requires ?? [];
+  // switches only run kinds made for them (requires one of their capabilities, e.g. snmp)
+  if (caps?.includes("switch")) return req.some((r) => r !== "switch" && caps.includes(r));
   if (req.length === 0) return true;
   if (caps == null) return req.length === 1 && req[0] === "linux";
   return req.some((r) => caps.includes(r));

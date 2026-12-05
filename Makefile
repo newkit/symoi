@@ -99,9 +99,10 @@ lint-playbooks:    ## ansible syntax check of all playbooks
 	scripts/test.sh playbooks
 
 # ---- test target ------------------------------------------------------------
-target:            ## disposable Debian SSH server on 127.0.0.1:<testing.target_port> (symo/symo)
+SNMP_PORT ?= 1161
+target:            ## disposable Debian SSH server on 127.0.0.1:<testing.target_port> (symo/symo), SNMP on udp 127.0.0.1:$(SNMP_PORT)
 	podman build -t localhost/symoi-testtarget testenv
-	podman run -d --rm --name symoi-target -p 127.0.0.1:$$($(CONFIG) testing.target_port):22 localhost/symoi-testtarget
+	podman run -d --rm --name symoi-target -p 127.0.0.1:$$($(CONFIG) testing.target_port):22 -p 127.0.0.1:$(SNMP_PORT):161/udp localhost/symoi-testtarget
 
 target-stop:       ## remove the disposable SSH server
 	podman rm -f symoi-target

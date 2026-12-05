@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import { CheckCircle2, KeyRound, Loader2, Lock, Pencil, Plug, Plus, Trash2, XCircle } from "lucide-react";
+import { CheckCircle2, KeyRound, Loader2, Lock, Network, Pencil, Plug, Plus, Server as ServerIcon, Trash2, XCircle } from "lucide-react";
 import { useAuth } from "../components/Auth";
 import { api, errorMessage } from "../api/client";
-import type { AuthMethod, Group, ProbeResult, Server, ServerInput, SshKey, Task, TaskKindInfo } from "../api/types";
+import type { AuthMethod, DeviceType, Group, Platform, ProbeResult, Server, ServerInput, SshKey, Task, TaskKindInfo } from "../api/types";
+import { SnmpFields } from "../components/SnmpFields";
+import { PLATFORM_LABELS, type SnmpForm, snmpForm, snmpInput, validateSnmp } from "../lib/snmp";
 import { ServerSetupSection } from "../components/ServerSetupSection";
 import { defaultTaskSelection, selectionChanges } from "../lib/serverSetup";
 import { taskAppliesTo } from "../lib/runSelection";
@@ -49,10 +51,16 @@ interface FormState {
   enabled: boolean;
   description: string;
   group_ids: number[];
+  device_type: DeviceType;
+  platform: Platform;
+  snmp: SnmpForm;
 }
 
 function toForm(s: Server | null): FormState {
   return {
+    device_type: s?.device_type ?? "server",
+    platform: s?.platform ?? "",
+    snmp: snmpForm(s?.snmp ?? null),
     name: s?.name ?? "",
     hostname: s?.hostname ?? "",
     port: String(s?.port ?? 22),
@@ -74,11 +82,13 @@ function ServerFormModal({
   groups,
   onClose,
   onSaved,
+  snmpDefaultSet,
 }: {
   server: Server | null;
   open: boolean;
   keys: SshKey[];
   groups: Group[];
+  snmpDefaultSet: boolean | null;
   onClose: () => void;
   onSaved: (s: Server) => void;
 }) {
@@ -120,11 +130,19 @@ function ServerFormModal({
     };
   }, [open, server]);
 
+  const isSwitch = f.device_type === "switch";
+  // capabilities the task selection is based on: switches and SNMP are derived
+  const derived = (c: string[] | null) => (c ?? []).filter((x) => x !== "switch" && x !== "snmp");
+  const selCaps: string[] | null = isSwitch
+    ? ["switch", ...(f.snmp.enabled ? ["snmp"] : [])]
+    : caps === null
+      ? null
+      : [...derived(caps), ...(f.snmp.enabled ? ["snmp"] : [])];
   const ref = { id: server?.id ?? -1, group_ids: f.group_ids };
   const base: Record<number, boolean> = !tasks
     ? {}
     : suggest
-      ? defaultTaskSelection(tasks, kinds, ref, caps)
+      ? defaultTaskSelection(tasks, kinds, ref, selCaps)
       : Object.fromEntries(tasks.map((t) => [t.id, taskAppliesTo(t, ref)]));
   const selected = { ...base, ...overrides };
   const changeCaps = (c: string[] | null) => {
@@ -133,10 +151,19 @@ function ServerFormModal({
   };
 
   const set = <K extends keyof FormState>(k: K, v: FormState[K]) => setF((x) => ({ ...x, [k]: v }));
+  const setType = (t: DeviceType) => {
+    setF((x) => ({ ...x, device_type: t, snmp: t === "switch" ? { ...x.snmp, enabled: true } : x.snmp }));
+    setSuggest(true);
+  };
 
   const validate = (connectionOnly = false): string | null => {
     if (!connectionOnly && !f.name.trim()) return "Name is required";
     if (!f.hostname.trim()) return "Hostname is required";
+    if (!connectionOnly) {
+      const e = validateSnmp(f.snmp, server?.snmp ?? null, isSwitch);
+      if (e) return e;
+    }
+    if (isSwitch) return null;
     if (!f.username.trim()) return "User is required";
     const port = Number(f.port);
     if (!Number.isInteger(port) || port < 1 || port > 65535) return "Port must be between 1 and 65535";
@@ -166,8 +193,18 @@ function ServerFormModal({
       enabled: f.enabled,
       description: f.description,
       group_ids: f.group_ids,
-      ...(caps !== null ? { capabilities: caps } : {}),
+      ...(caps !== null && !isSwitch ? { capabilities: derived(caps) } : {}),
+      device_type: f.device_type,
+      platform: isSwitch ? f.platform : "",
+      snmp: snmpInput(f.snmp),
     };
+    if (isSwitch) {
+      body.username = "";
+      body.auth_method = "password";
+      body.password = null;
+      body.ssh_key_id = null;
+      body.use_become = false;
+    }
     setSaving(true);
     setError(null);
     try {
@@ -186,7 +223,7 @@ function ServerFormModal({
       if (!server && runNow && saved.enabled) queued = (await api.runServer(saved.id).catch(() => ({ queued: 0 }))).queued;
       const n = tasks ? tasks.filter((t) => selected[t.id]).length : 0;
       toast.success(
-        `${server ? `Server "${saved.name}" updated` : `Server "${saved.name}" added`} · ${n} task${n === 1 ? "" : "s"} assigned${queued ? ` · ${queued} started` : ""}`,
+        `${server ? `Device "${saved.name}" updated` : `Device "${saved.name}" added`} · ${n} task${n === 1 ? "" : "s"} assigned${queued ? ` · ${queued} started` : ""}`,
       );
       if (failed.length) toast.error(`Some task assignments failed: ${failed.join("; ")}`);
       onSaved(saved);
@@ -239,7 +276,7 @@ function ServerFormModal({
     <Modal
       open={open}
       onClose={onClose}
-      title={server ? `Edit server ${server.name}` : "Add server"}
+      title={server ? `Edit device ${server.name}` : "Add device"}
       size="lg"
       footer={
         <>
@@ -252,7 +289,7 @@ function ServerFormModal({
             Cancel
           </button>
           <button type="submit" form="server-form" className="btn-primary" disabled={saving}>
-            {saving ? "Saving…" : server ? "Save" : "Add server"}
+            {saving ? "Saving…" : server ? "Save" : "Add device"}
           </button>
         </>
       }
@@ -263,6 +300,27 @@ function ServerFormModal({
             <ErrorBox error={error} />
           </div>
         )}
+        <fieldset className="sm:col-span-6">
+          <legend className="label">Device type</legend>
+          <div className="flex flex-wrap gap-2">
+            {(
+              [
+                ["server", "Server (SSH / Ansible)", ServerIcon],
+                ["switch", "Switch (SNMP)", Network],
+              ] as const
+            ).map(([t, label, Icon]) => (
+              <label
+                key={t}
+                className={`flex cursor-pointer items-center gap-2 rounded-md border px-3 py-1.5 text-sm ${
+                  f.device_type === t ? "border-blue-500 bg-blue-50 text-blue-800 dark:bg-blue-950/40 dark:text-blue-200" : "border-zinc-300 dark:border-zinc-700"
+                }`}
+              >
+                <input type="radio" name="device-type" className="sr-only" checked={f.device_type === t} onChange={() => setType(t)} />
+                <Icon className="size-4" /> {label}
+              </label>
+            ))}
+          </div>
+        </fieldset>
         <div className="sm:col-span-3">
           <label className="label" htmlFor="s-name">
             Name
@@ -275,6 +333,23 @@ function ServerFormModal({
           </label>
           <input id="s-host" className="input" value={f.hostname} onChange={(e) => set("hostname", e.target.value)} placeholder="web-01.example.com" required />
         </div>
+        {isSwitch && (
+          <div className="sm:col-span-6">
+            <label className="label" htmlFor="s-platform">
+              Platform
+            </label>
+            <select id="s-platform" className="input" value={f.platform} onChange={(e) => set("platform", e.target.value as Platform)}>
+              {(Object.keys(PLATFORM_LABELS) as Platform[]).map((p) => (
+                <option key={p} value={p}>
+                  {PLATFORM_LABELS[p]}
+                </option>
+              ))}
+            </select>
+            <p className="help">Used by the switch features that need the CLI later; SNMP works on any platform. The SNMP task shows what it recognized.</p>
+          </div>
+        )}
+        {isSwitch && <SnmpFields f={f.snmp} stored={server?.snmp ?? null} isSwitch defaultSet={snmpDefaultSet} onChange={(v) => set("snmp", v)} />}
+        {!isSwitch && <>
         <div className="sm:col-span-2">
           <label className="label" htmlFor="s-port">
             SSH port
@@ -349,7 +424,11 @@ function ServerFormModal({
         </div>
         <div className="space-y-3 sm:col-span-6">
           <Toggle checked={f.use_become} onChange={(v) => set("use_become", v)} label="Use sudo (become) for privileged steps" help="The become password is the login password, if one is set." />
-          <Toggle checked={f.enabled} onChange={(v) => set("enabled", v)} label="Enabled" help="Disabled servers are not polled." />
+        </div>
+        <SnmpFields f={f.snmp} stored={server?.snmp ?? null} isSwitch={false} defaultSet={snmpDefaultSet} onChange={(v) => set("snmp", v)} />
+        </>}
+        <div className="sm:col-span-6">
+          <Toggle checked={f.enabled} onChange={(v) => set("enabled", v)} label="Enabled" help="Disabled devices are not polled." />
         </div>
         <div className="sm:col-span-6">
           <label className="label" htmlFor="s-desc">
@@ -382,6 +461,7 @@ function ServerFormModal({
           </fieldset>
         )}
         <ServerSetupSection
+          showCapabilities={!isSwitch}
           caps={caps}
           onCaps={changeCaps}
           canReset={!server}
@@ -419,6 +499,8 @@ export function ServersPage() {
   // SSH keys and changes: admins only
   const keys = useAsync(() => api.listSshKeys(), [], { enabled: isAdmin });
   const groups = useAsync(() => api.listGroups(), []);
+  const snmpDefaults = useAsync(() => api.getSnmpDefaults(), [], { enabled: isAdmin });
+  const [typeFilter, setTypeFilter] = useState<"" | DeviceType>("");
   const toast = useToast();
   const [params, setParams] = useSearchParams();
   const [editing, setEditing] = useState<Server | null>(null);
@@ -429,7 +511,10 @@ export function ServersPage() {
 
   const keyName = useMemo(() => new Map((keys.data ?? []).map((k) => [k.id, k.name])), [keys.data]);
   const groupName = useMemo(() => new Map((groups.data ?? []).map((g) => [g.id, g.name])), [groups.data]);
-  const list = useMemo(() => [...(servers.data ?? [])].sort((a, b) => a.name.localeCompare(b.name)), [servers.data]);
+  const list = useMemo(
+    () => [...(servers.data ?? [])].filter((s) => !typeFilter || s.device_type === typeFilter).sort((a, b) => a.name.localeCompare(b.name)),
+    [servers.data, typeFilter],
+  );
 
   // deep link: /servers?edit=<id>
   useEffect(() => {
@@ -453,7 +538,7 @@ export function ServersPage() {
     setBusy(true);
     try {
       await api.deleteServer(deleting.id);
-      toast.success(`Server "${deleting.name}" deleted`);
+      toast.success(`Device "${deleting.name}" deleted`);
       setDeleting(null);
       void servers.reload();
       void keys.reload();
@@ -481,24 +566,31 @@ export function ServersPage() {
   return (
     <div>
       <PageHeader
-        title="Servers"
-        subtitle="Machines monitored via SSH / Ansible, and server groups"
+        title="Devices"
+        subtitle="Servers monitored via SSH / Ansible, switches via SNMP, and groups"
         actions={
-          isAdmin && (
-            <button className="btn-primary" onClick={openNew}>
-              <Plus className="size-4" /> Add server
-            </button>
-          )
+          <div className="flex items-center gap-2">
+            <select className="input w-auto py-1.5" value={typeFilter} onChange={(e) => setTypeFilter(e.target.value as "" | DeviceType)} aria-label="Device type">
+              <option value="">All types</option>
+              <option value="server">Servers</option>
+              <option value="switch">Switches</option>
+            </select>
+            {isAdmin && (
+              <button className="btn-primary" onClick={openNew}>
+                <Plus className="size-4" /> Add device
+              </button>
+            )}
+          </div>
         }
       />
       {servers.error && <ErrorBox error={servers.error} onRetry={() => void servers.reload()} />}
       {servers.loading && <Spinner />}
       {servers.data && list.length === 0 && (
         <div className="card">
-          <EmptyState title="No servers configured">
-            {isAdmin && (
+          <EmptyState title={typeFilter ? "No devices of this type" : "No devices configured"}>
+            {isAdmin && !typeFilter && (
               <button className="btn-primary mt-2" onClick={openNew}>
-                <Plus className="size-4" /> Add your first server
+                <Plus className="size-4" /> Add your first device
               </button>
             )}
           </EmptyState>
@@ -510,6 +602,7 @@ export function ServersPage() {
             <thead>
               <tr>
                 <th>Name</th>
+                <th>Type</th>
                 <th>Address</th>
                 <th>Groups</th>
                 <th>Auth</th>
@@ -529,9 +622,25 @@ export function ServersPage() {
                       </Link>
                       {s.description && <div className="max-w-xs truncate text-xs text-zinc-500">{s.description}</div>}
                     </td>
+                    <td className="text-xs">
+                      <span className="inline-flex items-center gap-1">
+                        {s.device_type === "switch" ? <Network className="size-3.5" /> : <ServerIcon className="size-3.5" />}
+                        {s.device_type}
+                        {s.snmp && <span className="rounded bg-zinc-100 px-1 text-[10px] dark:bg-zinc-800">SNMP v{s.snmp.version}</span>}
+                      </span>
+                    </td>
                     <td className="font-mono text-xs">
-                      {s.username}@{s.hostname}
-                      {s.port !== 22 ? `:${s.port}` : ""}
+                      {s.device_type === "switch" ? (
+                        <>
+                          {s.hostname}
+                          {s.snmp && s.snmp.port !== 161 ? `:${s.snmp.port}/udp` : ""}
+                        </>
+                      ) : (
+                        <>
+                          {s.username}@{s.hostname}
+                          {s.port !== 22 ? `:${s.port}` : ""}
+                        </>
+                      )}
                     </td>
                     <td className="text-xs">
                       {s.group_ids.length === 0 ? (
@@ -547,7 +656,9 @@ export function ServersPage() {
                       )}
                     </td>
                     <td className="text-xs">
-                      {s.auth_method === "key" ? (
+                      {s.device_type === "switch" ? (
+                        <span>{s.snmp?.version === "3" ? `v3 user ${s.snmp.user}` : s.snmp?.community_set ? "own community" : "default community"}</span>
+                      ) : s.auth_method === "key" ? (
                         <span className="inline-flex items-center gap-1">
                           <KeyRound className="size-3.5" /> {s.ssh_key_id != null ? keyName.get(s.ssh_key_id) ?? `key #${s.ssh_key_id}` : "–"}
                         </span>
@@ -602,6 +713,7 @@ export function ServersPage() {
         server={editing}
         keys={keys.data ?? []}
         groups={groups.data ?? []}
+        snmpDefaultSet={snmpDefaults.data ? snmpDefaults.data.community_set : null}
         onClose={() => setFormOpen(false)}
         onSaved={() => {
           setFormOpen(false);
@@ -623,10 +735,10 @@ export function ServersPage() {
       </div>
       <ConfirmDialog
         open={deleting !== null}
-        title="Delete server"
+        title="Delete device"
         message={
           <>
-            Delete <strong>{deleting?.name}</strong>? All collected results, task runs and logs for this server will be removed as well.
+            Delete <strong>{deleting?.name}</strong>? All collected results, task runs and logs for this device will be removed as well.
           </>
         }
         busy={busy}

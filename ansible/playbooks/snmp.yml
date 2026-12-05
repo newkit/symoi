@@ -1,0 +1,127 @@
+---
+# Status: SNMP – system information and interfaces of a device (switches,
+# and servers with an SNMP agent).
+# Runs completely on the Symoi host (delegate_to: localhost) with the net-snmp
+# command line tools; nothing connects to the device over SSH. The backend
+# writes the credentials (community or v3 user) into a private snmp.conf and
+# passes its directory as symo_snmp_confdir (SNMPCONFPATH) – they are never
+# on a command line. Output is printed numerically without MIBs
+# (-m '' -On -Oq -Ot -Oe) and parsed with regex_findall + Jinja.
+#   system:     SNMPv2-MIB sysDescr, sysObjectID, sysUpTime, sysContact, sysName, sysLocation
+#   interfaces: IF-MIB ifTable + ifXTable (names, alias, state, speed, MAC,
+#               64-bit counters where available, else 32-bit)
+# Vendor, model, OS version and platform are derived by the backend.
+# Parameters: watch_ports (echoed for the status), snmp_timeout, snmp_retries
+# Output: {available, error, error_raw, version, system: {descr, object_id,
+#          uptime_seconds, contact, name, location}, interfaces: [{index, name,
+#          descr, alias, if_type, admin, oper, speed_mbps, mtu, mac, in_octets,
+#          out_octets, in_errors, out_errors, in_discards, out_discards}],
+#          watch_ports}
+- name: SNMP system and interfaces
+  hosts: all
+  gather_facts: false
+  become: false
+  environment: >-
+    {{ (symo_env | default({})) | combine({'SNMPCONFPATH': symo_snmp_confdir | default('/nonexistent'),
+                                           'SNMP_PERSISTENT_DIR': symo_snmp_confdir | default('/nonexistent'),
+                                           'MIBS': ''}) }}
+  vars:
+    configured: "{{ symo_snmp_confdir is defined and symo_snmp_peer is defined }}"
+    snmp_opts: "{{ ['-m', '', '-On', '-Oq', '-Ot', '-Oe', '-t', snmp_timeout | default(5) | int | string, '-r', snmp_retries | default(1) | int | string] }}"
+    # v1 has no GETBULK (and no 64-bit counters)
+    walk_cmd: "{{ ['snmpwalk'] if symo_snmp_version | default('2c') == '1' else ['snmpbulkwalk', '-Cr50'] }}"
+    sys_oids: ['.1.3.6.1.2.1.1.1.0', '.1.3.6.1.2.1.1.2.0', '.1.3.6.1.2.1.1.3.0', '.1.3.6.1.2.1.1.4.0', '.1.3.6.1.2.1.1.5.0', '.1.3.6.1.2.1.1.6.0']
+    # one "OID value" pair per entry; values may span lines (sysDescr)
+    oid_re: '(?ms)^\.(1\.3\.6\.1\.[0-9.]+) (.*?)(?=\n\.1\.3\.6\.1\.|\n*\Z)'
+    if_t: '1.3.6.1.2.1.2.2.1.'
+    ifx_t: '1.3.6.1.2.1.31.1.1.1.'
+  tasks:
+    - name: System group
+      ansible.builtin.command:
+        argv: "{{ ['snmpget'] + snmp_opts + [symo_snmp_peer] + sys_oids }}"
+      register: sysget
+      changed_when: false
+      failed_when: false
+      delegate_to: localhost
+      when: configured
+
+    - name: Interface tables (ifTable, ifXTable)
+      ansible.builtin.command:
+        argv: "{{ walk_cmd + snmp_opts + [symo_snmp_peer, item] }}"
+      loop: ['.1.3.6.1.2.1.2.2.1', '.1.3.6.1.2.1.31.1.1.1']
+      register: walks
+      changed_when: false
+      failed_when: false
+      delegate_to: localhost
+      when: configured and sysget.rc | default(1) == 0
+
+    - name: Parse
+      ansible.builtin.set_fact:
+        sysd: "{{ dict(sysget.stdout | default('') | regex_findall(oid_re)) }}"
+        ifd: "{{ dict(walks.results[0].stdout | default('') | regex_findall(oid_re)) if walks.results is defined else {} }}"
+        ifxd: "{{ dict(walks.results[1].stdout | default('') | regex_findall(oid_re)) if walks.results is defined else {} }}"
+
+    - name: Build interfaces
+      ansible.builtin.set_fact:
+        interfaces: >-
+          {%- macro str(v) -%}{{ v[1:-1] if (v | length >= 2 and v[0] == '"' and v[-1] == '"') else v }}{%- endmacro -%}
+          {%- macro num(v) -%}{{ v | int if (v | default('') | regex_search('^[0-9]+$')) else '' }}{%- endmacro -%}
+          {%- set admin_s = {'1': 'up', '2': 'down', '3': 'testing'} -%}
+          {%- set oper_s = {'1': 'up', '2': 'down', '3': 'testing', '4': 'unknown', '5': 'dormant', '6': 'notPresent', '7': 'lowerLayerDown'} -%}
+          {%- set ns = namespace(out=[]) -%}
+          {%- for k in ifd.keys() | select('match', if_t | regex_escape ~ '1\.[0-9]+$') -%}
+            {%- set i = k.split('.')[-1] -%}
+            {%- set g = namespace() -%}
+            {%- set hex = str(ifd.get(if_t ~ '6.' ~ i, '')) | trim | lower -%}
+            {%- set high = num(ifxd.get(ifx_t ~ '15.' ~ i, '')) -%}
+            {%- set low = num(ifd.get(if_t ~ '5.' ~ i, '')) -%}
+            {%- set descr = str(ifd.get(if_t ~ '2.' ~ i, '')) -%}
+            {%- set hc_in = num(ifxd.get(ifx_t ~ '6.' ~ i, '')) -%}
+            {%- set hc_out = num(ifxd.get(ifx_t ~ '10.' ~ i, '')) -%}
+            {%- set row = {'index': i | int,
+                           'name': str(ifxd.get(ifx_t ~ '1.' ~ i, '')) or descr,
+                           'descr': descr,
+                           'alias': str(ifxd.get(ifx_t ~ '18.' ~ i, '')),
+                           'if_type': (num(ifd.get(if_t ~ '3.' ~ i, '')) | int) if num(ifd.get(if_t ~ '3.' ~ i, '')) else none,
+                           'admin': admin_s.get(ifd.get(if_t ~ '7.' ~ i, ''), 'unknown'),
+                           'oper': oper_s.get(ifd.get(if_t ~ '8.' ~ i, ''), 'unknown'),
+                           'speed_mbps': (high | int) if (high and high | int > 0)
+                                         else ((low | int // 1000000) if (low and low | int > 0 and low | int < 4294967295) else none),
+                           'mtu': (num(ifd.get(if_t ~ '4.' ~ i, '')) | int) if num(ifd.get(if_t ~ '4.' ~ i, '')) else none,
+                           'mac': (hex.split() | join(':')) if (hex | regex_search('^([0-9a-f]{2} ){5}[0-9a-f]{2}$')) else none,
+                           'in_octets': (hc_in | int) if hc_in else ((num(ifd.get(if_t ~ '10.' ~ i, '')) | int) if num(ifd.get(if_t ~ '10.' ~ i, '')) else none),
+                           'out_octets': (hc_out | int) if hc_out else ((num(ifd.get(if_t ~ '16.' ~ i, '')) | int) if num(ifd.get(if_t ~ '16.' ~ i, '')) else none),
+                           'in_discards': (num(ifd.get(if_t ~ '13.' ~ i, '')) | int) if num(ifd.get(if_t ~ '13.' ~ i, '')) else none,
+                           'in_errors': (num(ifd.get(if_t ~ '14.' ~ i, '')) | int) if num(ifd.get(if_t ~ '14.' ~ i, '')) else none,
+                           'out_discards': (num(ifd.get(if_t ~ '19.' ~ i, '')) | int) if num(ifd.get(if_t ~ '19.' ~ i, '')) else none,
+                           'out_errors': (num(ifd.get(if_t ~ '20.' ~ i, '')) | int) if num(ifd.get(if_t ~ '20.' ~ i, '')) else none} -%}
+            {%- set ns.out = ns.out + [row] -%}
+          {%- endfor -%}
+          {{ ns.out }}
+
+    - name: Build result
+      ansible.builtin.set_fact:
+        symo_result: >-
+          {%- macro str(v) -%}{{ v[1:-1] if (v | length >= 2 and v[0] == '"' and v[-1] == '"') else v }}{%- endmacro -%}
+          {%- set ok = configured and sysget.rc | default(1) == 0 -%}
+          {%- set up = sysd.get('1.3.6.1.2.1.1.3.0', '') -%}
+          {{ {'available': ok,
+              'version': symo_snmp_version | default(none),
+              'error': none if configured else (symo_snmp_problem | default('') or 'SNMP is not configured for this device'),
+              'error_raw': none if ok or not configured
+                           else ((sysget.stderr | default('') | trim) or (sysget.msg | default('')) or 'SNMP query failed'),
+              'system': {'descr': str(sysd.get('1.3.6.1.2.1.1.1.0', '')),
+                         'object_id': sysd.get('1.3.6.1.2.1.1.2.0', ''),
+                         'uptime_seconds': (up | int // 100) if (up | regex_search('^[0-9]+$')) else none,
+                         'contact': str(sysd.get('1.3.6.1.2.1.1.4.0', '')),
+                         'name': str(sysd.get('1.3.6.1.2.1.1.5.0', '')),
+                         'location': str(sysd.get('1.3.6.1.2.1.1.6.0', ''))},
+              'interfaces': interfaces if ok else [],
+              'watch_ports': watch_ports | default([])} }}
+
+    - name: Write result
+      ansible.builtin.copy:
+        content: "{{ symo_result | to_json }}"
+        dest: "{{ output_file }}"
+        mode: "0600"
+      delegate_to: localhost

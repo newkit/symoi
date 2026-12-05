@@ -38,6 +38,7 @@ Host names and addresses in the screenshots are replaced by examples.
 | Status | Systemd: failed units (services, timers, mounts, …) and required services that must be running | `services.yml` |
 | Status | Vulnerabilities (CVEs) of the installed packages: OSV.dev (Debian/Ubuntu/Proxmox, opt-in), dnf security advisories (Fedora/RHEL), pkg audit (FreeBSD/pfSense/OPNsense) | `vulnerabilities.yml` |
 | Status | Disk health: SMART / NVMe (smartctl), Linux software RAID (`/proc/mdstat`), ZFS pools | `disk_health.yml` |
+| Status | **SNMP** (switches, servers with an SNMP agent): system information, vendor / model, all interfaces with state, speed, MAC, traffic and errors | `snmp.yml` (net-snmp on the Symoi host) |
 | Status | LVM: volume groups, physical volumes (missing), logical volumes (state, health), thin pool / snapshot usage | `lvm.yml` |
 | Status | Proxmox VE: quorum, nodes, VMs/containers, storages, last backup jobs (`pvesh`) | `proxmox.yml` |
 | Status | Proxmox Backup Server: datastores (usage, estimated full date), garbage collection, verify/sync/prune jobs, backup groups (age, verification), failed backup tasks | `pbs.yml` |
@@ -179,7 +180,8 @@ task per kind is created (all servers, periodic; packages / updates / OS info / 
 
 * Rust ≥ 1.80, Node ≥ 20, PostgreSQL ≥ 13
 * `ansible-core` (`ansible-playbook` in `PATH`), `ssh`, `ssh-keygen`, and `sshpass` for
-  password authentication; optional `mosh` for the console
+  password authentication; optional `mosh` for the console; the net-snmp tools
+  (`net-snmp-utils` / `snmp`) for switches
 * Monitored servers: SSH + Python 3 (standard for Ansible). Optional `sudo` (enable
   "use sudo" on the server to read root-only logs such as `/var/log/messages`).
 
@@ -491,6 +493,30 @@ endurance used, temperature above the warning threshold (default 55 °C), a runn
 resync / recovery, pool capacity above the disk warning threshold. Virtual disks without SMART
 are listed with the reason and are not an issue.
 
+### Devices: switches and SNMP
+
+The *Devices* page lists servers and **switches** (type column and filter). A switch has no
+SSH login: Symoi polls it over **SNMP** from the Symoi host with the net-snmp tools
+(`net-snmp-utils` / `snmp`). In the device dialog choose *Switch (SNMP)*, the platform
+(FS FSOS for the S3900 / S5850, Lenovo CNOS / ENOS, other) and the SNMP access:
+
+* **v1 / v2c** with the device's own read-only community, or the **global default community**
+  (Settings → SNMP, admins) for all devices without their own;
+* **v3** with user, security level, authentication (MD5, SHA, SHA-224 … SHA-512) and privacy
+  (DES, AES, AES-192, AES-256) passphrases.
+
+Communities and passphrases are never shown again (leave the field empty to keep them) and
+never appear on a command line: the backend writes them into a private `snmp.conf` for each
+run. Servers can be polled over SNMP in addition to SSH ("Also poll over SNMP").
+
+The *SNMP* task (every 5 minutes, only on devices with SNMP) reads the system group
+(description, uptime, contact, location; vendor, model and OS version where recognized) and
+every interface (name, alias, admin / operational state, speed, MTU, MAC, traffic and error
+counters, 64-bit where available). Switches only run SNMP tasks; their page shows the tabs
+*SNMP*, *Tasks* and *Task runs*. No SNMP response makes a switch red; ports listed in the
+task's *Ports that must be up* (`watch_ports`, e.g. uplinks) raise a warning when they are
+down. *Test connection* of a switch sends one SNMP query.
+
 ### Vulnerabilities (CVEs)
 
 The *Vulnerabilities* task (daily) lists known vulnerabilities of the installed packages with
@@ -584,8 +610,8 @@ API: `GET /api/config/export?secrets=true|false`, `POST /api/config/import`
 
 ### Server groups
 
-Servers can be members of any number of **server groups** (Servers page → *Server groups*, or
-in the server dialog). A whole group can run a selection of tasks at once, and the status
+Servers can be members of any number of **server groups** (Devices page → *Server groups*, or
+in the device dialog). A whole group can run a selection of tasks at once, and the status
 dashboard filters by group.
 
 ### Own playbooks

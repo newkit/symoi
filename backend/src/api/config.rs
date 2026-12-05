@@ -52,6 +52,9 @@ pub struct ConfigFile {
     pub settings: Option<Settings>,
     #[serde(default)]
     pub llm: Option<LlmSettings>,
+    /// global SNMP default community (only in exports with secrets)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snmp_default: Option<crate::snmp::SnmpDefaults>,
     #[serde(default)]
     pub ssh_keys: Vec<KeyEntry>,
     #[serde(default)]
@@ -106,6 +109,30 @@ pub struct ServerEntry {
     pub groups: Vec<String>,
     #[serde(default)]
     pub capabilities: Option<Vec<String>>,
+    /// server / switch
+    #[serde(default = "default_device_type")]
+    pub device_type: String,
+    #[serde(default)]
+    pub platform: String,
+    /// SNMP access (secrets only in exports with secrets)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snmp: Option<crate::snmp::SnmpConfig>,
+}
+
+fn default_device_type() -> String {
+    "server".into()
+}
+
+/// Secrets of `file` that are missing are taken from `stored` (imports
+/// without secrets keep what is stored).
+fn snmp_with_stored_secrets(file: &crate::snmp::SnmpConfig, stored: Option<&crate::snmp::SnmpConfig>) -> crate::snmp::SnmpConfig {
+    let mut c = file.clone();
+    if let Some(st) = stored {
+        c.community = c.community.or_else(|| st.community.clone());
+        c.auth_password = c.auth_password.or_else(|| st.auth_password.clone());
+        c.priv_password = c.priv_password.or_else(|| st.priv_password.clone());
+    }
+    c
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -220,6 +247,7 @@ pub async fn build_export(st: &AppState, secrets: bool) -> AppResult<ConfigFile>
         exported_at: Some(Utc::now()),
         includes_secrets: secrets,
         settings: Some(settings::load(pool).await?),
+        snmp_default: if secrets { Some(crate::snmp::load_defaults(pool).await?) } else { None },
         llm: Some(llm),
         ssh_keys: keys
             .iter()
@@ -244,7 +272,18 @@ pub async fn build_export(st: &AppState, secrets: bool) -> AppResult<ConfigFile>
                 enabled: s.enabled,
                 description: s.description.clone(),
                 groups: names(&s.group_ids, &group_name),
-                capabilities: s.capabilities.clone(),
+                capabilities: s.capabilities.as_ref().filter(|_| s.device_type == "server").map(|c| {
+                    c.iter().filter(|x| !crate::models::DERIVED_CAPABILITIES.contains(&x.as_str())).cloned().collect()
+                }),
+                device_type: s.device_type.clone(),
+                platform: s.platform.clone(),
+                snmp: s.snmp.as_ref().map(|c| {
+                    let mut c = c.0.clone();
+                    if !secrets {
+                        (c.community, c.auth_password, c.priv_password) = (None, None, None);
+                    }
+                    c
+                }),
             })
             .collect(),
         tasks: tasks
@@ -375,6 +414,9 @@ pub fn validate_file(c: &ConfigFile) -> AppResult<()> {
     if let Some(l) = &c.llm {
         l.validate().map_err(|e| bad(format!("LLM settings: {e}")))?;
     }
+    if let Some(com) = c.snmp_default.as_ref().and_then(|d| d.community.as_deref()) {
+        crate::snmp::validate_community(com).map_err(|e| bad(format!("SNMP default: {e}")))?;
+    }
     let groups: HashSet<&str> = c.groups.iter().map(|g| g.name.as_str()).collect();
     let keys: HashSet<&str> = c.ssh_keys.iter().map(|k| k.name.as_str()).collect();
     let servers: HashSet<&str> = c.servers.iter().map(|s| s.name.as_str()).collect();
@@ -440,6 +482,9 @@ fn server_input(s: &ServerEntry, ssh_key_id: Option<i64>) -> ServerInput {
         description: Some(s.description.clone()),
         group_ids: None,
         capabilities: s.capabilities.clone(),
+        device_type: Some(s.device_type.clone()),
+        platform: Some(s.platform.clone()),
+        snmp: None,
     }
 }
 
@@ -470,6 +515,12 @@ pub async fn apply(st: &AppState, tx: &mut Transaction<'_, Postgres>, c: &Config
         r.settings_changed = &old != s;
         sqlx::query("INSERT INTO settings (key, value) VALUES ('general', $1) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value")
             .bind(new)
+            .execute(&mut **tx)
+            .await?;
+    }
+    if let Some(d) = c.snmp_default.as_ref().filter(|d| d.community.is_some()) {
+        sqlx::query("INSERT INTO settings (key, value) VALUES ('snmp_default', $1) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value")
+            .bind(serde_json::to_value(d).map_err(|e| bad(e.to_string()))?)
             .execute(&mut **tx)
             .await?;
     }
@@ -556,6 +607,7 @@ pub async fn apply(st: &AppState, tx: &mut Transaction<'_, Postgres>, c: &Config
 
     // ---- servers ----
     let mut scounts = Counts::default();
+    type Snmp = Option<sqlx::types::Json<crate::snmp::SnmpConfig>>;
     let existing: HashMap<String, (i64, Option<String>)> =
         sqlx::query_as::<_, (i64, String, Option<String>)>("SELECT id, name, password FROM servers")
             .fetch_all(&mut **tx)
@@ -563,6 +615,11 @@ pub async fn apply(st: &AppState, tx: &mut Transaction<'_, Postgres>, c: &Config
             .into_iter()
             .map(|(id, n, p)| (n, (id, p)))
             .collect();
+    let stored_snmp: HashMap<String, Snmp> = sqlx::query_as::<_, (String, Snmp)>("SELECT name, snmp FROM servers")
+        .fetch_all(&mut **tx)
+        .await?
+        .into_iter()
+        .collect();
     for s in &c.servers {
         let key_id = s.ssh_key.as_ref().and_then(|k| key_ids.get(k).copied());
         let stored = existing.get(&s.name);
@@ -572,13 +629,24 @@ pub async fn apply(st: &AppState, tx: &mut Transaction<'_, Postgres>, c: &Config
             r.warnings.push(format!("server '{}' uses password authentication but has no password – set it in the server dialog", s.name));
         }
         let new_groups = map_names(&s.groups, &group_ids);
+        let snmp = s.snmp.as_ref().map(|f| {
+            sqlx::types::Json(snmp_with_stored_secrets(f, stored_snmp.get(&s.name).and_then(|x| x.as_ref()).map(|x| &x.0)))
+        });
+        if snmp.as_ref().is_some_and(|c| crate::snmp::validate(&c.0).is_err()) {
+            r.warnings.push(format!("device '{}': the SNMP settings lack their secrets – set them in the device dialog", s.name));
+        }
+        let caps = s.capabilities.as_ref().map(|c| {
+            c.iter().filter(|x| !crate::models::DERIVED_CAPABILITIES.contains(&x.as_str())).cloned().collect::<Vec<_>>()
+        });
         let id = if let Some((id, _)) = stored {
             // only rows that really differ are written (and counted as updated)
             let res = sqlx::query(
                 "UPDATE servers SET hostname = $2, port = $3, username = $4, auth_method = $5, password = $6, ssh_key_id = $7,
-                        use_become = $8, enabled = $9, description = $10, capabilities = COALESCE($11, capabilities), updated_at = now()
-                 WHERE id = $1 AND (hostname, port, username, auth_method, password, ssh_key_id, use_become, enabled, description, capabilities)
-                       IS DISTINCT FROM ($2, $3, $4, $5, $6, $7, $8, $9, $10, COALESCE($11, capabilities))",
+                        use_become = $8, enabled = $9, description = $10, capabilities = COALESCE($11, capabilities),
+                        device_type = $12, platform = $13, snmp = $14, updated_at = now()
+                 WHERE id = $1 AND (hostname, port, username, auth_method, password, ssh_key_id, use_become, enabled, description, capabilities,
+                                    device_type, platform, snmp)
+                       IS DISTINCT FROM ($2, $3, $4, $5, $6, $7, $8, $9, $10, COALESCE($11, capabilities), $12, $13, $14)",
             )
             .bind(id)
             .bind(&s.hostname)
@@ -590,7 +658,10 @@ pub async fn apply(st: &AppState, tx: &mut Transaction<'_, Postgres>, c: &Config
             .bind(s.use_become)
             .bind(s.enabled)
             .bind(&s.description)
-            .bind(&s.capabilities)
+            .bind(&caps)
+            .bind(&s.device_type)
+            .bind(&s.platform)
+            .bind(&snmp)
             .execute(&mut **tx)
             .await?;
             let (old_groups,): (Vec<i64>,) = sqlx::query_as(
@@ -606,8 +677,8 @@ pub async fn apply(st: &AppState, tx: &mut Transaction<'_, Postgres>, c: &Config
         } else {
             let (id,): (i64,) = sqlx::query_as(
                 "INSERT INTO servers (name, hostname, port, username, auth_method, password, ssh_key_id, use_become, enabled,
-                                      description, capabilities)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id",
+                                      description, capabilities, device_type, platform, snmp)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) RETURNING id",
             )
             .bind(&s.name)
             .bind(&s.hostname)
@@ -619,7 +690,10 @@ pub async fn apply(st: &AppState, tx: &mut Transaction<'_, Postgres>, c: &Config
             .bind(s.use_become)
             .bind(s.enabled)
             .bind(&s.description)
-            .bind(&s.capabilities)
+            .bind(&caps)
+            .bind(&s.device_type)
+            .bind(&s.platform)
+            .bind(&snmp)
             .fetch_one(&mut **tx)
             .await?;
             scounts.created += 1;

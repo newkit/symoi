@@ -20,6 +20,7 @@ pub mod models;
 pub mod notify;
 pub mod scheduler;
 pub mod settings;
+pub mod snmp;
 pub mod sshkeys;
 pub mod status;
 pub mod vulns;

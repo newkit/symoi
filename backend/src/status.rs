@@ -3,7 +3,7 @@
 use crate::{
     kinds::{
         BackupCoverageData, ContainersData, CpuData, PbsData, FirewallData, LvmData, LxcData, ProxmoxData, WebserverData, DiskData, DiskIoData, IoPressureData, LibvirtData, NetIoData, LogAnalysisData, LogsData, MemoryData, NetworkData, OsInfoData, TaskKind,
-        ReleaseUpgradeData, UpdatesData, UpgradeData, ServicesData, DiskHealthData, VulnerabilitiesData,
+        ReleaseUpgradeData, UpdatesData, UpgradeData, ServicesData, DiskHealthData, VulnerabilitiesData, SnmpData,
     },
     settings::Settings,
 };
@@ -446,6 +446,25 @@ pub fn evaluate(s: &Settings, input: &StatusInput) -> Evaluation {
                 push(IssueSeverity::Critical, "services", Some(r.unit.clone()), format!("Required service {} is masked", r.unit));
             } else if r.active != "active" {
                 push(IssueSeverity::Critical, "services", Some(r.unit.clone()), format!("Required service {} is {} ({})", r.unit, r.active, r.sub));
+            }
+        }
+    }
+
+    // SNMP: critical when it is the only way the device is monitored (switches)
+    if let Some(sn) = get::<SnmpData>(latest, TaskKind::Snmp) {
+        if !sn.available {
+            let sev = if latest.contains_key(&TaskKind::OsInfo) { IssueSeverity::Warning } else { IssueSeverity::Critical };
+            push(sev, "snmp", None, format!("No SNMP data: {}", sn.error.as_deref().unwrap_or("SNMP query failed")));
+        }
+        for port in &sn.watch_ports {
+            match sn.interfaces.iter().find(|i| i.matches(port)) {
+                None if sn.available => push(IssueSeverity::Warning, "snmp", Some(port.clone()), format!("Watched port {port} not found")),
+                Some(i) if i.oper != "up" => {
+                    let label = if i.alias.is_empty() { i.name.clone() } else { format!("{} ({})", i.name, i.alias) };
+                    let admin = if i.admin == "down" { ", disabled" } else { "" };
+                    push(IssueSeverity::Warning, "snmp", Some(port.clone()), format!("Port {label} is {}{admin}", i.oper));
+                }
+                _ => {}
             }
         }
     }
@@ -1212,6 +1231,36 @@ mod tests {
         assert_eq!(e.status, StatusColor::Red);
         let e = eval(one(TaskKind::BackupCoverage, data(false)));
         assert_eq!(e.issues.len(), 2, "guests without a job not reported");
+    }
+
+    #[test]
+    fn snmp_rules() {
+        let eval = |latest: HashMap<TaskKind, Value>| {
+            let muted = HashSet::new();
+            let input = StatusInput { enabled: true, now: Utc::now(), last_contact: Some(Utc::now()), unreachable: None, failed_runs: vec![],
+                latest: &latest, muted: &muted, custom: &[] };
+            evaluate(&Settings::default(), &input)
+        };
+        let iface = |name: &str, alias: &str, admin: &str, oper: &str| json!({"index": 1, "name": name, "descr": name, "alias": alias, "admin": admin, "oper": oper});
+        let data = |available: bool, ifs: Vec<Value>, watch: Vec<&str>| json!({"available": available, "error": if available { Value::Null } else { json!("no SNMP response") },
+            "version": "2c", "system": {}, "interfaces": ifs, "watch_ports": watch});
+        // switch (SNMP only): no response is critical
+        let e = eval(HashMap::from([(TaskKind::Snmp, data(false, vec![], vec!["Eth1/49"]))]));
+        assert_eq!(e.status, StatusColor::Red);
+        assert_eq!(e.issues.len(), 1, "no port issues without data: {:?}", e.issues);
+        assert!(e.issues[0].message.contains("no SNMP response"));
+        // server with SNMP as an extra: warning
+        let e = eval(HashMap::from([(TaskKind::Snmp, data(false, vec![], vec![])), (TaskKind::OsInfo, json!({}))]));
+        assert!(e.issues.iter().any(|i| i.category == "snmp" && i.severity == IssueSeverity::Warning), "{:?}", e.issues);
+        // watched ports: by name or alias, case-insensitive
+        let ifs = vec![iface("Eth1/49", "uplink-core", "up", "down"), iface("Eth1/50", "", "down", "down"), iface("Eth1/1", "", "up", "up")];
+        let e = eval(HashMap::from([(TaskKind::Snmp, data(true, ifs, vec!["eth1/49", "Eth1/50", "ETH1/1", "Eth9/9"]))]));
+        let msgs: Vec<&str> = e.issues.iter().map(|i| i.message.as_str()).collect();
+        assert_eq!(msgs, vec!["Port Eth1/49 (uplink-core) is down", "Port Eth1/50 is down, disabled", "Watched port Eth9/9 not found"]);
+        assert_eq!(e.status, StatusColor::Yellow);
+        let ifs = vec![iface("Eth1/49", "uplink-core", "up", "down")];
+        let e = eval(HashMap::from([(TaskKind::Snmp, data(true, ifs, vec!["uplink-core"]))]));
+        assert_eq!(e.issues[0].subject.as_deref(), Some("uplink-core"));
     }
 
     #[test]

@@ -10,7 +10,7 @@
 #                scripts/run.sh --mode host (no containers)
 #
 # 1. OS packages via dnf (Fedora/RHEL/CentOS), apt (Debian/Ubuntu) or zypper
-#    (openSUSE): Rust toolchain, Node.js/npm, ssh client, sshpass, Python,
+#    (openSUSE): Rust toolchain, Node.js/npm, ssh client, sshpass, net-snmp tools, Python,
 #    podman-compose (unless docker compose is present), curl. Uses sudo if
 #    not run as root.
 # 2. Python dependencies (ansible-core) from requirements.txt into ./.venv;
@@ -128,7 +128,7 @@ install_os() {
     if [[ $PM == apt-get ]]; then
         pyver="$(apt-cache policy python3 2>/dev/null | awk '/Candidate/ {print $2}' | grep -oE '^[0-9]+\.[0-9]+' || true)"
     fi
-    candidates=("${base[@]}" sshpass python3-venv ${pyver:+python$pyver-venv} python3-virtualenv
+    candidates=("${base[@]}" sshpass net-snmp-utils snmp python3-venv ${pyver:+python$pyver-venv} python3-virtualenv
                 podman podman-compose docker docker.io moby-engine docker-compose docker-compose-plugin
                 postgresql-server postgresql)
     echo "    (querying the repositories, at most ${QUERY_TIMEOUT}s)"
@@ -151,6 +151,11 @@ install_os() {
     else note "sshpass is not available – servers can only use SSH key authentication"
         [[ $PM == dnf ]] && grep -qiE '^ID="?(rhel|centos|rocky|almalinux|ol)' /etc/os-release 2>/dev/null \
             && note "on RHEL and clones sshpass comes from EPEL: dnf install epel-release"
+    fi
+
+    # net-snmp command line tools: SNMP polling of switches (snmpget / snmpbulkwalk)
+    if p="$(first_available net-snmp-utils snmp)"; then pkgs+=("$p")
+    else note "the SNMP tools (net-snmp-utils / snmp) are not available – switches cannot be polled"
     fi
 
     # Python venv support (built into python3 on Fedora/openSUSE)
@@ -295,6 +300,8 @@ check_versions() {
     done
     if have sshpass; then echo "  ok       sshpass"
     else echo "  WARN     sshpass missing – only SSH key authentication works (no passwords)"; fi
+    if have snmpbulkwalk; then echo "  ok       net-snmp tools"
+    else echo "  WARN     net-snmp tools missing (snmpget, snmpbulkwalk) – switches cannot be polled over SNMP"; fi
     if compose_present; then echo "  ok       compose ($(have podman-compose && echo podman-compose || echo docker compose))"
     elif [[ $WITH_PG -eq 1 ]]; then echo "  -        no compose tool (fine for scripts/run.sh --mode host)"
     else echo "  MISSING  podman-compose / docker compose (or use --with-postgres and scripts/run.sh --mode host)"; ok=0; fi

@@ -228,6 +228,7 @@ pub fn access(method: &Method, path: &str) -> Access {
             || p.starts_with("/audit")
             || p.starts_with("/config/")
             || p.starts_with("/settings/llm")
+            || p == "/settings/snmp"
             || p.starts_with("/notifications/")
             || p == "/playbooks/check"
             || p == "/servers/probe"
@@ -392,6 +393,7 @@ mod tests {
             ("GET /runs", "viewer"), ("GET /runs/{id}", "viewer"), ("GET /status", "viewer"),
             ("GET /settings", "viewer"), ("PUT /settings", "admin"),
             ("GET /config/export", "admin"), ("POST /config/import", "admin"),
+            ("GET /settings/snmp", "admin"), ("PUT /settings/snmp", "admin"),
             ("GET /console/{id}", "operator"), ("GET /console/{id}/ws", "operator"),
             ("GET /settings/llm", "admin"), ("PUT /settings/llm", "admin"),
             ("POST /settings/llm/test", "admin"), ("POST /settings/llm/models", "admin"),

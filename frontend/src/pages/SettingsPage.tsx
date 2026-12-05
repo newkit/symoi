@@ -10,6 +10,7 @@ import { EmptyState, ErrorBox, PageHeader, Section, Spinner, Toggle } from "../c
 import { VULN_MIN_OPTIONS } from "../lib/vulns";
 import { copyText } from "../lib/clipboard";
 import { LlmSettingsSection } from "../components/LlmSettingsSection";
+import { SnmpSettingsSection } from "../components/SnmpSettingsSection";
 import { ConfigTransferSection } from "../components/ConfigTransferSection";
 import { AuditLogSection, UsersSection } from "../components/UsersSection";
 import { NotificationsSection } from "../components/NotificationsSection";
@@ -630,12 +631,13 @@ export function SettingsPage() {
   const isAdmin = useCan("admin");
   return (
     <div className="space-y-6">
-      <PageHeader title="Settings" subtitle="SSH credentials, scheduling, status thresholds, notifications, the LLM, users and configuration backup" />
+      <PageHeader title="Settings" subtitle="SSH credentials, scheduling, status thresholds, notifications, SNMP, the LLM, users and configuration backup" />
       {isAdmin && <SshKeysSection />}
       <GeneralSettingsSection />
       {isAdmin && (
         <>
           <NotificationsSection />
+          <SnmpSettingsSection />
           <LlmSettingsSection />
           <UsersSection />
           <AuditLogSection />

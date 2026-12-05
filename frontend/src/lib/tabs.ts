@@ -19,7 +19,11 @@ export const TAB_REQUIRES: Record<string, string[]> = {
   pbs: ["pbs"],
   firewall: ["pfsense", "opnsense"],
   web: ["apache", "nginx"],
+  snmp: ["snmp"],
 };
+
+/** The only tabs of a switch (no shell, data over SNMP). */
+export const SWITCH_TABS = ["snmp", "tasks", "runs"];
 
 /** Task kinds whose data a tab shows (to keep tabs with data before detection). */
 export const TAB_KINDS: Record<string, TaskKind[]> = {
@@ -38,6 +42,7 @@ export const TAB_KINDS: Record<string, TaskKind[]> = {
   pbs: ["pbs"],
   firewall: ["pfsense", "opnsense"],
   web: ["webserver"],
+  snmp: ["snmp"],
 };
 
 /**
@@ -46,6 +51,7 @@ export const TAB_KINDS: Record<string, TaskKind[]> = {
  * Linux tabs are shown, capability specific ones only when data exists.
  */
 export function tabVisible(tab: string, caps: string[] | null | undefined, hasData: (k: TaskKind) => boolean): boolean {
+  if (caps?.includes("switch")) return SWITCH_TABS.includes(tab);
   const req = TAB_REQUIRES[tab];
   if (!req) return true;
   if (caps == null) return (req.length === 1 && req[0] === "linux") || (TAB_KINDS[tab] ?? []).some(hasData);

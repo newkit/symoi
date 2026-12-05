@@ -40,7 +40,7 @@ import type {
   TaskKind,
   TaskKindInfo,
   TaskRun,
-  TaskRunDetail, NotificationChannel, NotificationChannelInput, NotificationLogEntry, ConsoleInfo } from "./types";
+  TaskRunDetail, NotificationChannel, NotificationChannelInput, NotificationLogEntry, ConsoleInfo, SnmpDefaults } from "./types";
 
 export class ApiError extends Error {
   status: number;
@@ -205,6 +205,8 @@ export const api = {
   putSettings: (b: Settings) => put<Settings>("/settings", b),
 
   // Network analysis (live capture)
+  getSnmpDefaults: () => get<SnmpDefaults>("/settings/snmp"),
+  putSnmpDefaults: (community: string) => put<SnmpDefaults>("/settings/snmp", { community }),
   consoleInfo: (serverId: number) => get<ConsoleInfo>(`/console/${serverId}`),
   netPrefs: () => get<NetAnalysisPrefs[]>("/net-analysis/prefs"),
   putNetPrefs: (serverId: number, b: NetPrefsInput) => put<NetAnalysisPrefs>(`/net-analysis/prefs/${serverId}`, b),

@@ -28,6 +28,8 @@ pub enum TaskKind {
     DiskHealth,
     /// known vulnerabilities (CVEs): OSV.dev, dnf advisories, pkg audit
     Vulnerabilities,
+    /// SNMP: system information and interfaces (switches and other devices)
+    Snmp,
     Proxmox,
     Pfsense,
     Opnsense,
@@ -61,7 +63,7 @@ pub enum TaskGroup {
 }
 
 impl TaskKind {
-    pub const ALL: [TaskKind; 31] = [
+    pub const ALL: [TaskKind; 32] = [
         TaskKind::Cpu,
         TaskKind::Memory,
         TaskKind::IoPressure,
@@ -80,6 +82,7 @@ impl TaskKind {
         TaskKind::Services,
         TaskKind::DiskHealth,
         TaskKind::Vulnerabilities,
+        TaskKind::Snmp,
         TaskKind::Proxmox,
         TaskKind::Pfsense,
         TaskKind::Opnsense,
@@ -115,6 +118,7 @@ impl TaskKind {
             TaskKind::Services => "services",
             TaskKind::DiskHealth => "disk_health",
             TaskKind::Vulnerabilities => "vulnerabilities",
+            TaskKind::Snmp => "snmp",
             TaskKind::Proxmox => "proxmox",
             TaskKind::Pfsense => "pfsense",
             TaskKind::Opnsense => "opnsense",
@@ -202,6 +206,7 @@ impl TaskKind {
             TaskKind::Pfsense => Requirement::Any(&["pfsense"]),
             TaskKind::Opnsense => Requirement::Any(&["opnsense"]),
             TaskKind::Webserver => Requirement::Any(&["apache", "nginx"]),
+            TaskKind::Snmp => Requirement::Any(&["snmp"]),
             _ => Requirement::None,
         }
     }
@@ -210,6 +215,11 @@ impl TaskKind {
     /// (`None` = not detected yet: generic and Linux tasks run – they detect
     /// the server on first contact –, capability specific ones wait for os_info).
     pub fn supported_by(&self, caps: Option<&[String]>) -> bool {
+        // switches (no shell, no Python) only run kinds made for them
+        if caps.is_some_and(|c| c.iter().any(|x| x == "switch")) {
+            let caps = caps.unwrap_or_default();
+            return matches!(self.requires(), Requirement::Any(need) if caps.iter().any(|x| need.contains(&x.as_str())));
+        }
         match (self.requires(), caps) {
             (Requirement::None, _) => true,
             (Requirement::Linux, None) => true,
@@ -266,6 +276,7 @@ impl TaskKind {
             TaskKind::Services => "Systemd services",
             TaskKind::DiskHealth => "Disk health (SMART, RAID, ZFS)",
             TaskKind::Vulnerabilities => "Vulnerabilities (CVEs)",
+            TaskKind::Snmp => "SNMP (system and interfaces)",
             TaskKind::Proxmox => "Proxmox VE",
             TaskKind::Pfsense => "pfSense",
             TaskKind::Opnsense => "OPNsense",
@@ -300,6 +311,7 @@ impl TaskKind {
             TaskKind::Lvm => "LVM volume groups, physical volumes and logical volumes: size and free space, missing PVs, LV state and health, thin pool and snapshot usage. Needs sudo/become or root. Only runs where LVM volumes are active.",
             TaskKind::Services => "Failed systemd units (services, timers, mounts, …) and services that must be running (required services). Failed units can be ignored by name pattern. No sudo needed.",
             TaskKind::DiskHealth => "Health of the physical disks: SMART / NVMe status, reallocated and pending sectors, wear, temperature (smartctl from smartmontools, needs sudo/become or root); Linux software RAID (/proc/mdstat) and ZFS pools. Virtual disks without SMART are listed as such.",
+            TaskKind::Snmp => "System information (description, uptime, contact, location; vendor, model and OS version where recognized) and all interfaces (name, alias, admin / operational state, speed, MAC, traffic and error counters) over SNMP v1, v2c or v3 with the device's SNMP settings (community: the device's own or the global default). Runs from the Symoi host (net-snmp tools); needs SNMP configured on the device.",
             TaskKind::Vulnerabilities => "Known vulnerabilities (CVEs) of the installed packages with severity and fixed version. Debian / Ubuntu / Proxmox: OSV.dev (opt-in – sends package names and versions to api.osv.dev); Fedora / RHEL family: dnf security advisories; FreeBSD / pfSense / OPNsense: pkg audit. Which ones raise an issue is set by the vulnerability filter (Settings).",
             TaskKind::Proxmox => "Proxmox VE cluster: quorum, nodes, VMs and containers, storages and the last backup jobs (pvesh). Needs sudo/become or root. Only runs on Proxmox VE hosts.",
             TaskKind::Pbs => "Proxmox Backup Server: datastores (usage, estimated full date, maintenance), garbage collection, verify / sync / prune jobs, backup groups (age of the newest snapshot, verification) and failed backup tasks of the last 24 hours (proxmox-backup-debug api). Needs sudo/become or root. Only runs on Proxmox Backup Servers.",
@@ -337,6 +349,7 @@ impl TaskKind {
                 Some(3600)
             }
             TaskKind::Vulnerabilities => Some(86_400),
+            TaskKind::Snmp => Some(300),
             _ => None,
         }
     }
@@ -437,6 +450,14 @@ impl TaskKind {
                 ParamSpec::new("only_fixable", "Only with a fix", ParamType::String, json!(""),
                     "Overrides the global filter: yes = only vulnerabilities with an available fixed version, no = all. Empty = the global setting."),
             ],
+            TaskKind::Snmp => vec![
+                ParamSpec::new("watch_ports", "Ports that must be up", ParamType::StringList, json!([]),
+                    "Interfaces whose operational state must be up, by name, description or alias (case-insensitive), e.g. uplinks: Eth1/49, ens18. Down → warning."),
+                ParamSpec::new("snmp_timeout", "Timeout (s)", ParamType::Number, json!(5),
+                    "Seconds to wait for an SNMP response (1–30)."),
+                ParamSpec::new("snmp_retries", "Retries", ParamType::Number, json!(1),
+                    "Retries after a timeout (0–5)."),
+            ],
             TaskKind::DiskHealth => vec![
                 ParamSpec::new("temp_warn_c", "Temperature warning (°C)", ParamType::Number, json!(55),
                     "Disk temperature from which a warning is raised (20–100)."),
@@ -520,6 +541,7 @@ impl TaskKind {
             TaskKind::Services => norm::<ServicesData>(v),
             TaskKind::DiskHealth => norm::<DiskHealthData>(v),
             TaskKind::Vulnerabilities => crate::vulns::normalize(v),
+            TaskKind::Snmp => normalize_snmp(v),
             TaskKind::Proxmox => norm::<ProxmoxData>(v),
             TaskKind::Pfsense | TaskKind::Opnsense => norm::<FirewallData>(v),
             TaskKind::Webserver => norm::<WebserverData>(v),
@@ -617,6 +639,22 @@ fn validate_value(key: &str, v: &Value) -> Result<(), String> {
         "only_fixable" => {
             if !matches!(v.as_str().unwrap_or_default(), "" | "yes" | "no") {
                 return Err("only_fixable must be yes, no or empty".into());
+            }
+        }
+        "snmp_timeout" => {
+            if !(1.0..=30.0).contains(&v.as_f64().unwrap_or(0.0)) {
+                return Err("snmp_timeout must be between 1 and 30".into());
+            }
+        }
+        "snmp_retries" => {
+            if !(0.0..=5.0).contains(&v.as_f64().unwrap_or(-1.0)) {
+                return Err("snmp_retries must be between 0 and 5".into());
+            }
+        }
+        "watch_ports" => {
+            let ok = v.as_array().is_some_and(|a| a.len() <= 200 && a.iter().all(|p| p.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control))));
+            if !ok {
+                return Err("watch_ports: up to 200 interface names (1–128 characters)".into());
             }
         }
         "temp_warn_c" | "temp_crit_c" => {
@@ -1455,6 +1493,92 @@ pub struct VulnFilterOverride {
     pub only_fixable: Option<bool>,
 }
 
+// ---------------- SNMP ----------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct SnmpSystem {
+    pub descr: String,
+    pub object_id: String,
+    pub uptime_seconds: Option<u64>,
+    pub contact: String,
+    pub name: String,
+    pub location: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct SnmpInterface {
+    pub index: u32,
+    /// ifName (falls back to ifDescr)
+    pub name: String,
+    pub descr: String,
+    pub alias: String,
+    pub if_type: Option<u32>,
+    /// up / down / testing
+    pub admin: String,
+    /// up / down / testing / unknown / dormant / notPresent / lowerLayerDown
+    pub oper: String,
+    pub speed_mbps: Option<u64>,
+    pub mtu: Option<u64>,
+    pub mac: Option<String>,
+    pub in_octets: Option<u64>,
+    pub out_octets: Option<u64>,
+    pub in_errors: Option<u64>,
+    pub out_errors: Option<u64>,
+    pub in_discards: Option<u64>,
+    pub out_discards: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct SnmpData {
+    /// the device answered
+    pub available: bool,
+    pub error: Option<String>,
+    /// net-snmp error output (explained into `error` on normalization)
+    #[serde(default, skip_serializing)]
+    pub error_raw: Option<String>,
+    /// SNMP version used: 1, 2c, 3
+    pub version: Option<String>,
+    #[serde(default)]
+    pub system: SnmpSystem,
+    #[serde(default)]
+    pub vendor: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub os_version: Option<String>,
+    /// recognized switch platform (fs_fsos, lenovo_cnos, lenovo_enos)
+    #[serde(default)]
+    pub platform: Option<String>,
+    #[serde(default)]
+    pub interfaces: Vec<SnmpInterface>,
+    /// the task's watch_ports (echoed for the status)
+    #[serde(default)]
+    pub watch_ports: Vec<String>,
+}
+
+impl SnmpInterface {
+    /// Matches a watch_ports entry (name, description or alias).
+    pub fn matches(&self, port: &str) -> bool {
+        [&self.name, &self.descr, &self.alias].iter().any(|n| !n.is_empty() && n.eq_ignore_ascii_case(port.trim()))
+    }
+}
+
+fn normalize_snmp(v: Value) -> Result<Value, String> {
+    let mut d: SnmpData = serde_json::from_value(v).map_err(|e| format!("unexpected playbook output: {e}"))?;
+    if d.error.as_deref().is_none_or(str::is_empty) {
+        d.error = d.error_raw.take().filter(|e| !e.trim().is_empty()).map(|e| crate::snmp::explain_error(&e));
+    }
+    if d.available {
+        d.vendor = crate::snmp::vendor(&d.system.object_id).map(str::to_string);
+        let (model, version, platform) = crate::snmp::describe(d.vendor.as_deref(), &d.system.descr);
+        (d.model, d.os_version, d.platform) = (model, version, platform.map(str::to_string));
+    }
+    d.interfaces.sort_by_key(|i| i.index);
+    serde_json::to_value(d).map_err(|e| e.to_string())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct VulnerabilitiesData {
     pub available: bool,
@@ -2213,6 +2337,16 @@ mod tests {
         for k in [TaskKind::Webserver, TaskKind::Proxmox, TaskKind::Pfsense, TaskKind::Opnsense, TaskKind::Containers, TaskKind::Libvirt] {
             assert!(!k.supported_by(None), "{k}");
         }
+        // switches only run kinds made for them (SNMP); servers with SNMP run it in addition
+        let switch = caps(&["switch", "snmp"]);
+        let switch_no_snmp = caps(&["switch"]);
+        for k in TaskKind::ALL {
+            assert_eq!(k.supported_by(Some(&switch)), k == TaskKind::Snmp, "{k} on a switch");
+            assert!(!k.supported_by(Some(&switch_no_snmp)), "{k} on a switch without SNMP");
+        }
+        let linux_snmp = caps(&["linux", "snmp"]);
+        assert!(TaskKind::Snmp.supported_by(Some(&linux_snmp)) && TaskKind::Cpu.supported_by(Some(&linux_snmp)));
+        assert!(!TaskKind::Snmp.supported_by(Some(&linux)) && !TaskKind::Snmp.supported_by(None));
         assert_eq!(serde_json::to_value(TaskKind::Cpu.requires()).unwrap(), json!([]));
         assert_eq!(serde_json::to_value(TaskKind::DiskIo.requires()).unwrap(), json!(["linux"]));
         assert_eq!(serde_json::to_value(TaskKind::Webserver.requires()).unwrap(), json!(["apache", "nginx"]));

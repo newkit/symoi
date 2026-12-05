@@ -409,7 +409,7 @@ Status per plan:
 | [12.8 Plugins: switch features on and off](#128-plugins-switch-features-on-and-off) | planned |
 | [12.2 CVE check with a saved severity filter](#122-cve-check-with-a-saved-severity-filter) | done (0.0.41) |
 | [12.3 Console button (ssh / mosh)](#123-console-button-ssh--mosh) | done (0.0.42) |
-| [12.4 Network devices, LLDP topology, SNMP, MAC trace](#124-network-devices-and-lldp-topology) | planned – open questions 1, 4 |
+| [12.4 Network devices, LLDP topology, SNMP, MAC trace](#124-network-devices-and-lldp-topology) | devices and SNMP done (0.0.43); MAC table, LLDP topology, CLI drivers planned |
 
 ### 12.1 User accounts, login and roles
 
@@ -527,6 +527,36 @@ become ssh options. The console opens in a new browser tab.
 Goal: monitor switches (and later Wi-Fi access points) next to servers.
 Lenovo and FS switches come first. The architecture is open for further
 vendors and models.
+
+**Implemented in 0.0.43 (devices and SNMP):**
+- `servers.device_type` (`server` / `switch`), `servers.platform` (`''` =
+  detect, `fs_fsos`, `lenovo_cnos`, `lenovo_enos`, `generic`) and
+  `servers.snmp` (JSONB, NULL = off). The UI says *Devices* (sidebar, page,
+  dialog), with a type column and filter; table and API stay `servers`.
+- SNMP **v1, v2c and v3** per device (v3: noAuthNoPriv / authNoPriv /
+  authPriv, MD5 / SHA / SHA-224…512, DES / AES / AES-192 / AES-256), plus a
+  **global default community** (Settings → SNMP, admins, setting key
+  `snmp_default`) used by v1 / v2c devices without their own. Secrets are
+  never returned; omitted = keep, `""` = remove.
+- Capabilities are derived: switches `["switch", "snmp"]`, servers with
+  SNMP get `snmp` in addition. Switches run only kinds that require one of
+  their capabilities – so far the new kind **`snmp`** (`snmp.yml`, every
+  5 min): SNMPv2-MIB system group and IF-MIB ifTable / ifXTable from the
+  Symoi host with the net-snmp tools (`snmpget`, `snmpbulkwalk`, v1:
+  `snmpwalk`). The credentials go into a private `snmp.conf`
+  (`SNMPCONFPATH`) written by `ansible.rs`, never onto a command line.
+  `community.general.snmp_facts` was not used (needs pysnmp, no ifXTable
+  counters).
+- Vendor from sysObjectID (FS 52642, Lenovo 19046, IBM / BNT 26543, …);
+  model, OS version and platform from sysDescr (best effort until recorded
+  outputs of the real switches are available).
+- Status: no SNMP response critical for switches (warning for servers);
+  task parameter `watch_ports` (ports that must be up → warning).
+- Test connection of a switch: one SNMP query. Switches have no console
+  yet (CLI drivers follow) and their detail page shows the tabs SNMP,
+  Tasks and Task runs.
+- Test target: `make target` runs snmpd (v1 / v2c community `symoi-test`,
+  v3 user `symoiv3`) on udp 127.0.0.1:1161.
 
 **Devices instead of servers**
 - The sidebar entry *Servers* becomes **Devices**. It lists every device, with
@@ -779,7 +809,8 @@ to the CLI).
      brief`, `show lldp neighbors detail`, `show mac address-table` and
      `show running-config | section lldp` from one NE2572 and the G8272 are
      still needed for the parsers and fixtures.
-   - FS: which series (S3900, S5850, …) and OS version?
+   - ~~FS~~ – answered: **S3900** and **S5850** (platform `fs_fsos`); the
+     OS versions are still open.
    - Recorded `show version`, `show interface status` and
      `show lldp neighbors detail` outputs, or test access, are needed for the
      parsers.

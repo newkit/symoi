@@ -77,3 +77,18 @@ pub async fn list_llm_models(State(st): State<AppState>, body: Bytes) -> AppResu
     let models = llm::list_models(&s).await.map_err(|e| AppError::BadRequest(e.to_string()))?;
     Ok(Json(json!({ "models": models })))
 }
+
+/// Global SNMP default (community for v1 / v2c devices without their own);
+/// admins only, the community is never returned.
+pub async fn get_snmp(State(st): State<AppState>) -> AppResult<Json<crate::snmp::SnmpDefaultsView>> {
+    Ok(Json(crate::snmp::load_defaults(&st.pool).await?.view()))
+}
+
+pub async fn put_snmp(
+    State(st): State<AppState>,
+    ApiJson(input): ApiJson<crate::snmp::SnmpDefaultsInput>,
+) -> AppResult<Json<crate::snmp::SnmpDefaultsView>> {
+    let merged = crate::snmp::load_defaults(&st.pool).await?.merged(&input).map_err(AppError::BadRequest)?;
+    crate::snmp::save_defaults(&st.pool, &merged).await?;
+    Ok(Json(merged.view()))
+}
